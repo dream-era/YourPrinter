@@ -29,7 +29,7 @@ type UploadPhase =
   | "failed";
 
 class UploadStageError extends Error {
-  stage: "auth" | "url" | "cors_or_network" | "expired" | "b2_rejected" | "verify" | "validation";
+  stage: "auth" | "url" | "cors_or_network" | "timeout" | "expired" | "b2_rejected" | "verify" | "validation";
   needsReupload: boolean;
   constructor(
     message: string,
@@ -42,6 +42,14 @@ class UploadStageError extends Error {
   }
 }
 
+function getSafeStorageHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname;
+  } catch {
+    return "unknown";
+  }
+}
+
 function uploadWithProgress(
   url: string,
   file: File,
@@ -50,6 +58,9 @@ function uploadWithProgress(
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    const requestHostname = getSafeStorageHost(url);
+    const requestOrigin = typeof window !== "undefined" ? window.location.origin : "unknown";
+    xhr.timeout = 120_000;
 
     xhr.upload.addEventListener("progress", (e) => {
       if (e.lengthComputable) {
@@ -65,6 +76,14 @@ function uploadWithProgress(
       }
 
       const bodyText = xhr.responseText || "";
+      console.error("[UploadClient] Cloud storage PUT returned non-2xx", {
+        httpStatus: xhr.status,
+        hostname: requestHostname,
+        origin: requestOrigin,
+        contentType,
+        responseBody: bodyText.slice(0, 300),
+      });
+
       if (xhr.status === 403 && /expired|Request has expired/i.test(bodyText)) {
         reject(
           new UploadStageError(
@@ -78,7 +97,7 @@ function uploadWithProgress(
       if (xhr.status === 403) {
         reject(
           new UploadStageError(
-            "Cloud storage rejected the upload authorization. Please click Retry Upload.",
+            "Cloud storage rejected the upload authorization (HTTP 403). Please click Retry Upload.",
             "b2_rejected",
             true
           )
@@ -105,7 +124,19 @@ function uploadWithProgress(
     });
 
     xhr.addEventListener("error", () => {
-      if (typeof navigator !== "undefined" && !navigator.onLine) {
+      const offline = typeof navigator !== "undefined" && !navigator.onLine;
+      console.error("[UploadClient] Cloud storage PUT failed before readable response", {
+        httpStatus: xhr.status || 0,
+        errorName: "XMLHttpRequestError",
+        errorMessage: offline ? "Browser offline" : "Blocked by CORS or server error response missing Access-Control-Allow-Origin",
+        hostname: requestHostname,
+        origin: requestOrigin,
+        contentType,
+        aborted: false,
+        timedOut: false,
+      });
+
+      if (offline) {
         reject(
           new UploadStageError(
             "Your document could not be uploaded because your internet connection dropped. Reconnect and click Retry Upload.",
@@ -117,14 +148,41 @@ function uploadWithProgress(
       }
       reject(
         new UploadStageError(
-          "Could not upload to cloud storage (blocked by storage CORS policy or interrupted network connection). Check B2 bucket CORS rules for PUT/Content-Type or retry.",
+          "Cloud storage upload could not be completed (blocked by CORS policy, rejected storage credentials without CORS headers, or interrupted network). Check B2 credentials & CORS rules or click Retry Upload.",
           "cors_or_network",
           true
         )
       );
     });
 
+    xhr.addEventListener("timeout", () => {
+      console.error("[UploadClient] Cloud storage PUT timed out", {
+        httpStatus: xhr.status || 0,
+        errorName: "TimeoutError",
+        hostname: requestHostname,
+        origin: requestOrigin,
+        contentType,
+        aborted: false,
+        timedOut: true,
+      });
+      reject(
+        new UploadStageError(
+          "Cloud storage upload timed out. Please check your connection and click Retry Upload.",
+          "timeout",
+          true
+        )
+      );
+    });
+
     xhr.addEventListener("abort", () => {
+      console.warn("[UploadClient] Cloud storage PUT aborted", {
+        httpStatus: xhr.status || 0,
+        hostname: requestHostname,
+        origin: requestOrigin,
+        contentType,
+        aborted: true,
+        timedOut: false,
+      });
       reject(new UploadStageError("Upload was cancelled.", "cors_or_network", true));
     });
 

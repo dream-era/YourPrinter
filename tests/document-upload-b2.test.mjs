@@ -163,11 +163,11 @@ function createUploadHarness() {
   };
 }
 
-test("B2 presigned PUT URL excludes spurious CRC32 checksum query params and uses path-safe private keys", async () => {
-  process.env.B2_ENDPOINT = "https://s3.us-east-005.backblazeb2.com";
-  process.env.B2_REGION = "us-east-005";
-  process.env.B2_BUCKET_NAME = "test-private-bucket";
-  process.env.B2_KEY_ID = "005testkeyid";
+test("B2 presigned PUT URL excludes spurious CRC32 checksum query params, trims env, and rejects 24-char bucket IDs used as B2_KEY_ID", async () => {
+  process.env.B2_ENDPOINT = ' "https://s3.us-east-005.backblazeb2.com/" ';
+  process.env.B2_REGION = " us-east-005 ";
+  process.env.B2_BUCKET_NAME = " test-private-bucket ";
+  process.env.B2_KEY_ID = "005testkeyid0000000000001";
   process.env.B2_APPLICATION_KEY = "testappsecretvalue";
 
   const h = createUploadHarness();
@@ -179,10 +179,18 @@ test("B2 presigned PUT URL excludes spurious CRC32 checksum query params and use
 
   const signedUrl = await b2.getSignedUploadUrl(key, "application/pdf");
   const parsed = new URL(signedUrl);
+  assert.equal(parsed.hostname, "s3.us-east-005.backblazeb2.com");
   assert.equal(parsed.searchParams.has("x-amz-checksum-crc32"), false);
   assert.equal(parsed.searchParams.has("x-amz-sdk-checksum-algorithm"), false);
   assert.equal(parsed.searchParams.get("X-Amz-Expires"), "900");
   assert.equal(signedUrl.includes("testappsecretvalue"), false);
+
+  // 24-character hex string (Backblaze Bucket ID pasted into B2_KEY_ID) must be rejected on server before signing
+  process.env.B2_KEY_ID = "a1b2c3d4e5f60718293a4b5c";
+  await assert.rejects(
+    () => b2.getSignedUploadUrl(key, "application/pdf"),
+    /24-character hex ID/
+  );
 });
 
 test("Tests A-D & H: Valid PDF, DOCX, PPTX, PNG, JPG upload -> verify -> ready, plus consecutive uploads", async () => {

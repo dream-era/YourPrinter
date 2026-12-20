@@ -29,12 +29,42 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 // can tree-shake this module out of client bundles (it never runs on the client).
 // ---------------------------------------------------------------------------
 
+function cleanEnvValue(raw: string | undefined): string {
+  if (!raw) return "";
+  return raw.trim().replace(/^["']|["']$/g, "").trim();
+}
+
+export function getB2ConfigStatus() {
+  const endpoint = cleanEnvValue(process.env.B2_ENDPOINT).replace(/\/+$/, "");
+  const region = cleanEnvValue(process.env.B2_REGION) || "us-east-005";
+  const bucket = cleanEnvValue(process.env.B2_BUCKET_NAME);
+  const keyId = cleanEnvValue(process.env.B2_KEY_ID);
+  const appKey = cleanEnvValue(process.env.B2_APPLICATION_KEY);
+
+  return {
+    hasEndpoint: Boolean(endpoint),
+    hasRegion: Boolean(region),
+    hasBucket: Boolean(bucket),
+    hasKeyId: Boolean(keyId),
+    keyIdLength: keyId.length,
+    hasAppKey: Boolean(appKey),
+    endpointHost: (() => {
+      try {
+        return endpoint ? new URL(endpoint).hostname : null;
+      } catch {
+        return null;
+      }
+    })(),
+    region,
+  };
+}
+
 function getB2Config() {
-  const endpoint = process.env.B2_ENDPOINT;
-  const region = process.env.B2_REGION || "us-east-005";
-  const bucket = process.env.B2_BUCKET_NAME;
-  const keyId = process.env.B2_KEY_ID;
-  const appKey = process.env.B2_APPLICATION_KEY;
+  const endpoint = cleanEnvValue(process.env.B2_ENDPOINT).replace(/\/+$/, "");
+  const region = cleanEnvValue(process.env.B2_REGION) || "us-east-005";
+  const bucket = cleanEnvValue(process.env.B2_BUCKET_NAME);
+  const keyId = cleanEnvValue(process.env.B2_KEY_ID);
+  const appKey = cleanEnvValue(process.env.B2_APPLICATION_KEY);
 
   if (!endpoint || !bucket || !keyId || !appKey) {
     throw new Error(
@@ -44,26 +74,49 @@ function getB2Config() {
     );
   }
 
+  let parsedEndpoint: URL;
+  try {
+    parsedEndpoint = new URL(endpoint);
+  } catch {
+    throw new Error("Backblaze B2 configuration error: B2_ENDPOINT must be a valid https:// URL.");
+  }
+  if (parsedEndpoint.protocol !== "https:" && parsedEndpoint.protocol !== "http:") {
+    throw new Error("Backblaze B2 configuration error: B2_ENDPOINT must use https://.");
+  }
+
+  // Backblaze Bucket IDs are 24-character lowercase hex strings; B2 Application Key IDs are typically 25 chars (e.g. 005...) or 12-char master key IDs.
+  if (/^[0-9a-f]{24}$/i.test(keyId)) {
+    throw new Error(
+      "Backblaze B2 configuration error: B2_KEY_ID is a 24-character hex ID (likely the Bucket ID). Set B2_KEY_ID to your Backblaze Application Key ID (e.g. 25 characters starting with 005...)."
+    );
+  }
+
   return { endpoint, region, bucket, keyId, appKey };
 }
 
-// Singleton S3Client — created once per server process, never recreated per-request.
+// Singleton S3Client — keyed on cleaned config fingerprint so env updates invalidate cleanly.
 let _s3Client: S3Client | null = null;
 let _bucket: string | null = null;
+let _configFingerprint: string | null = null;
+let _verifiedUntil = 0;
+
+function buildConfigFingerprint(cfg: { endpoint: string; region: string; bucket: string; keyId: string; appKey: string }): string {
+  return `${cfg.endpoint}|${cfg.region}|${cfg.bucket}|${cfg.keyId}|${cfg.appKey.length}`;
+}
 
 function getS3Client(): { client: S3Client; bucket: string } {
-  if (_s3Client && _bucket) {
+  const cfg = getB2Config();
+  const fp = buildConfigFingerprint(cfg);
+  if (_s3Client && _bucket && _configFingerprint === fp) {
     return { client: _s3Client, bucket: _bucket };
   }
 
-  const { endpoint, region, bucket, keyId, appKey } = getB2Config();
-
   _s3Client = new S3Client({
-    endpoint,
-    region,
+    endpoint: cfg.endpoint,
+    region: cfg.region,
     credentials: {
-      accessKeyId: keyId,
-      secretAccessKey: appKey,
+      accessKeyId: cfg.keyId,
+      secretAccessKey: cfg.appKey,
     },
     // B2 requires path-style addressing (not virtual-hosted-style)
     forcePathStyle: true,
@@ -74,8 +127,45 @@ function getS3Client(): { client: S3Client; bucket: string } {
     responseChecksumValidation: "WHEN_REQUIRED",
   });
 
-  _bucket = bucket;
-  return { client: _s3Client, bucket };
+  _bucket = cfg.bucket;
+  _configFingerprint = fp;
+  _verifiedUntil = 0;
+  return { client: _s3Client, bucket: cfg.bucket };
+}
+
+/**
+ * Verifies B2 S3 authentication and bucket accessibility with a non-mutating HeadObject probe.
+ * A 404 NotFound response confirms valid credentials and bucket access; 403/401/network errors throw cleanly.
+ * Successful verification is cached for 5 minutes per config fingerprint.
+ */
+export async function verifyB2BucketAccess(): Promise<void> {
+  const { client, bucket } = getS3Client();
+  if (Date.now() < _verifiedUntil) {
+    return;
+  }
+
+  try {
+    await client.send(
+      new HeadObjectCommand({
+        Bucket: bucket,
+        Key: ".b2-auth-check",
+      })
+    );
+    _verifiedUntil = Date.now() + 5 * 60 * 1000;
+  } catch (err: unknown) {
+    const sdkErr = err as { name?: string; Code?: string; message?: string; $metadata?: { httpStatusCode?: number } };
+    const status = sdkErr?.$metadata?.httpStatusCode;
+    const code = sdkErr?.Code || sdkErr?.name || "UnknownError";
+
+    if (status === 404 || code === "NotFound" || code === "NoSuchKey") {
+      _verifiedUntil = Date.now() + 5 * 60 * 1000;
+      return;
+    }
+
+    throw new Error(
+      `B2 authentication probe failed (code=${code}, httpStatus=${status ?? "none"}): ${sdkErr?.message || "Check B2_KEY_ID, B2_APPLICATION_KEY, B2_BUCKET_NAME, and B2_ENDPOINT"}`
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------

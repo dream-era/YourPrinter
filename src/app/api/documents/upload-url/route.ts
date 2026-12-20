@@ -27,7 +27,7 @@ import { randomUUID } from "crypto";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser } from "@/lib/auth/get-authenticated-user";
 import { SUPPORTED_MIME_TYPES, MAX_FILE_SIZE_BYTES } from "@/lib/documents/pageCount";
-import { buildObjectKey, getSignedUploadUrl } from "@/lib/storage/b2";
+import * as b2Storage from "@/lib/storage/b2";
 import { checkRateLimit, getStandardLimiter } from "@/lib/security/rate-limit";
 
 // Allowed file extensions — must match the MIME type (defence-in-depth).
@@ -116,7 +116,7 @@ export async function POST(req: NextRequest) {
     // ── 5. Reuse incomplete document on retry, or create a new one ───────────
     const supabaseAdmin = supabase;
     let documentId = randomUUID();
-    let storageKey = buildObjectKey(body.shopId, documentId, body.fileName);
+    let storageKey = b2Storage.buildObjectKey(body.shopId, documentId, body.fileName);
     let reusedExisting = false;
 
     if (body.existingDocumentId) {
@@ -137,7 +137,7 @@ export async function POST(req: NextRequest) {
           );
         }
         documentId = existingDoc.id;
-        storageKey = existingDoc.storage_path || buildObjectKey(body.shopId, documentId, body.fileName);
+        storageKey = existingDoc.storage_path || b2Storage.buildObjectKey(body.shopId, documentId, body.fileName);
         reusedExisting = true;
       }
     }
@@ -180,20 +180,42 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // ── 6. Generate B2 pre-signed PUT URL ─────────────────────────────────────
+    // ── 6. Verify B2 configuration & generate pre-signed PUT URL ──────────────
     let signedUrl: string;
+    const cfgStatus =
+      typeof b2Storage.getB2ConfigStatus === "function"
+        ? b2Storage.getB2ConfigStatus()
+        : null;
     try {
-      signedUrl = await getSignedUploadUrl(storageKey, body.fileType);
+      if (typeof b2Storage.verifyB2BucketAccess === "function") {
+        await b2Storage.verifyB2BucketAccess();
+      }
+      signedUrl = await b2Storage.getSignedUploadUrl(storageKey, body.fileType);
+
+      const parsedUrl = new URL(signedUrl);
+      console.info("[upload-url] Signed B2 PUT URL ready", {
+        documentId,
+        hasEndpoint: cfgStatus?.hasEndpoint ?? true,
+        hasBucket: cfgStatus?.hasBucket ?? true,
+        hasKeyId: cfgStatus?.hasKeyId ?? true,
+        keyIdLength: cfgStatus?.keyIdLength ?? null,
+        hasAppKey: cfgStatus?.hasAppKey ?? true,
+        urlHostname: parsedUrl.hostname,
+        signedContentType: body.fileType,
+        signedHeaders: parsedUrl.searchParams.get("X-Amz-SignedHeaders") || "host",
+      });
     } catch (err: unknown) {
       if (!reusedExisting) {
         await supabase.from("documents").delete().eq("id", documentId);
       }
-      console.error(
-        "[upload-url] B2 URL generation failed:",
-        err instanceof Error ? err.message : "unknown"
-      );
+      const sdkErr = err as { name?: string; Code?: string; message?: string };
+      console.error("[upload-url] B2 URL generation failed", {
+        code: sdkErr?.Code || sdkErr?.name || "B2Error",
+        message: sdkErr?.message || "unknown",
+        configStatus: cfgStatus,
+      });
       return NextResponse.json(
-        { error: "Unable to initialize cloud storage upload. Please try again." },
+        { error: "Unable to initialize cloud storage upload. Please verify B2 storage credentials and try again." },
         { status: 503 }
       );
     }
