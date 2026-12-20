@@ -10,6 +10,7 @@ const plusJakartaSans = Plus_Jakarta_Sans({
 export const metadata: Metadata = {
   title: "YourPrinter - Print made simple, anywhere.",
   description: "Upload your documents, customize print settings, pay online, and pick them up from trusted print shops near you.",
+  manifest: "/manifest.webmanifest",
 };
 
 import { Toaster } from "sonner";

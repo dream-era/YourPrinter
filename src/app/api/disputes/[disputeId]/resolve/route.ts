@@ -9,7 +9,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
-import { requireShopAccess } from "@/lib/auth/require-shop-access";
+import { requireShopPermission } from "@/lib/auth/require-shop-access";
 import { issueRefund } from "@/lib/razorpay/refund";
 import { createNotification } from "@/lib/notifications/create";
 
@@ -44,7 +44,7 @@ export async function POST(req: NextRequest, props: { params: Promise<{ disputeI
     return NextResponse.json({ error: "This dispute has already been resolved" }, { status: 409 });
   }
 
-  const authResult = await requireShopAccess(req, dispute.shop_id);
+  const authResult = await requireShopPermission(req, dispute.shop_id, "disputes:resolve");
   if (!authResult.ok) {
     return NextResponse.json({ error: authResult.error }, { status: authResult.status });
   }
@@ -85,9 +85,23 @@ export async function POST(req: NextRequest, props: { params: Promise<{ disputeI
   }
 
   const remaining = order.amount_paise - order.refunded_amount_paise;
+  if (remaining <= 0) {
+    return NextResponse.json({ error: "Order has already been fully refunded" }, { status: 409 });
+  }
   const amountToRefund = parsed.data.amountPaise ?? remaining;
   if (amountToRefund > remaining) {
     return NextResponse.json({ error: "Refund amount exceeds what remains unrefunded" }, { status: 400 });
+  }
+
+  const { data: inFlightRefund } = await supabase
+    .from("refunds")
+    .select("id")
+    .eq("order_id", dispute.order_id)
+    .eq("status", "processing")
+    .maybeSingle();
+
+  if (inFlightRefund) {
+    return NextResponse.json({ error: "A refund is already in progress for this order" }, { status: 409 });
   }
 
   let refundResult;

@@ -6,13 +6,19 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser } from "@/lib/auth/get-authenticated-user";
+import { requireShopPermission } from "@/lib/auth/require-shop-access";
+import { extractStaffTokenFromRequest, verifyStaffToken } from "@/lib/auth/staff-jwt";
 
 export async function GET(req: NextRequest, props: { params: Promise<{ orderId: string }> }) {
   const params = await props.params;
   const user = await getAuthenticatedUser(req);
-  if (!user) {
+  const staffToken = !user ? extractStaffTokenFromRequest(req) : null;
+  const staffPayload = staffToken ? verifyStaffToken(staffToken) : null;
+
+  if (!user && !staffPayload) {
     return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
   }
 
@@ -20,8 +26,9 @@ export async function GET(req: NextRequest, props: { params: Promise<{ orderId: 
   const { data: order, error } = await supabase
     .from("orders")
     .select(
-      `*, shop:shops (id, name, address, latitude, longitude, logo_url),
-       document:documents (id, original_filename, page_count, mime_type)`
+      `*, shop:shops (id, name, address, contact_phone, latitude, longitude, logo_url),
+       document:documents (id, original_filename, page_count, mime_type, size_bytes),
+       student:profiles!orders_student_id_fkey (id, full_name, phone, avatar_url, role)`
     )
     .eq("id", params.orderId)
     .single();
@@ -30,25 +37,34 @@ export async function GET(req: NextRequest, props: { params: Promise<{ orderId: 
     return NextResponse.json({ error: "Order not found" }, { status: 404 });
   }
 
-  const isStudent = order.student_id === user.id;
+  const isStudent = !!user && order.student_id === user.id;
   let hasShopAccess = false;
   if (!isStudent) {
-    const { data: shop } = await supabase
-      .from("shops")
-      .select("owner_id")
-      .eq("id", order.shop_id)
-      .single();
-    if (shop?.owner_id === user.id) {
-      hasShopAccess = true;
-    } else {
-      const { data: staffRow } = await supabase
-        .from("shop_staff")
-        .select("id")
-        .eq("shop_id", order.shop_id)
-        .eq("user_id", user.id)
-        .eq("active", true)
-        .single();
-      hasShopAccess = !!staffRow;
+    if (staffPayload) {
+      if (staffPayload.shopId === order.shop_id) {
+        const { data: staffRow } = await supabase
+          .from("shop_staff")
+          .select("active")
+          .eq("id", staffPayload.staffId)
+          .single();
+        hasShopAccess = !!staffRow?.active;
+      }
+    } else if (user) {
+      const [{ data: shop }, { data: staffRow }] = await Promise.all([
+        supabase
+          .from("shops")
+          .select("owner_id")
+          .eq("id", order.shop_id)
+          .single(),
+        supabase
+          .from("shop_staff")
+          .select("id")
+          .eq("shop_id", order.shop_id)
+          .eq("user_id", user.id)
+          .eq("active", true)
+          .single(),
+      ]);
+      hasShopAccess = shop?.owner_id === user.id || !!staffRow;
     }
   }
 
@@ -56,7 +72,67 @@ export async function GET(req: NextRequest, props: { params: Promise<{ orderId: 
     return NextResponse.json({ error: "You do not have access to this order" }, { status: 403 });
   }
 
-  // Only expose the pickup code to the student themself and shop staff —
-  // it's already scoped by the query above, included by default.
-  return NextResponse.json({ order });
+  // Enrich customer email only for shop owner/staff views (students already know their own email)
+  let studentEmail: string | null = null;
+  if (!isStudent && order.student_id && supabase.auth?.admin?.getUserById) {
+    const { data: studentAuth } = await supabase.auth.admin.getUserById(order.student_id);
+    studentEmail = studentAuth?.user?.email ?? null;
+  }
+
+  const enrichedOrder = {
+    ...order,
+    student: order.student
+      ? {
+          ...order.student,
+          email: studentEmail ?? (order.student as { email?: string | null }).email ?? null,
+        }
+      : null,
+  };
+
+  return NextResponse.json({ order: enrichedOrder });
+}
+
+const patchOrderNotesSchema = z.object({
+  shopNotes: z.string().max(2000),
+});
+
+export async function PATCH(req: NextRequest, props: { params: Promise<{ orderId: string }> }) {
+  const params = await props.params;
+  const body = await req.json().catch(() => null);
+  const parsed = patchOrderNotesSchema.safeParse(body);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: "Invalid input", details: parsed.error.flatten() },
+      { status: 400 }
+    );
+  }
+
+  const supabase = getServiceRoleClient();
+  const { data: order, error: fetchError } = await supabase
+    .from("orders")
+    .select("id, shop_id")
+    .eq("id", params.orderId)
+    .single();
+
+  if (fetchError || !order) {
+    return NextResponse.json({ error: "Order not found" }, { status: 404 });
+  }
+
+  const authResult = await requireShopPermission(req, order.shop_id, "orders:notes");
+  if (!authResult.ok) {
+    return NextResponse.json({ error: authResult.error }, { status: authResult.status });
+  }
+
+  const { data: updated, error: updateError } = await supabase
+    .from("orders")
+    .update({ shop_notes: parsed.data.shopNotes })
+    .eq("id", params.orderId)
+    .select("id, shop_notes")
+    .single();
+
+  if (updateError) {
+    return NextResponse.json({ error: "Failed to save shop notes" }, { status: 500 });
+  }
+
+  return NextResponse.json({ order: updated });
 }

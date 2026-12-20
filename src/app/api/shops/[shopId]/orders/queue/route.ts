@@ -6,13 +6,13 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
-import { requireShopAccess } from "@/lib/auth/require-shop-access";
+import { requireShopPermission } from "@/lib/auth/require-shop-access";
 
 const QUEUE_STATUSES = ["accepted", "printing", "ready"] as const;
 
 export async function GET(req: NextRequest, props: { params: Promise<{ shopId: string }> }) {
   const params = await props.params;
-  const authResult = await requireShopAccess(req, params.shopId);
+  const authResult = await requireShopPermission(req, params.shopId, "orders:view");
   if (!authResult.ok) {
     return NextResponse.json({ error: authResult.error }, { status: authResult.status });
   }
@@ -21,8 +21,7 @@ export async function GET(req: NextRequest, props: { params: Promise<{ shopId: s
   const { data: orders, error } = await supabase
     .from("orders")
     .select(
-      `id, status, print_options, amount_paise, pickup_code, created_at, accepted_at,
-       printing_started_at, ready_at, assigned_staff_id,
+      `*,
        student:profiles!orders_student_id_fkey (full_name, phone),
        document:documents (id, original_filename, page_count, mime_type)`
     )

@@ -1,6 +1,12 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { env } from "@/lib/env";
+import {
+  getRouteRedirectPath,
+  resolveVerifiedRole,
+  type VerifiedAppRole,
+} from "@/lib/auth/route-guard";
+import { verifyStaffTokenEdge } from "@/lib/auth/staff-cookie-edge";
 
 export async function updateSession(request: NextRequest) {
   let supabaseResponse = NextResponse.next({
@@ -28,26 +34,61 @@ export async function updateSession(request: NextRequest) {
     }
   );
 
-  let user = null;
-  let role: string | null = null;
-  try {
-    const response = await supabase.auth.getUser();
-    user = response.data.user;
-    
-    if (user) {
-      // Use user metadata for fast edge-compatible role checking without database roundtrips
-      role = user.user_metadata?.role || "student";
-    }
-  } catch (e) {
-    // Ignore network errors in middleware
-  }
-
   const pathname = request.nextUrl.pathname;
-
   const isShopRoute = pathname.startsWith("/shop") || pathname.startsWith("/dashboard");
   const isCustomerRoute = pathname.startsWith("/customer");
   const isAdminRoute = pathname.startsWith("/admin");
-  const isProtectedRoute = isShopRoute || isCustomerRoute || isAdminRoute;
+  const isAuthEntry = pathname.startsWith("/auth/login") || pathname.startsWith("/auth/signup");
+  const needsRoleCheck = isShopRoute || isCustomerRoute || isAdminRoute || isAuthEntry;
+
+  const hasSupabaseSessionCookie = request.cookies
+    .getAll()
+    .some((c) => c.name.startsWith("sb-") && c.name.includes("auth-token"));
+
+  // Skip remote auth round-trip completely on unauthenticated public requests.
+  if (!hasSupabaseSessionCookie && !needsRoleCheck) {
+    return supabaseResponse;
+  }
+
+  let user = null;
+  let role: VerifiedAppRole | null = null;
+  try {
+    if (hasSupabaseSessionCookie) {
+      const response = await supabase.auth.getUser();
+      user = response.data.user;
+    }
+
+    if (user && needsRoleCheck) {
+      // Authoritative role lookup via RLS-protected database tables (never trust user_metadata).
+      const [{ data: profile }, { data: ownedShop }, { data: staffMembership }] =
+        await Promise.all([
+          supabase.from("profiles").select("role").eq("id", user.id).maybeSingle(),
+          supabase.from("shops").select("id").eq("owner_id", user.id).limit(1).maybeSingle(),
+          supabase
+            .from("shop_staff")
+            .select("id")
+            .eq("user_id", user.id)
+            .eq("active", true)
+            .limit(1)
+            .maybeSingle(),
+        ]);
+
+      role = resolveVerifiedRole({
+        profileRole: profile?.role,
+        ownsShop: !!ownedShop,
+        isActiveStaff: !!staffMembership,
+        appMetadataRole: (user.app_metadata?.role as string | undefined) ?? null,
+      });
+    } else if (!user && needsRoleCheck) {
+      const staffCookie = request.cookies.get("staff_session")?.value;
+      const staffPayload = await verifyStaffTokenEdge(staffCookie);
+      if (staffPayload) {
+        role = "staff";
+      }
+    }
+  } catch {
+    // Ignore transient network errors in middleware
+  }
 
   const createRedirect = (url: URL) => {
     const response = NextResponse.redirect(url);
@@ -57,34 +98,13 @@ export async function updateSession(request: NextRequest) {
     return response;
   };
 
-  if (isProtectedRoute && !user) {
+  const redirectTarget = getRouteRedirectPath(pathname, role);
+  if (redirectTarget) {
     const url = request.nextUrl.clone();
-    url.pathname = "/auth/login";
-    url.searchParams.set("redirectTo", pathname);
-    return createRedirect(url);
-  }
-
-  // Role-based routing
-  if (user && role) {
-    // Student trying to access shop routes
-    if (isShopRoute && role === "student") {
-      const url = request.nextUrl.clone();
-      url.pathname = "/customer/shops";
-      return createRedirect(url);
+    url.pathname = redirectTarget;
+    if (redirectTarget === "/auth/login") {
+      url.searchParams.set("redirectTo", pathname);
     }
-    
-    // Owner trying to access student routes
-    if (isCustomerRoute && role === "owner") {
-      const url = request.nextUrl.clone();
-      url.pathname = "/shop/orders";
-      return createRedirect(url);
-    }
-  }
-
-  // Redirect authenticated users away from auth pages (login/register)
-  if (user && (pathname.startsWith("/auth/login") || pathname.startsWith("/auth/signup"))) {
-    const url = request.nextUrl.clone();
-    url.pathname = role === "owner" ? "/shop/orders" : "/customer/shops";
     return createRedirect(url);
   }
 

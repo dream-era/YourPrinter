@@ -3,15 +3,19 @@
 import React, { useState, useEffect, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { createClient } from "@/lib/supabase/client";
-import QRCode from "react-qr-code";
-import confetti from "canvas-confetti";
-import { 
-  ArrowLeft, Share, Users, CheckCircle2, 
-  Map, Phone, MessageCircle, AlertTriangle, 
-  FileText, ChevronDown, ChevronUp, RefreshCw, Heart, Share2, Check
+import {
+  ArrowLeft, Share, Users, CheckCircle2,
+  Map, Phone, MessageCircle, AlertTriangle,
+  FileText, ChevronDown, ChevronUp, RefreshCw, Heart, Download, Check, Loader2
 } from "lucide-react";
 import { useRouter } from "next/navigation";
+import { toast } from "sonner";
 import OrderChat from "@/components/chat/OrderChat";
+import { getDisplayOrderNumber } from "@/lib/orders/order-number";
+import {
+  buildReceiptDataFromOrder,
+  downloadReceiptPdf,
+} from "@/lib/receipt/generate-receipt-pdf";
 
 type OrderTrackingClientProps = {
   orderId: string;
@@ -25,8 +29,13 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
   const [error, setError] = useState<string | null>(null);
   const [showSummary, setShowSummary] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [showDisputeModal, setShowDisputeModal] = useState(false);
+  const [disputeReason, setDisputeReason] = useState("");
+  const [submittingDispute, setSubmittingDispute] = useState(false);
+  const [downloadingReceipt, setDownloadingReceipt] = useState(false);
   const supabase = createClient();
   const confettiFired = useRef(false);
+  const chatSectionRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -60,11 +69,26 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
           table: "orders",
           filter: `id=eq.${orderId}`,
         },
-        (payload) => {
-          setOrder((prev: any) => ({ ...prev, ...payload.new }));
+        async (payload) => {
+          // Re-fetch from API to keep joined relations intact
+          try {
+            const res = await fetch(`/api/orders/${orderId}`);
+            if (res.ok) {
+              const data = await res.json();
+              if (mounted && data.order) {
+                setOrder(data.order);
+                return;
+              }
+            }
+          } catch {}
+          if (mounted) setOrder((prev: any) => ({ ...prev, ...payload.new }));
         }
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED" && mounted) {
+          fetchOrder();
+        }
+      });
 
     return () => {
       mounted = false;
@@ -72,20 +96,25 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
     };
   }, [orderId, supabase]);
 
-  // Fire confetti when order becomes ready
+  // Fire confetti when order becomes ready (dynamically loaded to slim initial bundle)
+  const orderStatus = order?.status;
   useEffect(() => {
-    if (order && order.status === 'ready_for_pickup' && !confettiFired.current) {
-      confetti({
-        particleCount: 100,
-        spread: 70,
-        origin: { y: 0.3 },
-        colors: ['#22C55E', '#16A34A', '#4ADE80', '#DFFF3E']
-      });
+    if ((orderStatus === "ready" || orderStatus === "ready_for_pickup") && !confettiFired.current) {
       confettiFired.current = true;
+      import("canvas-confetti")
+        .then((mod) => {
+          mod.default({
+            particleCount: 100,
+            spread: 70,
+            origin: { y: 0.3 },
+            colors: ["#22C55E", "#16A34A", "#4ADE80", "#DFFF3E"],
+          });
+        })
+        .catch(() => {});
     }
-  }, [order?.status]);
+  }, [orderStatus]);
 
-  const stepReady = order && ["ready_for_pickup", "completed"].includes(order.status);
+  const stepReady = order && ["ready", "completed"].includes(order.status);
 
   if (isLoading) {
     return (
@@ -103,8 +132,8 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
   // Derived state
   const isCancelled = order.status === "cancelled";
   
-  const stepReceived = ["accepted", "processing", "ready_for_pickup", "completed"].includes(order.status);
-  const stepPrinting = ["processing", "ready_for_pickup", "completed"].includes(order.status);
+  const stepReceived = ["accepted", "printing", "ready", "completed"].includes(order.status);
+  const stepPrinting = ["printing", "ready", "completed"].includes(order.status);
   const stepCompleted = order.status === "completed";
 
   const formattedTime = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(order.created_at || order.createdAt));
@@ -123,18 +152,112 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
 
   const handleRefresh = async () => {
     setIsRefreshing(true);
-    // In a real app, you would fetch from API. We simulate delay here since Realtime does it automatically anyway.
-    setTimeout(() => setIsRefreshing(false), 800);
+    try {
+      const res = await fetch(`/api/orders/${orderId}`);
+      if (res.ok) {
+        const data = await res.json();
+        if (data.order) setOrder(data.order);
+      }
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
+  const shortOrderId = getDisplayOrderNumber({
+    id: String(order.id || orderId),
+    daily_order_number: order.daily_order_number,
+    order_number: order.order_number || order.orderNumber,
+  });
+  const isPaidOrder =
+    Boolean(order.paid_at || order.razorpay_payment_id) ||
+    ["accepted", "printing", "ready", "completed"].includes(order.status);
+
+  const handleDownloadReceipt = async () => {
+    setDownloadingReceipt(true);
+    try {
+      await downloadReceiptPdf(buildReceiptDataFromOrder(order));
+    } catch {
+      toast.error("Unable to generate receipt PDF");
+    } finally {
+      setDownloadingReceipt(false);
+    }
+  };
+
+  const handleDirections = () => {
+    const lat = order.shop?.latitude;
+    const lng = order.shop?.longitude;
+    const addr = order.shop?.address;
+    if (typeof lat === "number" && typeof lng === "number" && (lat !== 0 || lng !== 0)) {
+      window.open(`https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`, "_blank", "noopener,noreferrer");
+    } else if (addr) {
+      window.open(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}`, "_blank", "noopener,noreferrer");
+    } else {
+      toast.info("Shop location details are unavailable.");
+    }
+  };
+
+  const handleCallShop = () => {
+    const phone = order.shop?.contact_phone || order.shop?.phone;
+    if (phone && phone !== "N/A") {
+      window.location.href = `tel:${phone}`;
+    } else {
+      toast.info("Shop phone number is not available.");
+    }
+  };
+
+  const handleChatSupport = () => {
+    chatSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+
+  const handleOpenDispute = () => {
+    if (!["ready", "completed"].includes(order.status)) {
+      toast.info("Issues can be reported once the order is ready or completed. Contact the shop via chat below for active jobs.");
+      return;
+    }
+    setShowDisputeModal(true);
+  };
+
+  const handleSubmitDispute = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = disputeReason.trim();
+    if (trimmed.length < 10) {
+      toast.error("Please describe the issue in at least 10 characters.");
+      return;
+    }
+    setSubmittingDispute(true);
+    try {
+      const res = await fetch(`/api/orders/${orderId}/dispute`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: trimmed }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json.error || "Failed to submit issue report");
+      }
+      toast.success("Issue reported! The shop has been notified.");
+      setShowDisputeModal(false);
+      setDisputeReason("");
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to submit issue report";
+      toast.error(message);
+    } finally {
+      setSubmittingDispute(false);
+    }
   };
 
   const getStatusBadge = () => {
     switch (order.status) {
-      case "pending": return { text: "Queued", color: "bg-blue-100 text-[#2563EB]" };
+      case "pending_payment":
+      case "pending": return { text: "Pending Payment", color: "bg-yellow-100 text-yellow-800" };
       case "accepted": return { text: "Accepted", color: "bg-blue-100 text-[#2563EB]" };
-      case "processing": return { text: "Printing", color: "bg-blue-100 text-[#2563EB]" };
-      case "ready_for_pickup": return { text: "Ready", color: "bg-green-100 text-green-700" };
+      case "printing": return { text: "Printing", color: "bg-orange-100 text-orange-800" };
+      case "ready": return { text: "Ready", color: "bg-green-100 text-green-700" };
       case "completed": return { text: "Completed", color: "bg-green-100 text-green-700" };
       case "cancelled": return { text: "Cancelled", color: "bg-red-100 text-red-700" };
+      case "failed": return { text: "Payment Failed", color: "bg-red-100 text-red-700" };
       default: return { text: "Unknown", color: "bg-gray-100 text-gray-700" };
     }
   };
@@ -142,7 +265,7 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
   const badge = getStatusBadge();
 
   // ----- RENDER READY FOR PICKUP STATE -----
-  if (order.status === "ready_for_pickup") {
+  if (order.status === "ready") {
     return (
       <div className="min-h-screen bg-[#F8FAFC] text-slate-900 pb-20 font-sans">
         {/* Top App Bar */}
@@ -183,42 +306,77 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
               </div>
               <div>
                 <h2 className="text-[22px] font-bold leading-tight">Your order is ready!</h2>
-                <p className="text-white/90 text-[15px] font-medium mt-0.5">Order #{order.order_number || order.orderNumber}</p>
+                <p className="text-white/90 text-[15px] font-medium mt-0.5">Order #{shortOrderId}</p>
               </div>
             </div>
           </motion.div>
 
-          {/* Pickup Card */}
-          <motion.div 
+          {/* Order Number & Counter Collection Card */}
+          <motion.div
             initial={{ opacity: 0, scale: 0.95 }}
             animate={{ opacity: 1, scale: 1 }}
             transition={{ delay: 0.1 }}
-            className="bg-white rounded-[24px] p-6 shadow-[0_4px_24px_rgb(0,0,0,0.04)] border border-gray-100/50 flex flex-col items-center"
+            className="bg-white rounded-[24px] p-6 shadow-[0_4px_24px_rgb(0,0,0,0.04)] border border-gray-100/50 flex flex-col items-center text-center"
           >
-            <div className="w-full text-left mb-6">
-              <h2 className="text-2xl font-black text-slate-900 tracking-tight">Ready for Pickup</h2>
-              <p className="text-slate-500 text-[15px] font-medium mt-1">Today at {formattedTime}</p>
+            <div className="w-full flex items-center justify-between gap-3 mb-5 text-left">
+              <div>
+                <h2 className="text-2xl font-black text-slate-900 tracking-tight">Ready at Counter</h2>
+                <p className="text-slate-500 text-sm font-medium mt-0.5">Today at {formattedTime}</p>
+              </div>
+              <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-black uppercase tracking-wider shrink-0">
+                {isPaidOrder ? "PAID" : order.status}
+              </span>
             </div>
 
-            <p className="text-slate-600 text-sm font-semibold mb-4 text-center">
-              Show this QR code at the counter
-            </p>
-
-            {/* QR Code Container */}
-            <div className="bg-white p-6 rounded-[24px] shadow-[0_8px_30px_rgb(0,0,0,0.06)] border border-gray-100 w-fit mx-auto mb-6">
-              <QRCode 
-                value={`order_id: ${order.id}\npickup_token: ${order.pickup_code || order.pickupCode}`} 
-                size={200} 
-                level="H" // High error correction
-              />
+            <div className="w-full rounded-3xl bg-[#E9F0FF]/70 border-2 border-[#2A5BE9]/25 py-6 px-4 mb-5">
+              <span className="block text-xs font-extrabold uppercase tracking-[0.2em] text-[#2A5BE9]">
+                ORDER NUMBER
+              </span>
+              <span className="block text-6xl font-black text-slate-900 tracking-tight mt-1 leading-none">
+                {shortOrderId}
+              </span>
+              <p className="text-xs text-slate-600 font-medium mt-3">
+                Show this order number or your receipt at the {order.shop?.name || "shop"} counter to collect your printout.
+              </p>
             </div>
 
-            {/* Share QR Button */}
-            <button 
-              onClick={handleShare}
-              className="w-full max-w-[280px] bg-white text-[#2563EB] border-2 border-blue-100 font-bold text-base py-3.5 rounded-[16px] hover:bg-blue-50 transition-colors flex items-center justify-center gap-2"
+            <div className="w-full rounded-2xl bg-slate-50 border border-slate-100 p-4 text-left space-y-2 text-sm mb-5">
+              <div className="flex justify-between gap-3">
+                <span className="text-slate-500">Printing Status</span>
+                <span className="font-bold text-emerald-700">Ready for Collection</span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-slate-500">Document</span>
+                <span className="font-bold text-slate-900 truncate max-w-[200px]">
+                  {order.document?.original_filename || order.document?.fileName || "Document"}
+                </span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-slate-500">Pages &amp; Copies</span>
+                <span className="font-semibold text-slate-900">
+                  {order.document?.page_count || order.totalPages || 1} pages &middot; {order.print_options?.copies || order.copies || 1} copy
+                </span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-slate-500">Amount Paid</span>
+                <span className="font-bold text-[#2A5BE9]">
+                  ₹{order.amount_paise ? (order.amount_paise / 100).toFixed(2) : order.totalAmount}
+                </span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleDownloadReceipt}
+              disabled={downloadingReceipt}
+              className="w-full max-w-[300px] bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white font-bold text-sm py-3.5 rounded-[16px] shadow-md shadow-[#2A5BE9]/20 transition-colors flex items-center justify-center gap-2 disabled:opacity-60"
             >
-              <Share2 className="w-5 h-5" /> Share QR
+              {downloadingReceipt ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Download className="w-4 h-4" />
+              )}
+              Download Receipt (PDF)
             </button>
           </motion.div>
 
@@ -258,10 +416,10 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
               </div>
               
               <div className="flex gap-3 mt-2">
-                <button className="flex-1 bg-white border-2 border-blue-100 text-[#2563EB] font-bold py-3 rounded-[16px] flex items-center justify-center gap-2 hover:bg-blue-50 transition-colors">
+                <button onClick={handleDirections} className="flex-1 bg-white border-2 border-blue-100 text-[#2563EB] font-bold py-3 rounded-[16px] flex items-center justify-center gap-2 hover:bg-blue-50 transition-colors">
                   <Map className="w-4 h-4" /> Directions
                 </button>
-                <button className="flex-1 bg-white border-2 border-gray-100 text-slate-700 font-bold py-3 rounded-[16px] flex items-center justify-center gap-2 hover:bg-gray-50 transition-colors">
+                <button onClick={handleCallShop} className="flex-1 bg-white border-2 border-gray-100 text-slate-700 font-bold py-3 rounded-[16px] flex items-center justify-center gap-2 hover:bg-gray-50 transition-colors">
                   <Phone className="w-4 h-4" /> Call Shop
                 </button>
               </div>
@@ -291,7 +449,7 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
         </div>
       </header>
 
-      <main className="max-w-[700px] mx-auto p-4 flex flex-col gap-5">
+      <main className="max-w-3xl mx-auto p-4 flex flex-col gap-5">
         
         {/* Live Queue Banner */}
         <AnimatePresence mode="popLayout">
@@ -319,24 +477,105 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
 
         {/* Order Card */}
         <div className="bg-white rounded-[24px] p-6 shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-gray-100/50">
-          <div className="flex items-start justify-between mb-8">
+          <div className="flex items-start justify-between gap-3 mb-6">
             <div>
-              <h2 className="text-2xl font-black text-slate-900 tracking-tight">#{order.order_number || order.orderNumber}</h2>
+              <span className="block text-[11px] font-extrabold uppercase tracking-wider text-[#2A5BE9]">
+                Order Number
+              </span>
+              <h2 className="text-3xl font-black text-slate-900 tracking-tight">#{shortOrderId}</h2>
               <p className="text-slate-500 text-sm font-medium mt-1">Placed today at {formattedTime}</p>
             </div>
-            <motion.div 
-              key={badge.text}
-              initial={{ scale: 0.8, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              className={`px-4 py-1.5 rounded-full text-sm font-bold ${badge.color}`}
-            >
-              {badge.text}
-            </motion.div>
+            <div className="flex flex-col items-end gap-1.5">
+              <motion.div
+                key={badge.text}
+                initial={{ scale: 0.8, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                className={`px-4 py-1.5 rounded-full text-sm font-bold ${badge.color}`}
+              >
+                {badge.text}
+              </motion.div>
+              {isPaidOrder && (
+                <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[11px] font-black uppercase tracking-wider">
+                  PAID
+                </span>
+              )}
+            </div>
           </div>
 
-          {/* Timeline */}
+          {isPaidOrder && (
+            <div className="mb-6">
+              <button
+                type="button"
+                onClick={handleDownloadReceipt}
+                disabled={downloadingReceipt}
+                className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-[#E9F0FF] text-[#2A5BE9] hover:bg-blue-100 font-bold text-xs inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+              >
+                {downloadingReceipt ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                Download Payment Receipt (PDF)
+              </button>
+            </div>
+          )}
+
+          {/* Timeline: Horizontal on Tablet/Desktop, Vertical on Mobile */}
           {!isCancelled ? (
-            <div className="relative pl-4 space-y-10 before:absolute before:inset-0 before:ml-[23px] before:w-[2px] before:-translate-x-px before:bg-gray-200">
+            <>
+              {/* Desktop & Tablet Horizontal Progress Tracker */}
+              <div className="hidden md:block mb-6">
+                <div className="grid grid-cols-4 gap-3 relative">
+                  {[
+                    { key: "accepted", title: "Order Received", desc: "Confirmed by shop", done: stepReceived, active: order.status === "accepted" || order.status === "pending_payment" },
+                    { key: "printing", title: "Printing", desc: order.status === "printing" ? "Currently printing" : stepReady ? "Print done" : "In queue", done: stepPrinting, active: order.status === "printing" },
+                    { key: "ready", title: "Ready for Counter", desc: stepReady ? `Show Order #${shortOrderId}` : "Pending finish", done: stepReady, active: order.status === "ready" },
+                    { key: "completed", title: "Collected", desc: stepCompleted ? "Delivered" : "At counter", done: stepCompleted, active: order.status === "completed" },
+                  ].map((stage, idx) => (
+                    <div key={stage.key} className="relative flex flex-col items-center text-center">
+                      {idx < 3 && (
+                        <div
+                          className={`absolute top-4 left-[calc(50%+16px)] right-[calc(-50%+16px)] h-0.5 ${
+                            stage.done ? "bg-[#2A5BE9]" : "bg-slate-200"
+                          }`}
+                        />
+                      )}
+                      <div
+                        className={`relative z-10 w-8 h-8 rounded-full border-2 flex items-center justify-center transition-colors ${
+                          stage.done
+                            ? "bg-[#2A5BE9] border-[#2A5BE9] text-white"
+                            : "bg-white border-slate-200 text-slate-400"
+                        } ${stage.active ? "ring-4 ring-[#E9F0FF]" : ""}`}
+                      >
+                        {stage.done ? <CheckCircle2 className="w-4 h-4" /> : <span className="text-xs font-bold">{idx + 1}</span>}
+                      </div>
+                      <h3 className={`mt-3 text-sm font-bold ${stage.done ? "text-slate-900" : "text-slate-400"}`}>
+                        {stage.title}
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-0.5">{stage.desc}</p>
+                    </div>
+                  ))}
+                </div>
+                {order.status === "printing" && (
+                  <div className="mt-5 bg-[#E9F0FF]/50 border border-[#A5B4DE]/40 rounded-2xl p-4">
+                    <div className="flex justify-between text-xs font-bold text-[#2A5BE9] mb-2">
+                      <span>Printing in progress...</span>
+                      <span>Live status</span>
+                    </div>
+                    <div className="w-full h-2 bg-slate-200 rounded-full overflow-hidden relative">
+                      <motion.div
+                        className="absolute top-0 bottom-0 left-0 bg-[#2A5BE9]"
+                        initial={{ left: "-100%", width: "100%" }}
+                        animate={{ left: "100%" }}
+                        transition={{ ease: "linear", duration: 1.5, repeat: Infinity }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Mobile Vertical Timeline */}
+              <div className="md:hidden relative pl-4 space-y-8 before:absolute before:inset-0 before:ml-[23px] before:w-[2px] before:-translate-x-px before:bg-gray-200">
               
               {/* Order Received */}
               <div className="relative z-10 flex gap-5 group">
@@ -358,18 +597,18 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
                 <motion.div 
                   initial={false}
                   animate={{ backgroundColor: stepPrinting ? "#2563EB" : "#fff", borderColor: stepPrinting ? "#2563EB" : "#e5e7eb" }}
-                  className={`w-[22px] h-[22px] mt-1 shrink-0 rounded-full border-2 flex items-center justify-center transition-colors duration-500 ${order.status === 'processing' ? 'shadow-[0_0_15px_rgba(37,99,235,0.4)] ring-4 ring-blue-50' : ''}`}
+                  className={`w-[22px] h-[22px] mt-1 shrink-0 rounded-full border-2 flex items-center justify-center transition-colors duration-500 ${order.status === 'printing' ? 'shadow-[0_0_15px_rgba(37,99,235,0.4)] ring-4 ring-blue-50' : ''}`}
                 >
                   {stepPrinting && <CheckCircle2 className="w-4 h-4 text-white" />}
                 </motion.div>
                 <div className="w-full">
                   <h3 className={`font-bold text-[17px] ${stepPrinting ? 'text-slate-900' : 'text-slate-400'}`}>Printing</h3>
                   <p className="text-slate-500 text-[14px] mt-0.5 font-medium">
-                    {order.status === 'processing' ? 'Currently printing' : stepReady ? 'Printing completed' : 'Waiting for printer'}
+                    {order.status === 'printing' ? 'Currently printing' : stepReady ? 'Printing completed' : 'Waiting for printer'}
                   </p>
                   
                   <AnimatePresence>
-                    {order.status === 'processing' && (
+                    {order.status === 'printing' && (
                       <motion.div 
                         initial={{ opacity: 0, height: 0 }}
                         animate={{ opacity: 1, height: "auto" }}
@@ -411,6 +650,7 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
               </div>
 
             </div>
+            </>
           ) : (
             <div className="p-4 bg-red-50 text-red-700 rounded-2xl font-bold flex items-center gap-3">
               <AlertTriangle className="w-5 h-5" />
@@ -437,10 +677,10 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
           </div>
           
           <div className="flex gap-3">
-            <button className="flex-1 bg-blue-50 text-[#2563EB] font-bold py-3.5 rounded-[16px] flex items-center justify-center gap-2 hover:bg-blue-100 transition-colors">
+            <button onClick={handleDirections} className="flex-1 bg-blue-50 text-[#2563EB] font-bold py-3.5 rounded-[16px] flex items-center justify-center gap-2 hover:bg-blue-100 transition-colors">
               <Map className="w-4 h-4" /> Directions
             </button>
-            <button className="flex-1 bg-gray-50 text-slate-700 font-bold py-3.5 rounded-[16px] flex items-center justify-center gap-2 hover:bg-gray-100 transition-colors border border-gray-100">
+            <button onClick={handleCallShop} className="flex-1 bg-gray-50 text-slate-700 font-bold py-3.5 rounded-[16px] flex items-center justify-center gap-2 hover:bg-gray-100 transition-colors border border-gray-100">
               <Phone className="w-4 h-4" /> Call Shop
             </button>
           </div>
@@ -497,21 +737,68 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
         <div className="text-center mt-4 mb-8">
           <p className="text-slate-500 text-sm font-medium mb-3">Need Help?</p>
           <div className="flex justify-center gap-3">
-            <button className="bg-white border border-gray-200 text-slate-700 px-4 py-2 rounded-xl text-sm font-bold shadow-sm flex items-center gap-2 hover:bg-gray-50 transition-colors">
+            <button onClick={handleChatSupport} className="bg-white border border-gray-200 text-slate-700 px-4 py-2 rounded-xl text-sm font-bold shadow-sm flex items-center gap-2 hover:bg-gray-50 transition-colors">
               <MessageCircle className="w-4 h-4" /> Chat Support
             </button>
-            <button className="bg-white border border-gray-200 text-slate-700 px-4 py-2 rounded-xl text-sm font-bold shadow-sm hover:bg-gray-50 transition-colors">
+            <button onClick={handleOpenDispute} className="bg-white border border-gray-200 text-slate-700 px-4 py-2 rounded-xl text-sm font-bold shadow-sm hover:bg-gray-50 transition-colors">
               Report Issue
             </button>
           </div>
         </div>
 
         {/* Real-time Chat */}
-        <div className="mb-4">
+        <div ref={chatSectionRef} className="mb-4">
           <OrderChat orderId={orderId} />
         </div>
 
       </main>
+
+      {showDisputeModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !submittingDispute && setShowDisputeModal(false)}
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleSubmitDispute}
+            className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-md w-full p-6 space-y-4"
+          >
+            <div>
+              <h3 className="text-lg font-bold text-slate-900">Report an Issue</h3>
+              <p className="text-xs text-slate-500 mt-1">
+                Describe what went wrong with Order #{shortOrderId}. The shop will review your report for resolution or refund.
+              </p>
+            </div>
+            <textarea
+              required
+              minLength={10}
+              maxLength={1000}
+              rows={4}
+              value={disputeReason}
+              onChange={(e) => setDisputeReason(e.target.value)}
+              placeholder="e.g. Pages are smudged / binding is damaged..."
+              className="w-full p-3.5 rounded-2xl border border-slate-200 text-sm focus:outline-none focus:border-blue-600 resize-none"
+            />
+            <div className="flex gap-3">
+              <button
+                type="button"
+                disabled={submittingDispute}
+                onClick={() => setShowDisputeModal(false)}
+                className="flex-1 py-3 rounded-2xl bg-slate-100 text-slate-700 text-sm font-bold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submittingDispute}
+                className="flex-1 py-3 rounded-2xl bg-blue-600 text-white text-sm font-bold hover:bg-blue-700 disabled:opacity-50"
+              >
+                {submittingDispute ? "Submitting..." : "Submit Report"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

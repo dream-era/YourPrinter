@@ -51,6 +51,10 @@ export async function calculateOrderPrice(
     throw new Error("Document does not belong to the specified shop.");
   }
 
+  if (options.pageRangeEnd && doc.page_count && options.pageRangeEnd > doc.page_count) {
+    throw new Error(`Page range end (${options.pageRangeEnd}) exceeds document page count (${doc.page_count}).`);
+  }
+
   const pageCount =
     options.pageRangeStart && options.pageRangeEnd
       ? options.pageRangeEnd - options.pageRangeStart + 1
@@ -84,7 +88,7 @@ export async function calculateOrderPrice(
     spiral: pricing.spiral_binding_rate_paise ?? 0,
     hardbound: pricing.hardbound_rate_paise ?? 0,
   };
-  const bindingAmountPaise = bindingRates[options.binding] * options.copies;
+  const bindingAmountPaise = (bindingRates[options.binding] ?? 0) * options.copies;
 
   const laminationAmountPaise = options.lamination
     ? (pricing.lamination_rate_paise ?? 0) * pageCount * options.copies

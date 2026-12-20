@@ -17,6 +17,7 @@
 import {
   S3Client,
   PutObjectCommand,
+  GetObjectCommand,
   HeadObjectCommand,
   DeleteObjectCommand,
   type HeadObjectCommandOutput,
@@ -66,6 +67,11 @@ function getS3Client(): { client: S3Client; bucket: string } {
     },
     // B2 requires path-style addressing (not virtual-hosted-style)
     forcePathStyle: true,
+    // @aws-sdk/client-s3 >=3.729 injects empty-body CRC32 checksum query params
+    // into presigned PutObject URLs unless restricted to WHEN_REQUIRED, which
+    // causes direct browser binary PUT uploads to fail against Backblaze B2.
+    requestChecksumCalculation: "WHEN_REQUIRED",
+    responseChecksumValidation: "WHEN_REQUIRED",
   });
 
   _bucket = bucket;
@@ -214,6 +220,36 @@ export async function headFile(
   try {
     const command = new HeadObjectCommand({ Bucket: bucket, Key: key });
     return await client.send(command);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read the leading bytes of an object from B2 for magic-byte verification.
+ * Returns null if the object cannot be read.
+ */
+export async function readFileHeaderBytes(
+  key: string,
+  byteCount = 16
+): Promise<Uint8Array | null> {
+  const { client, bucket } = getS3Client();
+  try {
+    const command = new GetObjectCommand({
+      Bucket: bucket,
+      Key: key,
+      Range: `bytes=0-${Math.max(1, byteCount - 1)}`,
+    });
+    const res = await client.send(command);
+    if (!res.Body) return null;
+    if (typeof (res.Body as any).transformToByteArray === "function") {
+      return await (res.Body as any).transformToByteArray();
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of res.Body as AsyncIterable<Uint8Array>) {
+      chunks.push(Buffer.from(chunk));
+    }
+    return new Uint8Array(Buffer.concat(chunks));
   } catch {
     return null;
   }

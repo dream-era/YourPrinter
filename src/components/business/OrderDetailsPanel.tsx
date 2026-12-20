@@ -1,15 +1,17 @@
 "use client";
 
 import React, { useEffect, useState, useCallback, useRef } from "react";
-import { motion, AnimatePresence } from "framer-motion";
+import { motion } from "framer-motion";
 import { 
   X, Phone, Mail, FileText, 
-  Printer, CheckCircle2, AlertCircle, RefreshCw, Eye, Download, 
-  Image as ImageIcon, Trash2, QrCode
+  CheckCircle2, AlertCircle, RefreshCw, Eye, Download, 
+  Image as ImageIcon, Trash2
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { toast } from "sonner";
 import OrderChat from "@/components/chat/OrderChat";
+import { formatBindingLabel, normalizeBinding } from "@/lib/validations/payment";
+import { getDisplayOrderNumber } from "@/lib/orders/order-number";
 
 export default function OrderDetailsPanel({ 
   orderId, 
@@ -25,7 +27,10 @@ export default function OrderDetailsPanel({
   const [error, setError] = useState<string | null>(null);
   const [savingNotes, setSavingNotes] = useState(false);
   const [shopNotes, setShopNotes] = useState("");
+  const [updatingStatus, setUpdatingStatus] = useState(false);
   const notesTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+
+  const notesInitializedRef = useRef(false);
 
   const supabase = createClient();
 
@@ -33,46 +38,36 @@ export default function OrderDetailsPanel({
     try {
       setLoading(true);
       setError(null);
-      
-      const { data, error: fetchError } = await supabase
-        .from('orders')
-        .select(`
-          *,
-          student:profiles!orders_student_id_fkey(
-            id, full_name, phone, avatar_url, role
-          ),
-          staff:profiles!orders_assigned_staff_id_fkey(
-            id, full_name
-          ),
-          document:documents(
-            id, original_filename, mime_type, size_bytes, page_count, storage_path, created_at
-          ),
-          history:order_status_history(
-            id, from_status, to_status, created_at, note, 
-            changer:profiles!order_status_history_changed_by_fkey(full_name)
-          ),
-          print_jobs(
-            id, status, created_at, claimed_at, completed_at, last_error,
-            agent:shop_agents(name, active, last_seen_at)
-          )
-        `)
-        .eq('id', orderId)
-        .single();
 
-      if (fetchError) throw fetchError;
-      
-      setOrder(data);
-      if (!shopNotes) setShopNotes(data.shop_notes || "");
+      const res = await fetch(`/api/orders/${orderId}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.order) {
+        throw new Error(data.error || `Failed to load order (${res.status})`);
+      }
+
+      setOrder(data.order);
+      if (!notesInitializedRef.current) {
+        setShopNotes(data.order.shop_notes || "");
+        notesInitializedRef.current = true;
+      }
     } catch (err: any) {
-      console.error("SUPABASE ERROR:", err, "KEYS:", Object.keys(err || {}), "STRING:", JSON.stringify(err));
-      setError(err?.message || JSON.stringify(err) || "Failed to load order details");
+      setError(err?.message || "Failed to load order details");
     } finally {
       setLoading(false);
     }
-  }, [orderId, supabase, shopNotes]);
+  }, [orderId]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
 
   useEffect(() => {
     fetchOrder();
+    let realtimeActive = false;
     const channel = supabase.channel(`order_details_${orderId}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "orders", filter: `id=eq.${orderId}` }, () => {
         fetchOrder(); 
@@ -80,15 +75,37 @@ export default function OrderDetailsPanel({
       .on("postgres_changes", { event: "*", schema: "public", table: "order_status_history", filter: `order_id=eq.${orderId}` }, () => {
         fetchOrder();
       })
-      .subscribe();
-    return () => { supabase.removeChannel(channel); };
+      .subscribe((status) => {
+        realtimeActive = status === "SUBSCRIBED";
+        if (realtimeActive) fetchOrder();
+      });
+
+    // Skip aggressive polling while tab is hidden or Realtime is actively subscribed
+    let lastFallbackAt = Date.now();
+    const intervalId = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      const now = Date.now();
+      if (realtimeActive && now - lastFallbackAt < 30000) return;
+      lastFallbackAt = now;
+      fetchOrder();
+    }, 8000);
+
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        fetchOrder();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", onVisibility);
+      supabase.removeChannel(channel);
+    };
   }, [orderId, fetchOrder, supabase]);
 
   const updateStatus = async (newStatus: string) => {
-    // Optimistic UI update
-    const previousStatus = order?.status;
-    setOrder((prev: any) => ({ ...prev, status: newStatus }));
-    
+    setUpdatingStatus(true);
     try {
       const res = await fetch(`/api/orders/${orderId}/status`, {
         method: "PATCH",
@@ -96,16 +113,28 @@ export default function OrderDetailsPanel({
         body: JSON.stringify({ status: newStatus })
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed");
+      if (!res.ok) {
+        throw new Error(data.error || `Status update failed (${res.status})`);
+      }
       
-      toast.success(`Order marked as ${newStatus}`);
+      setOrder((prev: any) => ({
+        ...prev,
+        status: newStatus,
+      }));
+
+      if (newStatus === "completed") {
+        toast.success("Order marked as handed over");
+      } else {
+        toast.success(`Order marked as ${newStatus}`);
+      }
+
       if (onStatusUpdated) onStatusUpdated();
-      // No need to fetchOrder() here since realtime or the optimistic update handles it
-      // fetchOrder();
+      fetchOrder();
     } catch (err: any) {
-      // Revert optimistic update
-      setOrder((prev: any) => ({ ...prev, status: previousStatus }));
-      toast.error(err.message);
+      console.error(`[OrderDetailsPanel] Status update failed: code=${newStatus} orderId=${orderId}`);
+      toast.error(err.message || "Failed to update order status");
+    } finally {
+      setUpdatingStatus(false);
     }
   };
 
@@ -133,25 +162,6 @@ export default function OrderDetailsPanel({
     }
   };
 
-  const handleVerifyCode = async () => {
-    const code = window.prompt("Enter the 6-digit pickup code shown by the customer:");
-    if (!code) return;
-    try {
-      const res = await fetch('/api/orders/pickup/verify', {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ orderId, pickupCode: code.toUpperCase().trim() })
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Verification failed");
-      toast.success("Code verified! Order completed.");
-      if (onStatusUpdated) onStatusUpdated();
-      fetchOrder();
-    } catch (err: any) {
-      toast.error(err.message);
-    }
-  };
-
   const handleNotesChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const val = e.target.value;
     setShopNotes(val);
@@ -161,10 +171,16 @@ export default function OrderDetailsPanel({
     setSavingNotes(true);
     notesTimeoutRef.current = setTimeout(async () => {
       try {
-        const { error } = await supabase.from('orders').update({ shop_notes: val }).eq('id', orderId);
-        if (error) throw error;
-      } catch (err) {
-        console.error(err);
+        const res = await fetch(`/api/orders/${orderId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ shopNotes: val }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.error || "Failed to save notes");
+        }
+      } catch {
         toast.error("Failed to save notes");
       } finally {
         setSavingNotes(false);
@@ -174,19 +190,35 @@ export default function OrderDetailsPanel({
 
   if (loading && !order) {
     return (
-      <motion.div initial={{ x: 400, opacity: 0 }} animate={{ x: 0, opacity: 1 }} exit={{ x: 400, opacity: 0 }} className="w-full sm:w-[480px] bg-white h-full border-l border-slate-100 shadow-xl flex flex-col z-50 fixed right-0 top-0 items-center justify-center">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-slate-900"></div>
+      <motion.div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Order details"
+        initial={{ x: 400, opacity: 0 }}
+        animate={{ x: 0, opacity: 1 }}
+        exit={{ x: 400, opacity: 0 }}
+        className="fixed inset-0 md:inset-y-0 md:left-auto md:right-0 md:w-[460px] bg-white border-l border-slate-200 shadow-2xl flex flex-col z-50 items-center justify-center"
+      >
+        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-[#2A5BE9]"></div>
       </motion.div>
     );
   }
 
   if (error) {
     return (
-      <motion.div initial={{ x: 400, opacity: 0 }} animate={{ x: 0, opacity: 1 }} exit={{ x: 400, opacity: 0 }} className="w-full sm:w-[480px] bg-white h-full border-l border-slate-100 shadow-xl flex flex-col z-50 fixed right-0 top-0 items-center justify-center p-8 text-center">
+      <motion.div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Order details error"
+        initial={{ x: 400, opacity: 0 }}
+        animate={{ x: 0, opacity: 1 }}
+        exit={{ x: 400, opacity: 0 }}
+        className="fixed inset-0 md:inset-y-0 md:left-auto md:right-0 md:w-[460px] bg-white border-l border-slate-200 shadow-2xl flex flex-col z-50 items-center justify-center p-8 text-center"
+      >
         <AlertCircle className="w-12 h-12 text-red-500 mb-4" />
         <h3 className="font-bold text-slate-800 mb-2">Error loading order</h3>
         <p className="text-slate-500 mb-6">{error}</p>
-        <button onClick={onClose} className="px-6 py-2 bg-slate-100 rounded-lg font-semibold hover:bg-slate-200">Close</button>
+        <button onClick={onClose} className="min-h-[44px] px-6 py-2 bg-slate-100 rounded-xl font-semibold hover:bg-slate-200">Close</button>
       </motion.div>
     );
   }
@@ -208,33 +240,58 @@ export default function OrderDetailsPanel({
   const isGuest = !student.role || student.role === 'guest';
   const documents = Array.isArray(order.document) ? order.document : (order.document ? [order.document] : []);
   const revenue = order.amount_paise / 100;
+  const displayOrderNumber = getDisplayOrderNumber(order);
+  const isPaidOrder =
+    Boolean(order.paid_at || order.razorpay_payment_id) ||
+    ["accepted", "printing", "ready", "completed"].includes(order.status);
 
   return (
     <motion.div 
+      role="dialog"
+      aria-modal="true"
+      aria-label="Order details"
       initial={{ x: "100%", opacity: 0 }}
       animate={{ x: 0, opacity: 1 }}
       exit={{ x: "100%", opacity: 0 }}
       transition={{ type: "spring", damping: 30, stiffness: 300 }}
-      className="w-full sm:w-[450px] bg-white h-full border-l border-slate-200 shadow-2xl flex flex-col z-50 absolute right-0 top-0 overflow-hidden"
+      className="fixed inset-0 md:inset-y-0 md:left-auto md:right-0 md:w-[460px] bg-white border-l border-slate-200 shadow-2xl flex flex-col z-50 overflow-hidden"
     >
       <div className="flex-1 overflow-y-auto hide-scrollbar pb-32">
         
         {/* 1. ORDER HEADER */}
-        <header className="p-6 border-b border-slate-100 bg-slate-50">
-          <div className="flex justify-between items-start mb-6">
+        <header className="p-4 sm:p-6 border-b border-slate-100 bg-slate-50">
+          <div className="flex justify-between items-start mb-4 sm:mb-6 gap-3">
             <div>
-              <h2 className="text-2xl font-black text-slate-900 tracking-tight">
-                Order #{order.order_number || order.id.split('-')[0].toUpperCase()}
+              <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#2A5BE9]">
+                Daily Order Number
+              </span>
+              <h2 className="text-3xl font-black text-slate-900 tracking-tight">
+                Order #{displayOrderNumber}
               </h2>
+              <p className="text-[11px] font-mono text-slate-400 mt-0.5">
+                Ref: {order.id.slice(0, 8).toUpperCase()}
+              </p>
             </div>
-            <button onClick={onClose} className="w-8 h-8 bg-white hover:bg-slate-100 rounded-full flex items-center justify-center text-slate-400 transition-colors shadow-sm border border-slate-200">
-              <X className="w-4 h-4" />
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close order details"
+              className="min-w-[44px] min-h-[44px] bg-white hover:bg-slate-100 rounded-full flex items-center justify-center text-slate-500 transition-colors shadow-xs border border-slate-200 shrink-0"
+            >
+              <X className="w-5 h-5" />
             </button>
           </div>
 
           <div className="flex items-center gap-2 mb-6">
             <span className={`px-3 py-1 rounded-full text-[11px] font-bold uppercase tracking-wider ${getStatusColor(order.status)}`}>
               {order.status.replace('_', ' ')}
+            </span>
+            <span
+              className={`px-3 py-1 rounded-full text-[11px] font-black uppercase tracking-wider ${
+                isPaidOrder ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"
+              }`}
+            >
+              {isPaidOrder ? "PAID" : "UNPAID"}
             </span>
           </div>
 
@@ -262,7 +319,7 @@ export default function OrderDetailsPanel({
             <div className="grid grid-cols-2 gap-x-4 gap-y-5 bg-slate-50 p-5 rounded-xl border border-slate-100 shadow-sm">
               <div>
                 <p className="text-[12px] text-slate-500 mb-0.5">Paper Size</p>
-                <p className="font-bold text-[14px] text-slate-900">A4</p>
+                <p className="font-bold text-[14px] text-slate-900 uppercase">{pOpts.paperSize || 'A4'}</p>
               </div>
               <div>
                 <p className="text-[12px] text-slate-500 mb-0.5">Color</p>
@@ -278,21 +335,45 @@ export default function OrderDetailsPanel({
               </div>
               <div>
                 <p className="text-[12px] text-slate-500 mb-0.5">Binding</p>
-                <p className="font-bold text-[14px] text-slate-900 capitalize">{pOpts.binding || 'None'}</p>
+                <p className="font-bold text-[14px] text-slate-900">{formatBindingLabel(normalizeBinding(pOpts.binding))}</p>
               </div>
               <div>
                 <p className="text-[12px] text-slate-500 mb-0.5">Lamination</p>
                 <p className="font-bold text-[14px] text-slate-900">{pOpts.lamination ? 'Yes' : 'No'}</p>
               </div>
+              {pOpts.paperQuality && (
+                <div>
+                  <p className="text-[12px] text-slate-500 mb-0.5">Paper Quality</p>
+                  <p className="font-bold text-[14px] text-slate-900">{pOpts.paperQuality}</p>
+                </div>
+              )}
+              {pOpts.orientation && (
+                <div>
+                  <p className="text-[12px] text-slate-500 mb-0.5">Orientation</p>
+                  <p className="font-bold text-[14px] text-slate-900 capitalize">{pOpts.orientation}</p>
+                </div>
+              )}
+              {(pOpts.highQuality || pOpts.pageNumbering || pOpts.autoBothSides) && (
+                <div className="col-span-2">
+                  <p className="text-[12px] text-slate-500 mb-0.5">Extras</p>
+                  <p className="font-bold text-[13px] text-slate-900">
+                    {[
+                      pOpts.highQuality ? 'High Quality' : null,
+                      pOpts.pageNumbering ? 'Page Numbering' : null,
+                      pOpts.autoBothSides ? 'Auto Both Sides' : null,
+                    ].filter(Boolean).join(' • ')}
+                  </p>
+                </div>
+              )}
             </div>
           </section>
 
           {/* 6. CUSTOMER NOTES */}
-          {order.customer_notes && (
+          {(order.customer_notes || pOpts.specialInstructions) && (
             <section>
               <h3 className="text-[12px] font-bold text-slate-400 mb-3 uppercase tracking-widest">Customer Instructions</h3>
               <div className="bg-amber-50 rounded-xl p-4 border border-amber-100">
-                <p className="text-[14px] text-amber-900 font-medium">"{order.customer_notes}"</p>
+                <p className="text-[14px] text-amber-900 font-medium">"{order.customer_notes || pOpts.specialInstructions}"</p>
               </div>
             </section>
           )}
@@ -310,14 +391,16 @@ export default function OrderDetailsPanel({
                     <div className="flex-1 min-w-0">
                       <p className="font-bold text-[13px] text-slate-900 truncate">{doc.original_filename}</p>
                       <p className="text-[12px] text-slate-500 mt-0.5">
-                        {doc.page_count ? `${doc.page_count} Pages • ` : ''}{(doc.size_bytes / 1024 / 1024).toFixed(2)} MB
+                        {doc.page_count ? `${doc.page_count} Pages` : ''}
+                        {doc.page_count && doc.size_bytes ? ' • ' : ''}
+                        {doc.size_bytes ? `${(doc.size_bytes / 1024 / 1024).toFixed(2)} MB` : ''}
                       </p>
                     </div>
                     <div className="flex gap-2 shrink-0">
-                      <button onClick={() => handleDocumentAction(doc.id, 'preview')} className="w-9 h-9 flex items-center justify-center text-slate-500 hover:text-slate-900 bg-white hover:bg-slate-50 rounded-lg transition-colors border border-slate-200 shadow-sm" title="Preview">
+                      <button type="button" onClick={() => handleDocumentAction(doc.id, 'preview')} className="min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-50 rounded-xl transition-colors border border-slate-200 shadow-xs" title="Preview" aria-label="Preview document">
                         <Eye className="w-4 h-4" />
                       </button>
-                      <button onClick={() => handleDocumentAction(doc.id, 'download')} className="h-9 px-4 flex items-center justify-center gap-2 text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-all shadow-sm font-medium text-[13px]">
+                      <button type="button" onClick={() => handleDocumentAction(doc.id, 'download')} className="min-h-[44px] px-3.5 sm:px-4 flex items-center justify-center gap-2 text-white bg-slate-900 hover:bg-slate-800 rounded-xl transition-all shadow-xs font-semibold text-xs sm:text-[13px]">
                         <Download className="w-4 h-4" />
                         Download
                       </button>
@@ -341,13 +424,20 @@ export default function OrderDetailsPanel({
             </div>
           </section>
 
-          {/* 5. PRICE BREAKDOWN */}
+          {/* 5. PRICE SUMMARY */}
           <section>
-            <h3 className="text-[12px] font-bold text-slate-400 mb-4 uppercase tracking-widest">Price Breakdown</h3>
+            <h3 className="text-[12px] font-bold text-slate-400 mb-4 uppercase tracking-widest">Payment Summary</h3>
             <div className="flex flex-col gap-3 text-[13px] text-slate-600 border border-slate-100 rounded-xl p-5 shadow-sm">
-              <div className="flex justify-between"><span>Printing Cost</span><span>₹{(revenue * 0.7).toFixed(2)}</span></div>
-              <div className="flex justify-between"><span>Binding Cost</span><span>₹{(revenue * 0.2).toFixed(2)}</span></div>
-              <div className="flex justify-between"><span>Tax</span><span>₹{(revenue * 0.1).toFixed(2)}</span></div>
+              <div className="flex justify-between">
+                <span>Payment Status</span>
+                <span className="font-semibold text-slate-900">{order.paid_at ? 'Paid via Razorpay' : 'Pending'}</span>
+              </div>
+              {order.refunded_amount_paise > 0 && (
+                <div className="flex justify-between text-rose-600">
+                  <span>Refunded</span>
+                  <span className="font-semibold">-₹{(order.refunded_amount_paise / 100).toFixed(2)}</span>
+                </div>
+              )}
               <div className="flex justify-between items-center pt-4 mt-1 border-t border-slate-100">
                 <span className="font-bold text-[14px] text-slate-900">Grand Total</span>
                 <span className="font-black text-[18px] text-slate-900">₹{revenue.toFixed(2)}</span>
@@ -401,12 +491,15 @@ export default function OrderDetailsPanel({
           )}
 
           {order.status === 'ready' && (
-            <>
-              <button onClick={() => updateStatus('completed')} className="flex-1 py-4 rounded-xl bg-slate-900 text-white font-bold hover:bg-slate-800 transition-all shadow-md text-[14px]">
-                Verify Pickup
-              </button>
-              <button onClick={handleVerifyCode} title="Verify via 6-digit code" className="w-14 bg-blue-50 text-blue-600 rounded-xl flex items-center justify-center hover:bg-blue-100"><QrCode className="w-5 h-5" /></button>
-            </>
+            <button
+              type="button"
+              disabled={updatingStatus || !isPaidOrder}
+              onClick={() => updateStatus('completed')}
+              className="w-full py-4 rounded-xl bg-slate-900 text-white font-bold hover:bg-slate-800 transition-all shadow-md flex items-center justify-center gap-2 text-[14px] disabled:opacity-50"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              {updatingStatus ? "Updating..." : isPaidOrder ? "Mark Handed Over" : "Payment Unverified"}
+            </button>
           )}
 
           {(order.status === 'completed' || order.status === 'cancelled' || order.status === 'failed') && (

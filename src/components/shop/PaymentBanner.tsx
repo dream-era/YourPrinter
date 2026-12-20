@@ -5,28 +5,34 @@ import Link from "next/link";
 import { AlertCircle, ArrowRight } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 
-export function PaymentBanner() {
+export function PaymentBanner({ shopId: initialShopId }: { shopId?: string } = {}) {
   const [needsSetup, setNeedsSetup] = useState(false);
-  const [shopId, setShopId] = useState<string | null>(null);
 
   useEffect(() => {
     let mounted = true;
     async function checkStatus() {
       try {
-        const supabase = createClient();
-        const { data: { user } } = await supabase.auth.getUser();
-        if (!user) return;
-        
-        const { data: shop } = await supabase.from('shops').select('id').eq('owner_id', user.id).single();
-        if (!shop) return;
-        
-        if (mounted) setShopId(shop.id);
+        let resolvedShopId = initialShopId;
+        if (!resolvedShopId) {
+          const supabase = createClient();
+          const { data: { user } } = await supabase.auth.getUser();
+          if (!user) return;
 
-        const res = await fetch(`/api/shops/${shop.id}/payment-settings`);
+          const { data: shop } = await supabase
+            .from("shops")
+            .select("id")
+            .eq("owner_id", user.id)
+            .limit(1)
+            .maybeSingle();
+          if (!shop) return;
+          resolvedShopId = shop.id;
+        }
+
+        const res = await fetch(`/api/shops/${resolvedShopId}/payment-settings`);
         if (res.ok) {
           const data = await res.json();
-          if (data.status !== "active") {
-            if (mounted) setNeedsSetup(true);
+          if (data.status !== "active" && mounted) {
+            setNeedsSetup(true);
           }
         }
       } catch (err) {
@@ -34,8 +40,10 @@ export function PaymentBanner() {
       }
     }
     checkStatus();
-    return () => { mounted = false; };
-  }, []);
+    return () => {
+      mounted = false;
+    };
+  }, [initialShopId]);
 
   if (!needsSetup) return null;
 

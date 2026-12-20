@@ -13,14 +13,26 @@
  */
 
 import jwt from "jsonwebtoken";
+import type { NextRequest } from "next/server";
 
 const SHIFT_LENGTH = "12h"; // staff sessions expire after a typical shift
+export const STAFF_SESSION_COOKIE = "staff_session";
 
 export interface StaffTokenPayload {
   staffId: string; // shop_staff.id
   userId: string; // profiles.id for this staff member
   shopId: string;
   role: "manager" | "printer_operator" | "cashier";
+}
+
+export function extractStaffTokenFromRequest(req: NextRequest): string | null {
+  const authHeader = req.headers.get("authorization");
+  if (authHeader?.startsWith("Bearer ")) {
+    const token = authHeader.slice(7).trim();
+    if (token) return token;
+  }
+  const cookieToken = req.cookies?.get?.(STAFF_SESSION_COOKIE)?.value;
+  return cookieToken || null;
 }
 
 function getSecret(): string {

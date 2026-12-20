@@ -1,21 +1,12 @@
 import { PaymentSetupForm } from "@/components/shop/PaymentSetupForm";
 import { redirect } from "next/navigation";
-import { createClient } from "@/lib/supabase/server";
+import { resolveUserShop } from "@/lib/auth/resolve-user-shop";
 
 export default async function PaymentSetupPage() {
-  const supabaseAuth = await createClient();
-  const { data: { user } } = await supabaseAuth.auth.getUser();
-  
-  if (!user) {
-    redirect("/auth/login");
+  const { shopId, isOwner } = await resolveUserShop();
+  if (!isOwner) {
+    redirect("/shop/orders");
   }
-
-  const { data: shop } = await supabaseAuth.from('shops').select('id').eq('owner_id', user.id).single();
-  if (!shop) {
-    redirect("/auth/register-shop");
-  }
-  
-  const shopId = shop.id;
 
   return (
     <div className="max-w-4xl mx-auto py-10 px-6 font-sans min-h-screen">

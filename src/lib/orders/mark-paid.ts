@@ -1,0 +1,246 @@
+/**
+ * src/lib/orders/mark-paid.ts
+ * The single place an order moves pending_payment -> accepted after payment
+ * is CONFIRMED. Used by: payments/verify, the Razorpay webhook, and the
+ * reconcile routes. The update is atomic (guarded on status = pending_payment),
+ * so verify + webhook racing each other can only win once - no duplicate
+ * notifications, no double auto-print.
+ */
+
+import { getServiceRoleClient } from "@/lib/supabase/server";
+import { notifyShopTeam } from "@/lib/notifications/create";
+import { maybeAutoAdvanceToPrinting } from "@/lib/orders/auto-advance";
+import { getDisplayOrderNumber } from "@/lib/orders/order-number";
+
+export interface MarkPaidResult {
+  changed: boolean;
+  status: string;
+  dailyOrderNumber?: string | null;
+  dailyOrderDate?: string | null;
+}
+
+interface UpdatedOrderRow {
+  id: string;
+  shop_id: string;
+  student_id: string;
+  document_id: string;
+  amount_paise: number;
+  print_options: Record<string, unknown> | null;
+  daily_order_number?: string | null;
+  daily_order_date?: string | null;
+}
+
+function isMissingDailyRpcError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  if (error.code === "PGRST202" || error.code === "42883") {
+    return true;
+  }
+  return (
+    !error.code &&
+    (error.message?.includes("Could not find the function public.confirm_paid_order_with_daily_number") === true ||
+      (error.message?.includes("confirm_paid_order_with_daily_number") === true &&
+        error.message?.includes("does not exist") === true))
+  );
+}
+
+export async function markOrderPaid(params: {
+  orderId: string;
+  razorpayPaymentId: string;
+}): Promise<MarkPaidResult> {
+  const supabase = getServiceRoleClient();
+  const now = new Date().toISOString();
+
+  let updated: UpdatedOrderRow | null = null;
+  let usedRpc = false;
+
+  if (typeof (supabase as { rpc?: unknown }).rpc === "function") {
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      "confirm_paid_order_with_daily_number",
+      {
+        p_order_id: params.orderId,
+        p_razorpay_payment_id: params.razorpayPaymentId,
+        p_paid_at: now,
+      }
+    );
+
+    if (!rpcError && rpcData) {
+      usedRpc = true;
+      const row = (Array.isArray(rpcData) ? rpcData[0] : rpcData) as
+        | {
+            changed: boolean;
+            status: string;
+            daily_order_date?: string | null;
+            daily_order_number?: string | null;
+            shop_id: string;
+            student_id: string;
+            document_id: string;
+            amount_paise: number;
+            print_options: Record<string, unknown> | null;
+          }
+        | undefined;
+
+      if (!row) {
+        return { changed: false, status: "unknown" };
+      }
+      if (!row.changed) {
+        return {
+          changed: false,
+          status: row.status ?? "unknown",
+          dailyOrderNumber: row.daily_order_number ?? null,
+          dailyOrderDate: row.daily_order_date ?? null,
+        };
+      }
+
+      updated = {
+        id: params.orderId,
+        shop_id: row.shop_id,
+        student_id: row.student_id,
+        document_id: row.document_id,
+        amount_paise: row.amount_paise,
+        print_options: row.print_options,
+        daily_order_number: row.daily_order_number ?? null,
+        daily_order_date: row.daily_order_date ?? null,
+      };
+    } else if (rpcError) {
+      if (!isMissingDailyRpcError(rpcError)) {
+        throw new Error(
+          `markOrderPaid failed for order ${params.orderId} (${rpcError.code ?? "RPC_ERROR"}): ${rpcError.message}`
+        );
+      }
+      console.warn(
+        `[markOrderPaid] confirm_paid_order_with_daily_number unavailable (${rpcError.code ?? "missing_rpc"}); applying pre-0031 fallback for orderId=${params.orderId}`
+      );
+    }
+  }
+
+  if (!usedRpc) {
+    const { data: fallbackUpdated, error } = await supabase
+      .from("orders")
+      .update({
+        status: "accepted",
+        razorpay_payment_id: params.razorpayPaymentId,
+        paid_at: now,
+        accepted_at: now,
+      })
+      .eq("id", params.orderId)
+      .eq("status", "pending_payment")
+      .select("id, shop_id, student_id, document_id, amount_paise, print_options")
+      .maybeSingle();
+
+    if (error) {
+      throw new Error(`markOrderPaid failed for order ${params.orderId}: ${error.message}`);
+    }
+
+    if (!fallbackUpdated) {
+      // Already processed (or not in a payable state) - report, don't re-run side effects.
+      const { data: current } = await supabase
+        .from("orders")
+        .select("status")
+        .eq("id", params.orderId)
+        .single();
+      return { changed: false, status: current?.status ?? "unknown" };
+    }
+
+    updated = fallbackUpdated as UpdatedOrderRow;
+  }
+
+  if (!updated) {
+    return { changed: false, status: "unknown" };
+  }
+
+  await supabase.from("order_status_history").insert({
+    order_id: updated.id,
+    from_status: "pending_payment",
+    to_status: "accepted",
+    changed_by: null,
+    note: "Payment confirmed",
+  });
+
+  // Record platform commission only once payment is verified & accepted.
+  const { data: existingLedger } = await supabase
+    .from("platform_commission_ledger")
+    .select("id")
+    .eq("order_id", updated.id)
+    .maybeSingle();
+
+  if (!existingLedger && typeof updated.amount_paise === "number") {
+    const { data: paymentSettings } = await supabase
+      .from("shop_payment_settings")
+      .select("commission_bps")
+      .eq("shop_id", updated.shop_id)
+      .maybeSingle();
+
+    const commissionBps = paymentSettings?.commission_bps ?? 1000;
+    const commissionPaise = Math.round((updated.amount_paise * commissionBps) / 10000);
+    await supabase.from("platform_commission_ledger").insert({
+      shop_id: updated.shop_id,
+      order_id: updated.id,
+      order_amount_paise: updated.amount_paise,
+      commission_bps: commissionBps,
+      commission_paise: commissionPaise,
+    });
+  }
+
+  // Enrich notification metadata safely without exposing document contents or payment secrets
+  const [{ data: studentProfile }, { data: docRow }] = await Promise.all([
+    supabase
+      .from("profiles")
+      .select("full_name")
+      .eq("id", updated.student_id)
+      .maybeSingle(),
+    supabase
+      .from("documents")
+      .select("original_filename, page_count")
+      .eq("id", updated.document_id)
+      .maybeSingle(),
+  ]);
+
+  const customerName = studentProfile?.full_name?.trim() || "Customer";
+  const orderNumber = getDisplayOrderNumber({
+    id: updated.id,
+    daily_order_number: updated.daily_order_number,
+    order_number: (updated as { order_number?: string | null }).order_number,
+  });
+  const documentName = docRow?.original_filename || "Print Document";
+  const pageCount = Number(docRow?.page_count || 1);
+  const copies = Number((updated.print_options as any)?.copies || 1);
+  const amountPaise = Number(updated.amount_paise || 0);
+
+  await notifyShopTeam({
+    shopId: updated.shop_id,
+    orderId: updated.id,
+    type: "new_order",
+    title: "New Print Order Received!",
+    body: `You received a new print order from ${customerName} (#${orderNumber} · ₹${(amountPaise / 100).toFixed(2)}).`,
+    requiredPermission: "orders:view",
+    data: {
+      orderId: updated.id,
+      orderNumber,
+      dailyOrderNumber: updated.daily_order_number ?? null,
+      dailyOrderDate: updated.daily_order_date ?? null,
+      shopId: updated.shop_id,
+      customerName,
+      documentName,
+      pageCount,
+      copies,
+      amountPaise,
+      paymentStatus: "paid",
+      createdAt: now,
+      url: `/shop/orders?orderId=${updated.id}`,
+    },
+  });
+
+  await maybeAutoAdvanceToPrinting({
+    orderId: updated.id,
+    shopId: updated.shop_id,
+    documentId: updated.document_id,
+    studentId: updated.student_id,
+  });
+
+  return {
+    changed: true,
+    status: "accepted",
+    dailyOrderNumber: updated.daily_order_number ?? null,
+    dailyOrderDate: updated.daily_order_date ?? null,
+  };
+}

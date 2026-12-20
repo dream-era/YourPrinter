@@ -49,6 +49,13 @@ export async function getShopPaymentCredentials(
   if (data.status !== "active") {
     throw new ShopPaymentNotActiveError(shopId, data.status);
   }
+  if (
+    !data.razorpay_key_id ||
+    (!data.razorpay_key_id.startsWith("rzp_test_") &&
+      !data.razorpay_key_id.startsWith("rzp_live_"))
+  ) {
+    throw new ShopPaymentNotActiveError(shopId, "invalid_key_id");
+  }
 
   const keySecret = decryptSecret({
     ciphertext: data.razorpay_key_secret_enc,

@@ -59,7 +59,15 @@ export async function POST(req: NextRequest) {
     // ── 3. Input validation ────────────────────────────────────────────────────
     const body = await req.json().catch(() => null);
     if (!body || !body.fileName || !body.fileType || !body.fileSize || !body.shopId || !body.pageCount) {
-      return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
+      return NextResponse.json({ error: "Missing required upload fields" }, { status: 400 });
+    }
+
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    if (typeof body.shopId !== "string" || !uuidRegex.test(body.shopId)) {
+      return NextResponse.json({ error: "Invalid print shop identifier" }, { status: 400 });
+    }
+    if (body.existingDocumentId !== undefined && (typeof body.existingDocumentId !== "string" || !uuidRegex.test(body.existingDocumentId))) {
+      return NextResponse.json({ error: "Invalid document retry identifier" }, { status: 400 });
     }
 
     // Validate MIME type
@@ -105,48 +113,87 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // ── 5. Generate B2 object key ──────────────────────────────────────────────
-    // documentId is generated server-side — the client has no control over it.
-    const documentId = randomUUID();
-    const storageKey = buildObjectKey(body.shopId, documentId, body.fileName);
+    // ── 5. Reuse incomplete document on retry, or create a new one ───────────
+    const supabaseAdmin = supabase;
+    let documentId = randomUUID();
+    let storageKey = buildObjectKey(body.shopId, documentId, body.fileName);
+    let reusedExisting = false;
 
-    // ── 6. Insert document row (status = 'uploading') ─────────────────────────
-    // We insert BEFORE generating the upload URL so that if URL generation fails,
-    // we haven't given the client a useless URL with no corresponding DB row.
-    // If the client never completes the upload, a background cleanup job can
-    // delete stale 'uploading' rows after a TTL.
-    const { data: document, error: insertError } = await supabase
-      .from("documents")
-      .insert({
-        id: documentId,
-        uploaded_by: user.id,
-        shop_id: body.shopId,
-        storage_path: storageKey,
-        storage_provider: "backblaze",
-        original_filename: body.fileName,
-        mime_type: body.fileType,
-        size_bytes: body.fileSize,
-        page_count: body.pageCount,
-        status: "processing",
-      })
-      .select()
-      .single();
+    if (body.existingDocumentId) {
+      const { data: existingDoc } = await supabaseAdmin
+        .from("documents")
+        .select("id, uploaded_by, shop_id, storage_path, status")
+        .eq("id", body.existingDocumentId)
+        .maybeSingle();
 
-    if (insertError || !document) {
-      console.error("[upload-url] Failed to insert document:", insertError);
-      return NextResponse.json({ error: "Failed to save document metadata" }, { status: 500 });
+      if (existingDoc) {
+        if (existingDoc.uploaded_by !== user.id || existingDoc.shop_id !== body.shopId) {
+          return NextResponse.json({ error: "Unauthorized document retry" }, { status: 403 });
+        }
+        if (existingDoc.status === "ready") {
+          return NextResponse.json(
+            { error: "This document has already been uploaded and verified." },
+            { status: 409 }
+          );
+        }
+        documentId = existingDoc.id;
+        storageKey = existingDoc.storage_path || buildObjectKey(body.shopId, documentId, body.fileName);
+        reusedExisting = true;
+      }
     }
 
-    // ── 7. Generate B2 pre-signed PUT URL ─────────────────────────────────────
+    if (reusedExisting) {
+      await supabase
+        .from("documents")
+        .update({
+          storage_path: storageKey,
+          storage_provider: "backblaze",
+          original_filename: body.fileName,
+          mime_type: body.fileType,
+          size_bytes: body.fileSize,
+          page_count: body.pageCount,
+          status: "processing",
+        })
+        .eq("id", documentId)
+        .eq("uploaded_by", user.id);
+    } else {
+      const { data: document, error: insertError } = await supabase
+        .from("documents")
+        .insert({
+          id: documentId,
+          uploaded_by: user.id,
+          shop_id: body.shopId,
+          storage_path: storageKey,
+          storage_provider: "backblaze",
+          original_filename: body.fileName,
+          mime_type: body.fileType,
+          size_bytes: body.fileSize,
+          page_count: body.pageCount,
+          status: "processing",
+        })
+        .select()
+        .single();
+
+      if (insertError || !document) {
+        console.error("[upload-url] Failed to insert document:", insertError?.message);
+        return NextResponse.json({ error: "Failed to save document metadata" }, { status: 500 });
+      }
+    }
+
+    // ── 6. Generate B2 pre-signed PUT URL ─────────────────────────────────────
     let signedUrl: string;
     try {
       signedUrl = await getSignedUploadUrl(storageKey, body.fileType);
     } catch (err: unknown) {
-      // Roll back the document row so we don't leave a stale 'uploading' record
-      await supabase.from("documents").delete().eq("id", documentId);
-      console.error("[upload-url] B2 URL generation failed:", err);
+      if (!reusedExisting) {
+        await supabase.from("documents").delete().eq("id", documentId);
+      }
+      console.error(
+        "[upload-url] B2 URL generation failed:",
+        err instanceof Error ? err.message : "unknown"
+      );
       return NextResponse.json(
-        { error: "Storage service unavailable. Please try again." },
+        { error: "Unable to initialize cloud storage upload. Please try again." },
         { status: 503 }
       );
     }
@@ -155,7 +202,7 @@ export async function POST(req: NextRequest) {
     // signedUrl: the B2 pre-signed PUT URL (expires in 15 min)
     // path:      the B2 object key (stored in documents.storage_path)
     return NextResponse.json({
-      documentId: document.id,
+      documentId,
       signedUrl,
       path: storageKey,
     });

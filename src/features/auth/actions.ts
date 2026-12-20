@@ -134,14 +134,32 @@ export async function registerBusinessAction(data: BusinessRegisterInput) {
         phone: data.phone || "",
       });
 
-      await serviceRole.from("shops").insert({
-        owner_id: authData.user.id,
-        name: data.businessName,
-        slug: data.businessName.toLowerCase().replace(/[^a-z0-9]/g, "-"),
-        address: data.city,
-        latitude: 0,
-        longitude: 0,
-      });
+      const baseSlug = data.businessName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/(^-|-$)+/g, "") || "shop";
+      const uniqueSuffix = Math.random().toString(36).slice(2, 6);
+
+      const { data: createdShop, error: shopInsertError } = await serviceRole
+        .from("shops")
+        .insert({
+          owner_id: authData.user.id,
+          name: data.businessName,
+          slug: `${baseSlug}-${uniqueSuffix}`,
+          address: data.city,
+          latitude: 0,
+          longitude: 0,
+        })
+        .select("id")
+        .single();
+
+      if (shopInsertError) {
+        return { error: `Shop creation failed: ${shopInsertError.message}` };
+      }
+
+      if (createdShop?.id) {
+        await serviceRole.from("pricing").insert({ shop_id: createdShop.id });
+      }
     } catch (err: any) {
       console.error("Profile/Shop creation error:", err);
       return { error: `Profile setup failed: ${err.message || 'Unknown error'}. (If SUPABASE_SERVICE_ROLE_KEY is set, make sure you redeployed on Vercel)` };

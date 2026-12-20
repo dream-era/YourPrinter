@@ -15,7 +15,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
-import { requireShopAccess } from "@/lib/auth/require-shop-access";
+import { requireShopPermission } from "@/lib/auth/require-shop-access";
 import { issueRefund } from "@/lib/razorpay/refund";
 import { createNotification } from "@/lib/notifications/create";
 
@@ -46,7 +46,7 @@ export async function POST(req: NextRequest, props: { params: Promise<{ orderId:
     return NextResponse.json({ error: "Order not found" }, { status: 404 });
   }
 
-  const authResult = await requireShopAccess(req, order.shop_id);
+  const authResult = await requireShopPermission(req, order.shop_id, "orders:refund");
   if (!authResult.ok) {
     return NextResponse.json({ error: authResult.error }, { status: authResult.status });
   }
@@ -65,6 +65,20 @@ export async function POST(req: NextRequest, props: { params: Promise<{ orderId:
     return NextResponse.json(
       { error: `Cannot refund ₹${(amountToRefund / 100).toFixed(2)} — only ₹${(remaining / 100).toFixed(2)} remains unrefunded` },
       { status: 400 }
+    );
+  }
+
+  const { data: inFlightRefund } = await supabase
+    .from("refunds")
+    .select("id")
+    .eq("order_id", order.id)
+    .eq("status", "processing")
+    .maybeSingle();
+
+  if (inFlightRefund) {
+    return NextResponse.json(
+      { error: "A refund is already in progress for this order" },
+      { status: 409 }
     );
   }
 

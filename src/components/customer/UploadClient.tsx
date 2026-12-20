@@ -5,30 +5,43 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
 import { ArrowLeft, CloudUpload, FileText, MoreHorizontal, Folder, CheckCircle2, AlertCircle, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
-import { validatePDFFile } from "@/features/documents/pdf-utils";
+import {
+  validatePDFFile,
+  validateFileHeaderSignature,
+  resolveSupportedMimeType,
+} from "@/features/documents/pdf-utils";
 
 interface UploadedFile {
   id: string;
   name: string;
   pages: number;
   size: string;
-  url?: string;
+  fingerprint?: string;
 }
 
 type UploadPhase =
   | "idle"
-  | "analyzing"
-  | "getting-url"
+  | "validating"
+  | "preparing"
   | "uploading"
-  | "finalizing"
-  | "success"
-  | "error";
+  | "verifying"
+  | "completed"
+  | "failed";
 
-/**
- * Upload a file to a pre-signed PUT URL using XMLHttpRequest so we can
- * report real byte-level progress. Returns a Promise that resolves on
- * HTTP 2xx, or rejects with an error message.
- */
+class UploadStageError extends Error {
+  stage: "auth" | "url" | "cors_or_network" | "expired" | "b2_rejected" | "verify" | "validation";
+  needsReupload: boolean;
+  constructor(
+    message: string,
+    stage: UploadStageError["stage"],
+    needsReupload = false
+  ) {
+    super(message);
+    this.stage = stage;
+    this.needsReupload = needsReupload;
+  }
+}
+
 function uploadWithProgress(
   url: string,
   file: File,
@@ -48,17 +61,71 @@ function uploadWithProgress(
       if (xhr.status >= 200 && xhr.status < 300) {
         onProgress(100);
         resolve();
-      } else {
-        reject(new Error(`Upload failed: HTTP ${xhr.status}`));
+        return;
       }
+
+      const bodyText = xhr.responseText || "";
+      if (xhr.status === 403 && /expired|Request has expired/i.test(bodyText)) {
+        reject(
+          new UploadStageError(
+            "Your upload session expired. Please click Retry Upload to generate a new upload link.",
+            "expired",
+            true
+          )
+        );
+        return;
+      }
+      if (xhr.status === 403) {
+        reject(
+          new UploadStageError(
+            "Cloud storage rejected the upload authorization. Please click Retry Upload.",
+            "b2_rejected",
+            true
+          )
+        );
+        return;
+      }
+      if (xhr.status === 413) {
+        reject(
+          new UploadStageError(
+            "File exceeds the maximum 50 MB upload size.",
+            "validation",
+            true
+          )
+        );
+        return;
+      }
+      reject(
+        new UploadStageError(
+          `Cloud storage rejected the upload (HTTP ${xhr.status}). Please try again.`,
+          "b2_rejected",
+          true
+        )
+      );
     });
 
     xhr.addEventListener("error", () => {
-      reject(new Error("Network error during upload. Please check your connection."));
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        reject(
+          new UploadStageError(
+            "Your document could not be uploaded because your internet connection dropped. Reconnect and click Retry Upload.",
+            "cors_or_network",
+            true
+          )
+        );
+        return;
+      }
+      reject(
+        new UploadStageError(
+          "Could not upload to cloud storage (blocked by storage CORS policy or interrupted network connection). Check B2 bucket CORS rules for PUT/Content-Type or retry.",
+          "cors_or_network",
+          true
+        )
+      );
     });
 
     xhr.addEventListener("abort", () => {
-      reject(new Error("Upload was cancelled."));
+      reject(new UploadStageError("Upload was cancelled.", "cors_or_network", true));
     });
 
     xhr.open("PUT", url);
@@ -89,113 +156,237 @@ export default function UploadClient() {
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [pendingFile, setPendingFile] = useState<File | null>(null);
+  const [activeDocumentId, setActiveDocumentId] = useState<string | null>(null);
+  const [uploadedToB2, setUploadedToB2] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [shopUnavailableReason, setShopUnavailableReason] = useState<string | null>(null);
 
-  const isUploading = uploadPhase !== "idle" && uploadPhase !== "success" && uploadPhase !== "error";
+  // Verify upfront that the selected shop is active, payment-verified, and has pricing configured
+  React.useEffect(() => {
+    if (!shopId) return;
+    let mounted = true;
+    fetch(`/api/shops/${shopId}`)
+      .then(async (res) => {
+        if (!res.ok) throw new Error("Shop not found");
+        return res.json();
+      })
+      .then((data) => {
+        if (!mounted) return;
+        const ready =
+          data.orderReady !== undefined
+            ? Boolean(data.orderReady)
+            : Boolean(data.paymentReady);
+        if (!ready) {
+          setShopUnavailableReason(
+            data.paymentUnavailableReason ||
+              "This shop has not completed payment and pricing setup yet."
+          );
+        } else {
+          setShopUnavailableReason(null);
+        }
+      })
+      .catch(() => {
+        if (mounted) {
+          setShopUnavailableReason("Unable to verify this shop's availability.");
+        }
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [shopId]);
+
+  const isUploading =
+    uploadPhase !== "idle" &&
+    uploadPhase !== "completed" &&
+    uploadPhase !== "failed";
+  const uploadBlocked = isUploading || Boolean(shopUnavailableReason);
+
+  const getFileFingerprint = (f: File) => `${f.name}:${f.size}:${f.lastModified}`;
+
+  const handleSelectedFile = async (file: File) => {
+    const existingCompleted = recentFiles.find(
+      (f) => f.fingerprint === getFileFingerprint(file)
+    );
+    if (existingCompleted) {
+      setSelectedFileId(existingCompleted.id);
+      setUploadPhase("completed");
+      setUploadError(null);
+      toast.info("This file is already uploaded and selected.");
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
+
+    const validation = validatePDFFile(file);
+    if (!validation.isValid) {
+      toast.error(validation.error);
+      setUploadPhase("failed");
+      setUploadError(validation.error || "Unsupported file.");
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
+
+    setPendingFile(file);
+    setActiveDocumentId(null);
+    setUploadedToB2(false);
+    await doUpload(file, { reuseDocumentId: null, skipB2Upload: false });
+  };
 
   const phaseLabel: Record<UploadPhase, string> = {
     idle: "",
-    analyzing: "Analyzing document…",
-    "getting-url": "Getting secure upload link…",
+    validating: "Validating document…",
+    preparing: "Preparing secure upload…",
     uploading: `Uploading to secure cloud… ${uploadProgress}%`,
-    finalizing: "Finalizing upload…",
-    success: "Upload complete!",
-    error: uploadError || "Upload failed",
+    verifying: "Verifying uploaded document…",
+    completed: "Upload complete!",
+    failed: uploadError || "Upload failed",
   };
 
-  const doUpload = async (file: File) => {
-    setUploadPhase("analyzing");
+  const doUpload = async (
+    file: File,
+    opts?: { reuseDocumentId?: string | null; skipB2Upload?: boolean }
+  ) => {
+    setUploadPhase("validating");
     setUploadError(null);
     setUploadProgress(0);
 
     try {
-      // ── 1. Parse page count client-side ──────────────────────────────────
+      const mimeType = resolveSupportedMimeType(file);
+      const headerCheck = await validateFileHeaderSignature(file, mimeType);
+      if (!headerCheck.isValid) {
+        throw new UploadStageError(
+          headerCheck.error || "File content does not match declared file type.",
+          "validation"
+        );
+      }
+
       let pageCount = 1;
-      if (file.type === "application/pdf") {
+      if (mimeType === "application/pdf") {
         const { PDFDocument } = await import("pdf-lib");
         const arrayBuffer = await file.arrayBuffer();
         const pdfDoc = await PDFDocument.load(arrayBuffer, { ignoreEncryption: true });
-        pageCount = pdfDoc.getPageCount();
+        pageCount = Math.max(1, pdfDoc.getPageCount());
       }
 
-      // ── 2. Get a B2 pre-signed upload URL from the server ─────────────────
-      setUploadPhase("getting-url");
-      const urlRes = await fetch("/api/documents/upload-url", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          fileName: file.name,
-          fileType: file.type,
-          fileSize: file.size,
-          shopId,
-          pageCount,
-        }),
-      });
-      const urlData = await urlRes.json();
-      if (!urlRes.ok) throw new Error(urlData.error || "Failed to get upload URL");
+      let documentId = opts?.reuseDocumentId ?? activeDocumentId;
 
-      // ── 3. Stream-upload directly to Backblaze B2 (XHR for progress) ──────
-      setUploadPhase("uploading");
-      await uploadWithProgress(urlData.signedUrl, file, file.type, (pct) => {
-        setUploadProgress(pct);
-      });
-
-      // ── 4. Tell the server to verify + mark document ready ────────────────
-      setUploadPhase("finalizing");
-      const processRes = await fetch(`/api/documents/${urlData.documentId}/process`, {
-        method: "POST",
-      });
-      const processData = await processRes.json();
-      if (!processRes.ok) {
-        if (processData.retryUpload) {
-          throw new Error(
-            "Upload could not be verified. Please try again — your file may not have reached the server."
+      if (!opts?.skipB2Upload || !documentId) {
+        setUploadPhase("preparing");
+        const urlRes = await fetch("/api/documents/upload-url", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            fileName: file.name,
+            fileType: mimeType,
+            fileSize: file.size,
+            shopId,
+            pageCount,
+            ...(documentId ? { existingDocumentId: documentId } : {}),
+          }),
+        });
+        const urlData = await urlRes.json().catch(() => ({}));
+        if (!urlRes.ok) {
+          if (urlRes.status === 401) {
+            throw new UploadStageError(
+              "Your session has expired. Please sign in again to upload documents.",
+              "auth"
+            );
+          }
+          if (urlRes.status === 413) {
+            throw new UploadStageError(
+              urlData.error || "File exceeds the 50 MB size limit.",
+              "validation"
+            );
+          }
+          if (urlRes.status === 415) {
+            throw new UploadStageError(
+              urlData.error || "Unsupported file format or extension mismatch.",
+              "validation"
+            );
+          }
+          throw new UploadStageError(
+            urlData.error || "Unable to initialize upload. Please try again.",
+            "url"
           );
         }
-        throw new Error(processData.error || "Failed to finalize upload");
+
+        documentId = urlData.documentId;
+        setActiveDocumentId(documentId);
+
+        setUploadPhase("uploading");
+        await uploadWithProgress(urlData.signedUrl, file, mimeType, (pct) => {
+          setUploadProgress(pct);
+        });
+        setUploadedToB2(true);
       }
 
-      // ── 5. Add to recent files list ───────────────────────────────────────
+      setUploadPhase("verifying");
+      const processRes = await fetch(`/api/documents/${documentId}/process`, {
+        method: "POST",
+      });
+      const processData = await processRes.json().catch(() => ({}));
+      if (!processRes.ok) {
+        if (processData.retryUpload) {
+          setUploadedToB2(false);
+          throw new UploadStageError(
+            "Document could not be verified in cloud storage. Please click Retry Upload.",
+            "verify",
+            true
+          );
+        }
+        throw new UploadStageError(
+          processData.error || "Document uploaded, but confirmation failed. Please retry verification.",
+          "verify",
+          false
+        );
+      }
+
       const doc = processData.document;
       const newFile: UploadedFile = {
         id: doc.id,
         name: doc.original_filename,
         pages: doc.page_count,
         size: (doc.size_bytes / (1024 * 1024)).toFixed(1) + " MB",
+        fingerprint: getFileFingerprint(file),
       };
-      setRecentFiles((prev) => [newFile, ...prev]);
+      setRecentFiles((prev) => [newFile, ...prev.filter((p) => p.id !== newFile.id)]);
       setSelectedFileId(newFile.id);
-      setUploadPhase("success");
-      toast.success("File uploaded successfully");
+      setActiveDocumentId(null);
+      setUploadedToB2(false);
+      setUploadPhase("completed");
+      toast.success("File uploaded and verified!");
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Failed to upload file";
-      setUploadPhase("error");
+      setUploadPhase("failed");
       setUploadError(message);
       toast.error(message);
     }
 
-    // Reset file input so the same file can be selected again
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    await handleSelectedFile(file);
+  };
 
-    const validation = validatePDFFile(file);
-    if (!validation.isValid) {
-      toast.error(validation.error);
-      if (fileInputRef.current) fileInputRef.current.value = "";
-      return;
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+    if (isUploading) return;
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      await handleSelectedFile(file);
     }
-
-    setPendingFile(file);
-    await doUpload(file);
   };
 
   const handleRetry = async () => {
     if (!pendingFile) return;
-    setUploadPhase("idle");
-    await doUpload(pendingFile);
+    await doUpload(pendingFile, {
+      reuseDocumentId: activeDocumentId,
+      skipB2Upload: uploadedToB2,
+    });
   };
 
   const handleContinue = () => {
@@ -216,14 +407,16 @@ export default function UploadClient() {
   return (
     <div className="min-h-screen bg-white pb-[120px] font-sans">
       {/* Header */}
-      <header className="bg-white px-4 pt-6 pb-4 flex items-center shadow-sm sticky top-0 z-40 max-w-3xl mx-auto w-full">
+      <header className="bg-white px-4 pt-4 pb-3 flex items-center shadow-xs sticky top-0 z-40 max-w-3xl mx-auto w-full border-b border-slate-100">
         <button
+          type="button"
           onClick={() => router.back()}
-          className="w-10 h-10 flex items-center justify-center rounded-full hover:bg-slate-100 transition -ml-2"
+          aria-label="Go back"
+          className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-slate-100 transition -ml-1"
         >
           <ArrowLeft className="w-6 h-6 text-slate-800" />
         </button>
-        <h1 className="text-xl font-bold text-slate-900 ml-2">Upload &amp; Print</h1>
+        <h1 className="text-lg sm:text-xl font-bold text-slate-900 ml-2">Upload &amp; Print</h1>
       </header>
 
       <div className="max-w-3xl mx-auto w-full">
@@ -254,13 +447,53 @@ export default function UploadClient() {
         </div>
 
         <div className="px-5">
+          {shopUnavailableReason && (
+            <div className="mb-5 bg-amber-50 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 text-amber-900">
+                <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold text-sm">Shop cannot accept orders right now</p>
+                  <p className="text-xs text-amber-800 mt-0.5">{shopUnavailableReason}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => router.push("/customer/shops")}
+                className="min-h-[40px] px-4 rounded-xl bg-white border border-amber-300 text-amber-900 font-bold text-xs shrink-0 hover:bg-amber-100 transition-colors"
+              >
+                Choose Another Shop
+              </button>
+            </div>
+          )}
+
           {/* Upload Dropzone */}
-          <div className="border-2 border-dashed border-blue-200 rounded-[24px] bg-[#F8FAFC] p-8 flex flex-col items-center justify-center mb-6 relative overflow-hidden">
-            <div className="mb-4 text-blue-500">
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (!uploadBlocked) setIsDragging(true);
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              setIsDragging(false);
+            }}
+            onDrop={(e) => {
+              if (uploadBlocked) {
+                e.preventDefault();
+                return;
+              }
+              return handleDrop(e);
+            }}
+            className={`border-2 border-dashed rounded-[24px] p-6 sm:p-10 flex flex-col items-center justify-center mb-6 relative overflow-hidden transition-colors ${
+              isDragging
+                ? "border-[#2A5BE9] bg-[#E9F0FF]/70"
+                : "border-[#A5B4DE] bg-[#F8FAFC]"
+            }`}
+          >
+            <div className="mb-4 text-[#2A5BE9]">
               <CloudUpload className="w-12 h-12 stroke-[1.5]" />
             </div>
-            <h2 className="text-lg font-bold text-slate-900 mb-2">Upload PDF</h2>
-            <p className="text-slate-500 text-sm mb-1 text-center">Drag &amp; drop or tap to select file</p>
+            <h2 className="text-lg font-bold text-slate-900 mb-1.5 text-center">Upload Document</h2>
+            <p className="text-slate-600 text-sm mb-1 text-center">Drag &amp; drop on desktop or tap below to browse</p>
             <p className="text-slate-400 text-xs mb-6 text-center">PDF, DOCX, PPTX, PNG, JPG · Max 50 MB</p>
 
             <input
@@ -269,12 +502,13 @@ export default function UploadClient() {
               onChange={handleFileChange}
               accept="application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,image/png,image/jpeg"
               className="hidden"
-              disabled={isUploading}
+              disabled={uploadBlocked}
             />
             <button
+              type="button"
               onClick={() => fileInputRef.current?.click()}
-              disabled={isUploading}
-              className="flex items-center gap-2 px-6 py-2.5 rounded-xl border-2 border-blue-100 bg-white text-blue-600 font-semibold hover:border-blue-200 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              disabled={uploadBlocked}
+              className="min-h-[44px] flex items-center gap-2 px-6 py-2.5 rounded-2xl border-2 border-[#A5B4DE]/60 bg-white text-[#2A5BE9] font-bold hover:border-[#2A5BE9] transition-colors disabled:opacity-50 disabled:cursor-not-allowed shadow-xs"
             >
               <Folder className="w-4 h-4" />
               Select File
@@ -291,26 +525,26 @@ export default function UploadClient() {
                 exit={{ opacity: 0, y: -8 }}
                 transition={{ duration: 0.2 }}
                 className={`mb-6 p-4 rounded-2xl border flex flex-col gap-3 ${
-                  uploadPhase === "error"
+                  uploadPhase === "failed"
                     ? "bg-red-50 border-red-200"
-                    : uploadPhase === "success"
+                    : uploadPhase === "completed"
                     ? "bg-green-50 border-green-200"
                     : "bg-blue-50 border-blue-100"
                 }`}
               >
                 <div className="flex items-center gap-3">
-                  {uploadPhase === "success" ? (
+                  {uploadPhase === "completed" ? (
                     <CheckCircle2 className="w-5 h-5 text-green-600 shrink-0" />
-                  ) : uploadPhase === "error" ? (
+                  ) : uploadPhase === "failed" ? (
                     <AlertCircle className="w-5 h-5 text-red-500 shrink-0" />
                   ) : (
                     <RefreshCw className="w-5 h-5 text-blue-600 animate-spin shrink-0" />
                   )}
                   <p
                     className={`text-sm font-semibold ${
-                      uploadPhase === "error"
+                      uploadPhase === "failed"
                         ? "text-red-700"
-                        : uploadPhase === "success"
+                        : uploadPhase === "completed"
                         ? "text-green-700"
                         : "text-blue-700"
                     }`}
@@ -332,13 +566,14 @@ export default function UploadClient() {
                 )}
 
                 {/* Retry button */}
-                {uploadPhase === "error" && pendingFile && (
+                {uploadPhase === "failed" && pendingFile && (
                   <button
+                    type="button"
                     onClick={handleRetry}
-                    className="self-start flex items-center gap-2 text-sm font-semibold text-red-700 bg-red-100 hover:bg-red-200 px-4 py-2 rounded-xl transition-colors"
+                    className="self-start min-h-[40px] flex items-center gap-2 text-sm font-semibold text-red-700 bg-red-100 hover:bg-red-200 px-4 py-2 rounded-xl transition-colors"
                   >
                     <RefreshCw className="w-4 h-4" />
-                    Retry Upload
+                    {uploadedToB2 ? "Retry Verification" : "Retry Upload"}
                   </button>
                 )}
               </motion.div>
@@ -385,13 +620,13 @@ export default function UploadClient() {
       </div>
 
       {/* Sticky Bottom Primary Action */}
-      <div className="fixed bottom-0 left-0 right-0 p-4 bg-white/90 backdrop-blur-md border-t border-slate-100 pb-safe shadow-[0_-10px_40px_rgba(0,0,0,0.05)] z-40">
+      <div className="fixed bottom-0 left-0 lg:left-[256px] right-0 p-4 bg-white/95 backdrop-blur-md border-t border-slate-100 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-[0_-10px_40px_rgba(0,0,0,0.05)] z-40">
         <div className="max-w-3xl mx-auto">
           <motion.button
             whileTap={{ scale: 0.98 }}
             onClick={handleContinue}
             disabled={isUploading || !selectedFileId}
-            className="w-full bg-blue-600 text-white font-bold text-lg py-4 rounded-[20px] shadow-xl hover:bg-blue-700 transition-colors flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="w-full min-h-[48px] bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white font-bold text-base sm:text-lg py-3.5 rounded-[20px] shadow-xl shadow-[#2A5BE9]/20 transition-colors flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             Continue
           </motion.button>

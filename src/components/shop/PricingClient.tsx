@@ -3,6 +3,13 @@
 import React, { useState, useEffect } from "react";
 import { Bell, ChevronDown } from "lucide-react";
 import { toast } from "sonner";
+import {
+  DEFAULT_PRICING_CONFIG,
+  hydratePricingConfig,
+  mapConfigToScalarColumns,
+  pricingConfigSchema,
+  type PricingConfig,
+} from "@/lib/validations/pricing";
 
 type TabValue = "print_copy" | "xerox" | "scanning" | "binding" | "lamination" | "photo" | "other" | "rules";
 
@@ -17,36 +24,16 @@ const TABS: { label: string; value: TabValue }[] = [
   { label: "Shop Rules", value: "rules" },
 ];
 
-export default function PricingClient({ shopId }: { shopId: string }) {
+export default function PricingClient({ shopId, isOwner = true }: { shopId: string; isOwner?: boolean }) {
   const [activeTab, setActiveTab] = useState<TabValue>("print_copy");
   const [isDirty, setIsDirty] = useState(false);
   const [printCopyMode, setPrintCopyMode] = useState<"bw" | "color">("bw");
   const [loading, setLoading] = useState(true);
 
-  // Default State for all pricing
-  const [prices, setPrices] = useState({
-    print: {
-      bw: { a4_single: "1.00", a4_double: "1.50", a3_single: "2.00", a3_double: "3.00", a5_single: "0.50", a5_double: "0.75", legal_single: "2.00", legal_double: "3.00", letter_single: "1.50", letter_double: "2.25" },
-      color: { a4_single: "10.00", a4_double: "15.00", a3_single: "20.00", a3_double: "30.00", a5_single: "5.00", a5_double: "7.50", legal_single: "20.00", legal_double: "30.00", letter_single: "15.00", letter_double: "22.50" }
-    },
-    xerox: {
-      a4_bw_single: "1.50", a4_bw_double: "2.00",
-      a4_color_single: "8.00", a4_color_double: "12.00",
-      a3_bw_single: "3.00", a3_bw_double: "4.00",
-      a3_color_single: "15.00", a3_color_double: "20.00"
-    },
-    binding: { spiral: "20.00", soft: "30.00", hard: "60.00", comb: "25.00", thermal: "40.00" },
-    lamination: { id: "10.00", a5: "15.00", a4: "20.00", a3: "30.00" },
-    photo: { passport: "10.00", p4x6: "15.00", p5x7: "20.00", p6x8: "25.00", a4: "30.00" },
-    scanning: { a4: "2.00", a3: "3.00", email: "5.00", usb: "5.00" },
-    extra: { stapling: "2.00", clip: "1.00", folder: "10.00", transparent: "5.00", plastic: "10.00", hole: "2.00", file: "15.00" },
-    student: { enabled: true, percent: "10", minOrder: "50.00" },
-    urgent: { enabled: true, charge: "10.00", note: "Applied to all urgent print orders." },
-    paper: { g70: "0.00", g75: "0.50", g80: "1.00", g100: "2.00", g120: "3.00", glossy: "5.00" },
-    rules: { minOrder: "10.00", maxFile: "50", maxPages: "500", acceptColor: true, acceptBinding: true, acceptLam: true }
-  });
+  // Hydrated pricing config state (synced with DB scalar checkout columns)
+  const [prices, setPrices] = useState<PricingConfig>(DEFAULT_PRICING_CONFIG);
 
-  const [initialPrices, setInitialPrices] = useState(JSON.stringify(prices));
+  const [initialPrices, setInitialPrices] = useState(JSON.stringify(DEFAULT_PRICING_CONFIG));
 
   useEffect(() => {
     async function loadPricing() {
@@ -54,12 +41,16 @@ export default function PricingClient({ shopId }: { shopId: string }) {
         const res = await fetch(`/api/shops/${shopId}/pricing`);
         if (res.ok) {
           const data = await res.json();
-          if (data.pricing?.config && Object.keys(data.pricing.config).length > 0) {
-            setPrices(data.pricing.config);
-            setInitialPrices(JSON.stringify(data.pricing.config));
+          if (data.pricing) {
+            const hydrated = hydratePricingConfig(data.pricing);
+            setPrices(hydrated);
+            setInitialPrices(JSON.stringify(hydrated));
           }
+        } else if (res.status !== 404) {
+          const errData = await res.json().catch(() => ({}));
+          toast.error(errData.error || "Failed to load pricing config.");
         }
-      } catch (err) {
+      } catch {
         toast.error("Failed to load pricing config.");
       } finally {
         setLoading(false);
@@ -76,48 +67,75 @@ export default function PricingClient({ shopId }: { shopId: string }) {
 
   const handleSave = async () => {
     try {
+      const parsed = pricingConfigSchema.safeParse(prices);
+      if (!parsed.success) {
+        const firstIssue = parsed.error.issues[0];
+        const pathLabel = firstIssue?.path?.join(".") || "pricing";
+        throw new Error(`${pathLabel}: ${firstIssue?.message || "Invalid pricing input"}`);
+      }
+
+      const scalars = mapConfigToScalarColumns(parsed.data);
       const payload = {
-        bwRatePaise: Math.round(parseFloat(prices.print.bw.a4_single || "0") * 100),
-        colorRatePaise: Math.round(parseFloat(prices.print.color.a4_single || "0") * 100),
-        spiralBindingRatePaise: Math.round(parseFloat(prices.binding.spiral || "0") * 100),
-        hardboundRatePaise: Math.round(parseFloat(prices.binding.hard || "0") * 100),
-        laminationRatePaise: Math.round(parseFloat(prices.lamination.a4 || "0") * 100),
-        urgentFeePercent: parseInt(prices.urgent.charge || "0"),
-        config: prices
+        ...scalars,
+        config: parsed.data,
       };
-      
+
       const res = await fetch(`/api/shops/${shopId}/pricing`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
       });
-      
-      if (!res.ok) throw new Error("Failed to save pricing");
-      
-      setInitialPrices(JSON.stringify(prices));
+
+      const resData = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(resData.error || "Failed to save pricing");
+      }
+
+      const hydrated = resData.pricing
+        ? hydratePricingConfig(resData.pricing)
+        : parsed.data;
+      setPrices(hydrated);
+      setInitialPrices(JSON.stringify(hydrated));
       setIsDirty(false);
       toast.success("Pricing and Services updated successfully!");
-    } catch (err: any) {
-      toast.error(err.message || "Failed to save pricing");
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to save pricing";
+      toast.error(message);
     }
   };
 
   const handleReset = () => {
-    setPrices(JSON.parse(initialPrices));
+    setPrices(JSON.parse(initialPrices) as PricingConfig);
     setIsDirty(false);
   };
 
-  const updatePrice = (category: string, subCategory: string | null, field: string, value: any) => {
-    setPrices(prev => {
-      const newPrices = { ...prev };
-      if (subCategory) {
-        // @ts-expect-error Dynamic object indexing
-        newPrices[category][subCategory][field] = value;
-      } else {
-        // @ts-expect-error Dynamic object indexing
-        newPrices[category][field] = value;
+  const updatePrice = (
+    category: keyof PricingConfig,
+    subCategory: string | null,
+    field: string,
+    value: string | boolean
+  ) => {
+    setPrices((prev) => {
+      if (subCategory && category === "print" && (subCategory === "bw" || subCategory === "color")) {
+        return {
+          ...prev,
+          print: {
+            ...prev.print,
+            [subCategory]: {
+              ...prev.print[subCategory],
+              [field]: value,
+            },
+          },
+        };
       }
-      return newPrices;
+
+      return {
+        ...prev,
+        [category]: {
+          ...prev[category],
+          [field]: value,
+        },
+      };
     });
   };
 
@@ -201,7 +219,9 @@ export default function PricingClient({ shopId }: { shopId: string }) {
               <div className="flex items-center justify-between mb-8 pb-4 border-b border-slate-100">
                 <div>
                   <h2 className="text-[20px] font-bold text-[#111827]">Print & Copy</h2>
-                  <p className="text-[14px] text-[#6B7280] mt-1">Configure {printCopyMode === 'bw' ? 'black & white' : 'color'} printing charges.</p>
+                  <p className="text-[14px] text-[#6B7280] mt-1">
+                    Configure {printCopyMode === 'bw' ? 'black & white' : 'color'} printing charges. Online checkout uses A4 Single Side per sheet.
+                  </p>
                 </div>
                 <div className="flex bg-slate-100 p-1 rounded-[10px]">
                   <button 
@@ -219,8 +239,8 @@ export default function PricingClient({ shopId }: { shopId: string }) {
                 </div>
               </div>
               
-              <div className="space-y-4">
-                <div className="grid grid-cols-3 gap-4 text-[13px] font-bold text-slate-400 uppercase px-4 pb-2">
+              <div className="space-y-3">
+                <div className="hidden sm:grid grid-cols-3 gap-4 text-[13px] font-bold text-slate-400 uppercase px-4 pb-2">
                   <div>Paper Size</div>
                   <div className="text-right pr-6">Single Side</div>
                   <div className="text-right pr-6">Double Side</div>
@@ -229,15 +249,17 @@ export default function PricingClient({ shopId }: { shopId: string }) {
                 {["A4", "A3", "A5", "Legal", "Letter"].map(size => {
                   const key = size.toLowerCase();
                   return (
-                    <div key={size} className="grid grid-cols-3 gap-4 items-center px-4 py-2 hover:bg-slate-50 rounded-xl transition-colors">
+                    <div key={size} className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4 items-center p-3 sm:px-4 sm:py-2 bg-slate-50/70 sm:bg-transparent hover:bg-slate-50 rounded-xl transition-colors">
                       <div className="font-bold text-[#111827]">{size}</div>
-                      <div className="flex justify-end">
+                      <div className="flex items-center justify-between sm:justify-end gap-2">
+                        <span className="text-xs font-semibold text-slate-500 sm:hidden">Single Side</span>
                         <PriceInput 
                           value={prices.print[printCopyMode][`${key}_single` as keyof typeof prices.print.bw]} 
                           onChange={(v) => updatePrice('print', printCopyMode, `${key}_single`, v)} 
                         />
                       </div>
-                      <div className="flex justify-end">
+                      <div className="flex items-center justify-between sm:justify-end gap-2">
+                        <span className="text-xs font-semibold text-slate-500 sm:hidden">Double Side</span>
                         <PriceInput 
                           value={prices.print[printCopyMode][`${key}_double` as keyof typeof prices.print.bw]} 
                           onChange={(v) => updatePrice('print', printCopyMode, `${key}_double`, v)} 
@@ -258,9 +280,9 @@ export default function PricingClient({ shopId }: { shopId: string }) {
                 <p className="text-[14px] text-[#6B7280] mt-1">Set pricing for photocopy services</p>
               </div>
               
-              <div className="space-y-4">
-                <div className="grid grid-cols-3 gap-4 text-[13px] font-bold text-slate-400 uppercase px-4 pb-2">
-                  <div>Paper Size & Mode</div>
+              <div className="space-y-3">
+                <div className="hidden sm:grid grid-cols-3 gap-4 text-[13px] font-bold text-slate-400 uppercase px-4 pb-2">
+                  <div>Paper Size &amp; Mode</div>
                   <div className="text-right pr-6">Single Side</div>
                   <div className="text-right pr-6">Double Side</div>
                 </div>
@@ -271,12 +293,14 @@ export default function PricingClient({ shopId }: { shopId: string }) {
                   { label: "A3 B&W", k_single: "a3_bw_single", k_double: "a3_bw_double" },
                   { label: "A3 Color", k_single: "a3_color_single", k_double: "a3_color_double" },
                 ].map(row => (
-                    <div key={row.label} className="grid grid-cols-3 gap-4 items-center px-4 py-2 hover:bg-slate-50 rounded-xl transition-colors">
+                    <div key={row.label} className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4 items-center p-3 sm:px-4 sm:py-2 bg-slate-50/70 sm:bg-transparent hover:bg-slate-50 rounded-xl transition-colors">
                       <div className="font-bold text-[#111827]">{row.label}</div>
-                      <div className="flex justify-end">
+                      <div className="flex items-center justify-between sm:justify-end gap-2">
+                        <span className="text-xs font-semibold text-slate-500 sm:hidden">Single Side</span>
                         <PriceInput value={prices.xerox[row.k_single as keyof typeof prices.xerox]} onChange={(v) => updatePrice('xerox', null, row.k_single, v)} />
                       </div>
-                      <div className="flex justify-end">
+                      <div className="flex items-center justify-between sm:justify-end gap-2">
+                        <span className="text-xs font-semibold text-slate-500 sm:hidden">Double Side</span>
                         <PriceInput value={prices.xerox[row.k_double as keyof typeof prices.xerox]} onChange={(v) => updatePrice('xerox', null, row.k_double, v)} />
                       </div>
                     </div>
@@ -462,23 +486,36 @@ export default function PricingClient({ shopId }: { shopId: string }) {
                 <div className="mb-8 pb-4 border-b border-slate-100 flex items-center justify-between">
                   <div>
                     <h2 className="text-[20px] font-bold text-[#111827]">Urgent Printing</h2>
-                    <p className="text-[14px] text-[#6B7280] mt-1">Extra charge for urgent printing</p>
+                    <p className="text-[14px] text-[#6B7280] mt-1">Percentage surcharge applied to urgent online orders</p>
                   </div>
                   <Toggle checked={prices.urgent.enabled} onChange={(v) => updatePrice('urgent', null, 'enabled', v)} />
                 </div>
                 <div className="space-y-6" style={{ opacity: prices.urgent.enabled ? 1 : 0.5, pointerEvents: prices.urgent.enabled ? 'auto' : 'none' }}>
                   <div>
-                    <label className="block text-[14px] font-medium text-[#111827] mb-2">Extra Charge</label>
-                    <PriceInput value={prices.urgent.charge} onChange={(v) => updatePrice('urgent', null, 'charge', v)} />
+                    <label className="block text-[14px] font-medium text-[#111827] mb-2">Urgent Surcharge (%)</label>
+                    <div className="relative w-[140px]">
+                      <input
+                        type="number"
+                        min={0}
+                        max={200}
+                        step={1}
+                        value={prices.urgent.charge}
+                        onChange={(e) => updatePrice('urgent', null, 'charge', e.target.value.replace(/[^0-9.]/g, ''))}
+                        className="w-full pl-4 pr-9 py-2.5 bg-white border border-[#E8EDF8] rounded-[12px] text-[15px] font-semibold text-[#111827] focus:outline-none focus:ring-2 focus:ring-[#2A5BE9]/20 focus:border-[#2A5BE9] hover:border-slate-300 transition-all text-right"
+                      />
+                      <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 font-semibold">%</span>
+                    </div>
+                    <p className="text-[12px] text-[#6B7280] mt-1.5">Added as a percentage of base + binding + lamination (0–200%).</p>
                   </div>
                   <div>
                     <label className="block text-[14px] font-medium text-[#111827] mb-2">Internal Note</label>
                     <textarea 
-                      value={prices.urgent.note}
+                      value={prices.urgent.note ?? ""}
                       onChange={(e) => updatePrice('urgent', null, 'note', e.target.value)}
                       rows={2}
                       className="w-full px-4 py-3 bg-white border border-[#E8EDF8] rounded-[12px] text-[15px] font-semibold text-[#111827] focus:outline-none focus:ring-2 focus:ring-[#2A5BE9]/20 focus:border-[#2A5BE9] resize-none"
                     />
+                    <p className="text-[12px] text-[#6B7280] mt-1.5">Visible only to your shop team (not returned on public pricing endpoints).</p>
                   </div>
                 </div>
               </div>
@@ -563,28 +600,32 @@ export default function PricingClient({ shopId }: { shopId: string }) {
       </main>
 
       {/* Sticky Bottom Save Bar */}
-      <div 
-        className={`absolute bottom-0 left-0 right-0 bg-white border-t border-[#E8EDF8] p-4 px-4 md:px-8 shadow-[0_-4px_24px_rgba(0,0,0,0.02)] flex flex-col md:flex-row items-center justify-between gap-4 transition-transform duration-300 z-50 ${isDirty ? 'translate-y-0' : 'translate-y-full'}`}
-      >
-        <div className="flex items-center gap-2">
-          <div className="w-2 h-2 rounded-full bg-[#F59E0B]" />
-          <span className="text-[14px] font-medium text-[#6B7280]">Changes not saved</span>
+      {isOwner && (
+        <div 
+          className={`fixed bottom-[76px] lg:bottom-0 left-0 lg:left-[256px] right-0 bg-white border-t border-[#E8EDF8] p-4 px-4 md:px-8 shadow-[0_-4px_24px_rgba(0,0,0,0.06)] flex flex-col sm:flex-row items-center justify-between gap-3 transition-transform duration-300 z-30 ${isDirty ? 'translate-y-0' : 'translate-y-[200%] pointer-events-none'}`}
+        >
+          <div className="flex items-center gap-2">
+            <div className="w-2 h-2 rounded-full bg-[#F59E0B]" />
+            <span className="text-[14px] font-medium text-[#6B7280]">Changes not saved</span>
+          </div>
+          <div className="flex items-center gap-3 w-full sm:w-auto">
+            <button 
+              type="button"
+              onClick={handleReset}
+              className="flex-1 sm:flex-none min-h-[44px] px-6 py-2.5 bg-white border border-[#E8EDF8] rounded-[12px] text-[14px] font-bold text-[#111827] hover:bg-slate-50 transition-colors shadow-xs"
+            >
+              Reset
+            </button>
+            <button 
+              type="button"
+              onClick={handleSave}
+              className="flex-1 sm:flex-none min-h-[44px] px-6 py-2.5 bg-[#2A5BE9] hover:bg-[#1f4cd9] rounded-[12px] text-[14px] font-bold text-white transition-colors shadow-xs"
+            >
+              Save Changes
+            </button>
+          </div>
         </div>
-        <div className="flex items-center gap-3 w-full md:w-auto">
-          <button 
-            onClick={handleReset}
-            className="flex-1 md:flex-none px-6 py-2.5 bg-white border border-[#E8EDF8] rounded-[12px] text-[14px] font-bold text-[#111827] hover:bg-slate-50 transition-colors shadow-sm"
-          >
-            Reset
-          </button>
-          <button 
-            onClick={handleSave}
-            className="flex-1 md:flex-none px-6 py-2.5 bg-[#2A5BE9] hover:bg-[#1f4cd9] rounded-[12px] text-[14px] font-bold text-white transition-colors shadow-sm"
-          >
-            Save Changes
-          </button>
-        </div>
-      </div>
+      )}
 
     </div>
   );

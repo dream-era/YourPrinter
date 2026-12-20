@@ -16,6 +16,10 @@ export interface MapShop {
   estimatedWaitMins: number;
   queueStatus: QueueStatus;
   openUntil: string;
+  acceptingOrders: boolean;
+  paymentReady: boolean;
+  pricingReady: boolean;
+  unavailableReason: string | null;
 }
 
 // Mock data removed in production
@@ -63,7 +67,11 @@ export function useMapShops(lat?: number, lng?: number, q?: string, filter?: str
             distanceKm: parseFloat((d.distance_meters / 1000).toFixed(1)) || 1.0,
             estimatedWaitMins: d.crowd_level === "high" ? 25 : d.crowd_level === "medium" ? 12 : 5,
             queueStatus: (d.crowd_level === "high" ? "Busy" : d.crowd_level === "medium" ? "Moderate" : "Quiet") as QueueStatus,
-            openUntil: "10 PM"
+            openUntil: "10 PM",
+            acceptingOrders: d.accepting_orders !== false,
+            paymentReady: d.payment_ready !== false,
+            pricingReady: d.pricing_ready !== false,
+            unavailableReason: d.unavailable_reason || null,
           }));
           if (mounted) setShops(formatted);
         }
@@ -77,7 +85,13 @@ export function useMapShops(lat?: number, lng?: number, q?: string, filter?: str
 
     fetchShops();
 
-    // Subscribe to realtime queue_status updates
+    if (lat === undefined || lng === undefined) {
+      return () => {
+        mounted = false;
+      };
+    }
+
+    // Subscribe to realtime queue_status updates only once location is active
     const channel = supabase
       .channel("public:shops")
       .on("postgres_changes", { event: "UPDATE", schema: "public", table: "shops" }, (payload) => {

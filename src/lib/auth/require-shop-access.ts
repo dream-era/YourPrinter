@@ -15,10 +15,67 @@
 import { NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
-import { verifyStaffToken } from "@/lib/auth/staff-jwt";
+import {
+  extractStaffTokenFromRequest,
+  STAFF_SESSION_COOKIE,
+  verifyStaffToken,
+} from "@/lib/auth/staff-jwt";
+
+export type ShopRole = "owner" | "manager" | "printer_operator" | "cashier";
+
+export type ShopPermission =
+  | "orders:view"
+  | "orders:print"
+  | "orders:cancel"
+  | "orders:pickup_verify"
+  | "orders:notes"
+  | "orders:refund"
+  | "disputes:view"
+  | "disputes:resolve"
+  | "analytics:view";
+
+export const SHOP_PERMISSION_MATRIX: Record<ShopRole, readonly ShopPermission[]> = {
+  owner: [
+    "orders:view",
+    "orders:print",
+    "orders:cancel",
+    "orders:pickup_verify",
+    "orders:notes",
+    "orders:refund",
+    "disputes:view",
+    "disputes:resolve",
+    "analytics:view",
+  ],
+  manager: [
+    "orders:view",
+    "orders:print",
+    "orders:cancel",
+    "orders:pickup_verify",
+    "orders:notes",
+    "orders:refund",
+    "disputes:view",
+    "disputes:resolve",
+    "analytics:view",
+  ],
+  printer_operator: [
+    "orders:view",
+    "orders:print",
+    "orders:pickup_verify",
+    "orders:notes",
+  ],
+  cashier: [
+    "orders:view",
+    "orders:pickup_verify",
+    "disputes:view",
+  ],
+};
+
+export function hasShopPermission(role: ShopRole, permission: ShopPermission): boolean {
+  return SHOP_PERMISSION_MATRIX[role]?.includes(permission) ?? false;
+}
 
 export type RequireShopAccessResult =
-  | { ok: true; userId: string; role: "owner" | "manager" | "printer_operator" | "cashier" }
+  | { ok: true; userId: string; role: ShopRole; authType: "supabase" | "staff_pin" }
   | { ok: false; status: number; error: string };
 
 export async function requireShopAccess(
@@ -26,19 +83,18 @@ export async function requireShopAccess(
   shopId: string
 ): Promise<RequireShopAccessResult> {
   const authHeader = req.headers.get("authorization");
-  const token = authHeader?.replace("Bearer ", "");
+  const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : undefined;
 
   const supabase = getServiceRoleClient();
   let userId: string | undefined;
 
-  // Attempt 1: Supabase Auth session (owner, or a staff member with a full account).
-  if (token) {
-    const { data: userData } = await supabase.auth.getUser(token);
+  // Attempt 1: Supabase Auth session (Bearer token or cookie session).
+  if (bearerToken) {
+    const { data: userData } = await supabase.auth.getUser(bearerToken);
     if (userData?.user) {
       userId = userData.user.id;
     }
   } else {
-    // Fallback to cookie-based session
     const supabaseServer = await createClient();
     const { data: userData } = await supabaseServer.auth.getUser();
     if (userData?.user) {
@@ -47,54 +103,80 @@ export async function requireShopAccess(
   }
 
   if (userId) {
-    const { data: shop } = await supabase
-      .from("shops")
-      .select("owner_id")
-      .eq("id", shopId)
-      .single();
+    const [{ data: shop }, { data: staffRow }] = await Promise.all([
+      supabase
+        .from("shops")
+        .select("owner_id")
+        .eq("id", shopId)
+        .maybeSingle(),
+      supabase
+        .from("shop_staff")
+        .select("role, active")
+        .eq("shop_id", shopId)
+        .eq("user_id", userId)
+        .eq("active", true)
+        .maybeSingle(),
+    ]);
 
     if (shop?.owner_id === userId) {
-      return { ok: true, userId, role: "owner" };
+      return { ok: true, userId, role: "owner", authType: "supabase" };
     }
 
-    const { data: staffRow } = await supabase
-      .from("shop_staff")
-      .select("role, active")
-      .eq("shop_id", shopId)
-      .eq("user_id", userId)
-      .eq("active", true)
-      .single();
-
     if (staffRow) {
-      return { ok: true, userId, role: staffRow.role };
+      return { ok: true, userId, role: staffRow.role as ShopRole, authType: "supabase" };
     }
 
     return { ok: false, status: 403, error: "You do not have access to this shop" };
   }
 
-  // Attempt 2: staff PIN-session JWT. (Needs token in header)
-  if (token) {
-    const staffPayload = verifyStaffToken(token);
+  // Attempt 2: staff PIN-session JWT (Bearer header or httpOnly staff_session cookie).
+  const staffToken = bearerToken || req.cookies?.get?.(STAFF_SESSION_COOKIE)?.value || extractStaffTokenFromRequest(req);
+  if (staffToken) {
+    const staffPayload = verifyStaffToken(staffToken);
     if (staffPayload) {
       if (staffPayload.shopId !== shopId) {
         return { ok: false, status: 403, error: "This session is for a different shop" };
       }
 
-      // Re-check the staff row is still active — a reset PIN or removal should
-      // invalidate outstanding sessions even before the JWT naturally expires.
+      // Re-check the staff row is still active and belongs to this shop.
       const { data: staffRow } = await supabase
         .from("shop_staff")
         .select("active, role")
         .eq("id", staffPayload.staffId)
-        .single();
+        .eq("shop_id", shopId)
+        .maybeSingle();
 
       if (!staffRow?.active) {
         return { ok: false, status: 401, error: "Staff session no longer valid" };
       }
 
-      return { ok: true, userId: staffPayload.userId, role: staffRow.role };
+      return {
+        ok: true,
+        userId: staffPayload.userId,
+        role: staffRow.role as ShopRole,
+        authType: "staff_pin",
+      };
     }
   }
 
   return { ok: false, status: 401, error: "Invalid or expired session" };
+}
+
+export async function requireShopPermission(
+  req: NextRequest,
+  shopId: string,
+  permission: ShopPermission
+): Promise<RequireShopAccessResult> {
+  const access = await requireShopAccess(req, shopId);
+  if (!access.ok) return access;
+
+  if (!hasShopPermission(access.role, permission)) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Role '${access.role}' is not permitted to perform '${permission}'`,
+    };
+  }
+
+  return access;
 }

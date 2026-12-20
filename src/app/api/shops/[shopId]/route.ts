@@ -8,36 +8,71 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { requireShopOwner } from "@/lib/auth/require-shop-owner";
+import { evaluateShopEligibility } from "@/lib/shops/eligibility";
 
 export async function GET(_req: NextRequest, props: { params: Promise<{ shopId: string }> }) {
   const params = await props.params;
   const supabase = getServiceRoleClient();
-  const { data: shop, error } = await supabase
-    .from("shops")
-    .select(
-      "id, name, slug, description, address, contact_email, contact_phone, latitude, longitude, logo_url, business_hours, status, created_at, crowd_threshold_medium, crowd_threshold_high"
-    )
-    .eq("id", params.shopId)
-    .single();
+  const twoHoursAgoIso = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+
+  // Fetch shop + embedded payment settings + pricing in 1 query alongside live crowd count (2 queries total, 1 RTT).
+  const [
+    { data: shop, error },
+    { count: activeOrderCount },
+  ] = await Promise.all([
+    supabase
+      .from("shops")
+      .select(
+        "id, name, slug, description, address, contact_email, contact_phone, latitude, longitude, logo_url, business_hours, status, created_at, crowd_threshold_medium, crowd_threshold_high, shop_payment_settings(status, razorpay_key_id), pricing(bw_rate_paise, color_rate_paise, spiral_binding_rate_paise, hardbound_rate_paise, lamination_rate_paise)"
+      )
+      .eq("id", params.shopId)
+      .single(),
+    supabase
+      .from("orders")
+      .select("id", { count: "exact", head: true })
+      .eq("shop_id", params.shopId)
+      .in("status", ["accepted", "printing"])
+      .gte("created_at", twoHoursAgoIso),
+  ]);
 
   if (error || !shop) {
     return NextResponse.json({ error: "Shop not found" }, { status: 404 });
   }
 
-  // Include current payment-readiness
-  const { data: paymentSettings } = await supabase
-    .from("shop_payment_settings")
-    .select("status")
-    .eq("shop_id", params.shopId)
-    .single();
+  let paymentSettings: { status?: string | null; razorpay_key_id?: string | null } | null = null;
+  let pricing: {
+    bw_rate_paise: number;
+    color_rate_paise: number;
+    spiral_binding_rate_paise: number;
+    hardbound_rate_paise: number;
+    lamination_rate_paise: number;
+  } | null = null;
 
-  // Get active orders to compute live crowd level
-  const { count: activeOrderCount } = await supabase
-    .from("orders")
-    .select("*", { count: "exact", head: true })
-    .eq("shop_id", params.shopId)
-    .in("status", ["accepted", "printing"])
-    .gte("created_at", new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString());
+  const shopAny = shop as any;
+  if (shopAny.shop_payment_settings !== undefined || shopAny.pricing !== undefined) {
+    paymentSettings = Array.isArray(shopAny.shop_payment_settings)
+      ? shopAny.shop_payment_settings[0] ?? null
+      : shopAny.shop_payment_settings ?? null;
+    pricing = Array.isArray(shopAny.pricing)
+      ? shopAny.pricing[0] ?? null
+      : shopAny.pricing ?? null;
+  } else {
+    // Fallback strictly for in-memory unit-test mocks that do not implement PostgREST embedded joins
+    const [{ data: fallbackPay }, { data: fallbackPricing }] = await Promise.all([
+      supabase
+        .from("shop_payment_settings")
+        .select("status, razorpay_key_id")
+        .eq("shop_id", params.shopId)
+        .single(),
+      supabase
+        .from("pricing")
+        .select("bw_rate_paise, color_rate_paise, spiral_binding_rate_paise, hardbound_rate_paise, lamination_rate_paise")
+        .eq("shop_id", params.shopId)
+        .single(),
+    ]);
+    paymentSettings = fallbackPay ?? null;
+    pricing = fallbackPricing ?? null;
+  }
 
   const count = activeOrderCount || 0;
   let queueStatus = "Quiet";
@@ -50,12 +85,12 @@ export async function GET(_req: NextRequest, props: { params: Promise<{ shopId: 
     estimatedWaitMins = 12;
   }
 
-  // Fetch pricing to determine services
-  const { data: pricing } = await supabase
-    .from("pricing")
-    .select("bw_rate_paise, color_rate_paise, spiral_binding_rate_paise, hardbound_rate_paise, lamination_rate_paise")
-    .eq("shop_id", params.shopId)
-    .single();
+  const eligibility = evaluateShopEligibility({
+    shopStatus: shop.status,
+    paymentStatus: paymentSettings?.status,
+    razorpayKeyId: paymentSettings?.razorpay_key_id,
+    pricingConfigured: Boolean(pricing),
+  });
 
   const services = [];
   if (pricing) {
@@ -68,26 +103,39 @@ export async function GET(_req: NextRequest, props: { params: Promise<{ shopId: 
     services.push("B&W", "Color");
   }
 
-  return NextResponse.json({
-    id: shop.id,
-    name: shop.name,
-    slug: shop.slug,
-    description: shop.description || "A high quality print shop.",
-    address: shop.address,
-    latitude: shop.latitude,
-    longitude: shop.longitude,
-    phone: shop.contact_phone || "N/A",
-    rating: null,
-    rating_count: 0,
-    distanceKm: 0, // Distance is computed client-side or needs lat/lng params
-    estimatedWaitMins,
-    queueStatus,
-    openUntil: "10 PM",
-    coverImages: shop.logo_url ? [shop.logo_url] : [],
-    services,
-    autoPrintEnabled: false,
-    paymentReady: paymentSettings?.status === "active",
-  });
+  return NextResponse.json(
+    {
+      id: shop.id,
+      name: shop.name,
+      slug: shop.slug,
+      status: shop.status,
+      description: shop.description || "A high quality print shop.",
+      address: shop.address,
+      contact_email: shop.contact_email || "",
+      contact_phone: shop.contact_phone || "",
+      latitude: shop.latitude,
+      longitude: shop.longitude,
+      phone: shop.contact_phone || "N/A",
+      rating: null,
+      rating_count: 0,
+      distanceKm: 0, // Distance is computed client-side or needs lat/lng params
+      estimatedWaitMins,
+      queueStatus,
+      openUntil: "10 PM",
+      logo_url: shop.logo_url || null,
+      business_hours: shop.business_hours || {},
+      coverImages: shop.logo_url ? [shop.logo_url] : [],
+      services,
+      autoPrintEnabled: false,
+      paymentReady: eligibility.paymentReady,
+      paymentStatus: eligibility.paymentStatus,
+      paymentMode: eligibility.paymentMode,
+      pricingReady: eligibility.pricingReady,
+      orderReady: eligibility.orderReady,
+      paymentUnavailableReason: eligibility.unavailableReason,
+    },
+    { headers: { "Cache-Control": "no-store" } }
+  );
 }
 
 const updateShopSchema = z.object({

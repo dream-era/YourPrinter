@@ -17,8 +17,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { getShopPaymentCredentials } from "@/lib/razorpay/client";
 import { verifyHmacSignature } from "@/lib/security/encryption";
-import { notifyShopTeam } from "@/lib/notifications/create";
-import { maybeAutoAdvanceToPrinting } from "@/lib/orders/auto-advance";
+import { markOrderPaid } from "@/lib/orders/mark-paid";
 
 import { checkRateLimit, getStrictLimiter } from "@/lib/security/rate-limit";
 
@@ -55,54 +54,40 @@ export async function POST(req: NextRequest, props: { params: Promise<{ shopId: 
     return NextResponse.json({ error: "Invalid webhook signature or missing webhook secret" }, { status: 400 });
   }
 
-  const event = JSON.parse(rawBody);
+  let event: any;
+  try {
+    event = JSON.parse(rawBody);
+  } catch {
+    return NextResponse.json({ error: "Invalid webhook JSON payload" }, { status: 400 });
+  }
+
   const supabase = getServiceRoleClient();
 
   switch (event.event) {
     case "payment.captured": {
       const payment = event.payload?.payment?.entity;
       const razorpayOrderId = payment?.order_id;
-      if (!razorpayOrderId) break;
+      if (!razorpayOrderId || !payment?.id) break;
+      if (payment.status && payment.status !== "captured") break;
+      if (payment.currency && payment.currency !== "INR") break;
 
       const { data: order } = await supabase
         .from("orders")
-        .select("id, shop_id, status, document_id, student_id")
+        .select("id, shop_id, status, amount_paise, razorpay_order_id, document_id, student_id")
         .eq("razorpay_order_id", razorpayOrderId)
-        .single();
+        .maybeSingle();
 
-      if (order && order.shop_id === shopId) {
-        // Idempotent — webhooks can be delivered more than once.
-        if (order.status === "pending_payment") {
-          await supabase
-            .from("orders")
-            .update({
-              status: "accepted",
-              razorpay_payment_id: payment.id,
-              paid_at: new Date().toISOString(),
-            })
-            .eq("id", order.id);
-
-          // Notifications table insert -> Realtime subscribers (shop staff
-          // dashboard, subscribed on notifications where user_id = theirs)
-          // pick this up live. If /api/payments/verify already fired this
-          // for the same order (client-side fast path beat the webhook),
-          // this results in a harmless duplicate notification row rather
-          // than a duplicate order state change (guarded by the status
-          // check above) — acceptable tradeoff vs. added complexity here.
-          await notifyShopTeam({
-            shopId,
-            orderId: order.id,
-            type: "new_order",
-            title: "New print order received",
-          });
-
-          await maybeAutoAdvanceToPrinting({
-            orderId: order.id,
-            shopId,
-            documentId: order.document_id,
-            studentId: order.student_id,
-          });
-        }
+      if (
+        order &&
+        order.shop_id === shopId &&
+        order.razorpay_order_id === razorpayOrderId &&
+        typeof payment.amount === "number" &&
+        payment.amount === order.amount_paise
+      ) {
+        await markOrderPaid({
+          orderId: order.id,
+          razorpayPaymentId: payment.id,
+        });
       }
       break;
     }

@@ -48,13 +48,52 @@ export async function POST(req: NextRequest) {
       .from("profiles")
       .select("role")
       .eq("id", user.id)
-      .single();
+      .maybeSingle();
 
-    if (!profile || profile.role !== "owner") {
+    // Prevent staff accounts from self-promoting to shop owner without creating a separate account
+    if (profile?.role === "staff") {
       return NextResponse.json(
-        { error: "Only accounts with the 'owner' role can create a shop" },
+        { error: "Staff accounts cannot register a new shop" },
         { status: 403 }
       );
+    }
+
+    // On shop registration, promote the verified session user to owner server-side.
+    if (!profile) {
+      const { error: insertProfileError } = await supabase.from("profiles").insert({
+        id: user.id,
+        role: "owner",
+        full_name:
+          (user.user_metadata?.full_name as string | undefined) ||
+          user.email?.split("@")[0] ||
+          "Shop Owner",
+        avatar_url: (user.user_metadata?.avatar_url as string | undefined) || null,
+      });
+      if (insertProfileError) {
+        return NextResponse.json(
+          { error: `Failed to initialize owner profile: ${insertProfileError.message}` },
+          { status: 500 }
+        );
+      }
+    } else if (profile.role !== "owner") {
+      const { error: updateProfileError } = await supabase
+        .from("profiles")
+        .update({ role: "owner" })
+        .eq("id", user.id);
+      if (updateProfileError) {
+        return NextResponse.json(
+          { error: `Failed to promote account to owner: ${updateProfileError.message}` },
+          { status: 500 }
+        );
+      }
+    }
+
+    // Sync server-only app_metadata and user_metadata so auth callbacks and JWT claims match DB role
+    if (supabase.auth?.admin?.updateUserById) {
+      await supabase.auth.admin.updateUserById(user.id, {
+        app_metadata: { ...(user.app_metadata ?? {}), role: "owner" },
+        user_metadata: { ...(user.user_metadata ?? {}), role: "owner" },
+      });
     }
 
     const { data: shop, error } = await supabase

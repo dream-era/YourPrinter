@@ -18,70 +18,60 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser } from "@/lib/auth/get-authenticated-user";
+import { requireShopPermission } from "@/lib/auth/require-shop-access";
 import { getSignedDownloadUrl as b2GetSignedDownloadUrl, DOWNLOAD_URL_EXPIRY_SECONDS } from "@/lib/storage/b2";
 
 const LEGACY_SUPABASE_BUCKET = "documents";
+const DocumentIdSchema = z.string().uuid("Invalid document ID");
 
 export async function GET(
   req: NextRequest,
   props: { params: Promise<{ documentId: string }> }
 ) {
   const params = await props.params;
-
-  // ── 1. Authentication ──────────────────────────────────────────────────────
-  const user = await getAuthenticatedUser(req);
-  if (!user) {
-    return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+  const parsedDocId = DocumentIdSchema.safeParse(params.documentId);
+  if (!parsedDocId.success) {
+    return NextResponse.json({ error: "Invalid document ID" }, { status: 400 });
   }
 
+  // ── 1. Fetch document metadata (authorization enforced before returning any URL) ─
   const supabase = getServiceRoleClient();
-
-  // ── 2. Fetch document ──────────────────────────────────────────────────────
   const { data: document, error } = await supabase
     .from("documents")
     .select("id, storage_path, storage_provider, uploaded_by, shop_id, status")
-    .eq("id", params.documentId)
-    .single();
+    .eq("id", parsedDocId.data)
+    .maybeSingle();
+
+  // ── 2. Authenticate caller (Supabase user OR PIN staff JWT / httpOnly cookie) ──
+  const user = await getAuthenticatedUser(req);
 
   if (error || !document) {
+    if (!user) {
+      const hasStaffCred =
+        req.headers.get("authorization")?.startsWith("Bearer ") ||
+        Boolean(req.cookies?.get?.("staff_session")?.value);
+      if (!hasStaffCred) {
+        return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+      }
+    }
     return NextResponse.json({ error: "Document not found" }, { status: 404 });
   }
 
-  // ── 3. Authorization ───────────────────────────────────────────────────────
-  // Allowed: the original uploader OR the shop owner OR active shop staff.
-  // This mirrors the Supabase RLS policy but enforced server-side to cover
-  // the B2 layer as well.
-  const isUploader = document.uploaded_by === user.id;
-  let hasShopAccess = false;
+  // ── 3. Authorization — uploader OR authorized owner/active staff of document.shop_id ─
+  const isUploader = !!user && document.uploaded_by === user.id;
 
   if (!isUploader) {
-    // Check if user is the shop owner
-    const { data: shop } = await supabase
-      .from("shops")
-      .select("owner_id")
-      .eq("id", document.shop_id)
-      .single();
-
-    if (shop?.owner_id === user.id) {
-      hasShopAccess = true;
-    } else {
-      // Check if user is active staff at this shop
-      const { data: staffRow } = await supabase
-        .from("shop_staff")
-        .select("id")
-        .eq("shop_id", document.shop_id)
-        .eq("user_id", user.id)
-        .eq("active", true)
-        .single();
-      hasShopAccess = !!staffRow;
+    const access = await requireShopPermission(req, document.shop_id, "orders:view");
+    if (!access.ok) {
+      if (access.status === 401) {
+        return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+      }
+      // Return 404 rather than 403 to avoid confirming that a document ID exists
+      return NextResponse.json({ error: "Document not found" }, { status: 404 });
     }
-  }
-
-  if (!isUploader && !hasShopAccess) {
-    // Return 404 rather than 403 to avoid confirming that a document ID exists
-    return NextResponse.json({ error: "Document not found" }, { status: 404 });
   }
 
   // ── 4. Status check ────────────────────────────────────────────────────────

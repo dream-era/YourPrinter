@@ -1,6 +1,7 @@
 import React from "react";
 import ProfileClient from "@/components/customer/ProfileClient";
 import { createClient } from "@/lib/supabase/server";
+import { normalizeProfile } from "@/lib/profile/normalize";
 import { redirect } from "next/navigation";
 
 export const metadata = {
@@ -18,16 +19,11 @@ export default async function ProfilePage() {
 
   const { data: profile } = await supabase
     .from("profiles")
-    .select("*")
+    .select("id, role, full_name, phone, avatar_url, college_name, student_id_number")
     .eq("id", user.id)
-    .single();
+    .maybeSingle();
 
-  const initialUser = profile || {
-    fullName: user.user_metadata?.full_name || user.email?.split('@')[0] || "User",
-    email: user.email,
-    phone: user.user_metadata?.phone || "",
-    avatarUrl: user.user_metadata?.avatar_url || "",
-  };
+  const initialUser = normalizeProfile(profile, user);
 
   return <ProfileClient initialUser={initialUser} />;
 }

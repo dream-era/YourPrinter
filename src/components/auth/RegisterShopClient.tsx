@@ -64,7 +64,7 @@ export default function RegisterShopClient() {
 
     setIsLoading(true);
     try {
-      // 1. Ensure user has a profile and is an owner
+      // 1. Verify active session before submitting; server promotes profile & auth metadata atomically.
       const { data: authUser } = await supabase.auth.getUser();
       if (!authUser.user) {
         toast.error("You must be logged in");
@@ -72,27 +72,7 @@ export default function RegisterShopClient() {
         return;
       }
 
-      // 2. Fetch existing profile
-      const { data: profile } = await supabase.from('profiles').select('*').eq('id', authUser.user.id).single();
-      
-      if (!profile) {
-        // Create profile as owner
-        const res = await fetch("/api/profile", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ role: "owner", fullName: authUser.user.email?.split('@')[0] || "Owner" })
-        });
-        if (!res.ok) throw new Error("Failed to create profile");
-      } else if (profile.role !== "owner") {
-        // Unfortunately we can't patch role via /api/profile directly because the schema doesn't allow it in PATCH, 
-        // wait, let's look at the schema. The PATCH doesn't allow role.
-        // We will do it directly via supabase if RLS allows, but RLS doesn't allow changing own role usually.
-        // Wait, if it fails, we will throw. Usually a shop owner signs up specifically. 
-        // Let's assume they are already an owner or we need to just try creating the shop.
-        // Actually, if we fail to create shop because of role, we can show an error.
-      }
-
-      // 3. Create Shop via API
+      // 2. Create Shop via API (server handles owner profile creation / promotion)
       const shopRes = await fetch("/api/shops", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -109,21 +89,19 @@ export default function RegisterShopClient() {
       const shopData = await shopRes.json();
       
       if (!shopRes.ok) {
-        if (shopData.error === "Only accounts with the 'owner' role can create a shop") {
-          // Fallback: forcefully update role via supabase if we can (likely blocked by RLS, but let's try)
-          // Actually, in a real SaaS, there'd be an endpoint to become a partner.
-          // Let's just alert for now or we can implement a workaround.
-          throw new Error("Your account is not an 'owner' account. Please contact support to upgrade your account to partner.");
-        }
         throw new Error(shopData.error || "Failed to create shop");
       }
+
+      // 3. Refresh session token so updated role claims take effect immediately
+      await supabase.auth.refreshSession().catch(() => {});
+      router.refresh();
 
       toast.success("Shop registered successfully!");
       setStep(3); // Success step
       
       setTimeout(() => {
         router.push("/shop/settings");
-      }, 2000);
+      }, 1500);
 
     } catch (err: any) {
       toast.error(err.message || "Something went wrong");

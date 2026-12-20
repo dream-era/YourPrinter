@@ -1,191 +1,547 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { 
-  Bell, Search, Plus, 
-  MoreVertical, Shield, User,
-  Mail, Phone
+import {
+  Search,
+  Plus,
+  User,
+  Phone,
+  Shield,
+  X,
+  Loader2,
+  AlertCircle,
+  KeyRound,
+  RefreshCw,
 } from "lucide-react";
+import { toast } from "sonner";
 
-type Employee = {
+type StaffRole = "manager" | "printer_operator" | "cashier";
+
+interface StaffMember {
   id: string;
-  name: string;
-  role: string;
-  status: "active" | "offline";
-  email: string;
+  display_name: string;
   phone: string;
-  avatar: string;
+  role: StaffRole;
+  active: boolean;
+  last_login_at: string | null;
+  created_at: string;
+}
+
+const ROLE_LABELS: Record<StaffRole, string> = {
+  manager: "Manager",
+  printer_operator: "Printer Operator",
+  cashier: "Cashier",
 };
 
-import { createClient } from "@/lib/supabase/client";
-
-export default function StaffClient({ shopId }: { shopId: string }) {
-  const [employees, setEmployees] = useState<Employee[]>([]);
-  const supabase = createClient();
-
-  React.useEffect(() => {
-    async function fetchStaff() {
-      const { data, error } = await supabase
-        .from('shop_staff')
-        .select('*')
-        .eq('shop_id', shopId);
-      
-      if (!error && data) {
-        setEmployees(data.map(staff => ({
-          id: staff.id,
-          name: staff.display_name || 'Staff Member',
-          role: staff.role || 'Staff',
-          status: staff.active ? 'active' : 'offline',
-          email: '', // Not strictly needed in UI or fetch it if joined
-          phone: staff.phone || '',
-          avatar: staff.display_name ? staff.display_name.substring(0, 2).toUpperCase() : 'ST'
-        })));
-      }
-    }
-    fetchStaff();
-  }, [shopId, supabase]);
+export default function StaffClient({
+  shopId,
+  isOwner = true,
+}: {
+  shopId: string;
+  isOwner?: boolean;
+}) {
+  const [employees, setEmployees] = useState<StaffMember[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [selectedEmp, setSelectedEmp] = useState<Employee | null>(null);
+  const [selectedEmp, setSelectedEmp] = useState<StaffMember | null>(null);
 
-  const filteredStaff = employees.filter(e => 
-    e.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-    e.role.toLowerCase().includes(searchQuery.toLowerCase())
-  );
+  // Edit state for selected employee
+  const [editDisplayName, setEditDisplayName] = useState("");
+  const [editRole, setEditRole] = useState<StaffRole>("printer_operator");
+  const [editActive, setEditActive] = useState(true);
+  const [editNewPin, setEditNewPin] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  // Add modal state
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newPhone, setNewPhone] = useState("");
+  const [newRole, setNewRole] = useState<StaffRole>("printer_operator");
+  const [newPin, setNewPin] = useState("");
+  const [creating, setCreating] = useState(false);
+
+  const fetchStaff = useCallback(async () => {
+    if (!isOwner) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/shops/${shopId}/staff`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to load staff (${res.status})`);
+      }
+      setEmployees(data.staff || []);
+    } catch (err: any) {
+      setError(err.message || "Failed to load staff members");
+    } finally {
+      setLoading(false);
+    }
+  }, [shopId, isOwner]);
+
+  useEffect(() => {
+    fetchStaff();
+  }, [fetchStaff]);
+
+  const openEditor = (emp: StaffMember) => {
+    setSelectedEmp(emp);
+    setEditDisplayName(emp.display_name || "");
+    setEditRole(emp.role);
+    setEditActive(emp.active);
+    setEditNewPin("");
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedEmp) return;
+    if (editNewPin && !/^\d{4,6}$/.test(editNewPin)) {
+      toast.error("New PIN must be 4-6 digits");
+      return;
+    }
+
+    setSavingEdit(true);
+    try {
+      const payload: Record<string, unknown> = {
+        displayName: editDisplayName.trim(),
+        role: editRole,
+        active: editActive,
+      };
+      if (editNewPin.trim()) {
+        payload.newPin = editNewPin.trim();
+      }
+
+      const res = await fetch(`/api/shops/${shopId}/staff/${selectedEmp.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to update staff member");
+      }
+
+      toast.success("Staff member updated");
+      setSelectedEmp(null);
+      await fetchStaff();
+    } catch (err: any) {
+      toast.error(err.message || "Update failed");
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleCreateStaff = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newName.trim() || !newPhone.trim() || !/^\d{4,6}$/.test(newPin.trim())) {
+      toast.error("Name, phone, and a 4-6 digit PIN are required");
+      return;
+    }
+
+    setCreating(true);
+    try {
+      const res = await fetch(`/api/shops/${shopId}/staff`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          displayName: newName.trim(),
+          phone: newPhone.trim(),
+          role: newRole,
+          pin: newPin.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to invite staff member");
+      }
+
+      toast.success("Employee added! They can now sign in with their phone and PIN.");
+      setShowAddModal(false);
+      setNewName("");
+      setNewPhone("");
+      setNewRole("printer_operator");
+      setNewPin("");
+      await fetchStaff();
+    } catch (err: any) {
+      toast.error(err.message || "Failed to add employee");
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const filteredStaff = employees.filter((e) => {
+    const q = searchQuery.toLowerCase();
+    return (
+      (e.display_name || "").toLowerCase().includes(q) ||
+      (e.phone || "").toLowerCase().includes(q) ||
+      (e.role || "").toLowerCase().includes(q)
+    );
+  });
+
+  if (!isOwner) {
+    return (
+      <div className="flex-1 flex items-center justify-center p-8 bg-[#F9FAFB]">
+        <div className="bg-white border border-slate-200 rounded-2xl p-8 max-w-md text-center shadow-sm">
+          <Shield className="w-10 h-10 text-amber-500 mx-auto mb-3" />
+          <h2 className="text-lg font-bold text-slate-900 mb-2">Owner Access Required</h2>
+          <p className="text-sm text-slate-500">
+            Only the shop owner can view, invite, or manage staff members and PINs.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <div className="flex h-full w-full">
-      
+    <div className="flex min-h-full lg:h-full w-full relative">
       {/* LEFT CONTENT AREA */}
-      <div className="flex-1 flex flex-col h-full overflow-hidden relative">
-        
+      <div className="flex-1 flex flex-col min-h-0 lg:h-full lg:overflow-hidden relative">
         {/* Header Row */}
         <header className="flex items-center justify-between px-4 sm:px-8 py-6 shrink-0 bg-[#F9FAFB]">
-          <h1 className="text-[26px] font-bold text-slate-900 tracking-tight">Employees</h1>
-          
-          <div className="flex items-center gap-6">
-            <button className="relative p-2 text-slate-400 hover:text-slate-600 transition-colors">
-              <Bell className="w-6 h-6" />
-            </button>
-            
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-full bg-[#FFB5A7] text-[#FF6B57] font-bold flex items-center justify-center text-sm">
-                SA
-              </div>
-              <div className="flex flex-col hidden sm:flex">
-                <span className="text-[14px] font-bold text-slate-800 leading-tight">Shop Admin</span>
-              </div>
-            </div>
+          <div>
+            <h1 className="text-[26px] font-bold text-slate-900 tracking-tight">Employees</h1>
+            <p className="text-sm text-slate-500 font-medium mt-0.5">
+              Manage counter operators, cashiers, and PIN access
+            </p>
           </div>
+
+          <button
+            onClick={fetchStaff}
+            disabled={loading}
+            className="p-2.5 rounded-xl bg-white border border-slate-200 text-slate-500 hover:text-slate-700 transition-colors shadow-sm"
+            title="Refresh staff list"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
+          </button>
         </header>
 
         {/* Filter & Search Row */}
         <div className="px-4 sm:px-8 pb-6 shrink-0 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-4">
           <div className="relative w-full md:w-[320px]">
             <Search className="w-5 h-5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-            <input 
-              type="text" 
+            <input
+              type="text"
               placeholder="Search employees..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:border-[#FF6B57] focus:ring-1 focus:ring-[#FF6B57]/20 text-[14px] text-slate-700 placeholder-slate-400 shadow-sm"
-              disabled
             />
           </div>
 
-          <button className="w-full md:w-auto justify-center bg-[#FF6B57] hover:bg-[#F25C47] text-white px-5 py-2.5 rounded-xl font-semibold flex items-center gap-2 text-[14px] shadow-sm shadow-[#FF6B57]/20 transition-all active:scale-95 disabled:opacity-50" disabled>
+          <button
+            type="button"
+            onClick={() => setShowAddModal(true)}
+            className="w-full md:w-auto min-h-[44px] justify-center bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white px-5 py-2.5 rounded-xl font-semibold flex items-center gap-2 text-[14px] shadow-xs transition-all active:scale-95"
+          >
             <Plus className="w-5 h-5" />
             Add Employee
           </button>
         </div>
 
-        {/* Grid Area */}
-        <div className="flex-1 overflow-y-auto px-4 sm:px-8 pb-8 hide-scrollbar flex items-center justify-center">
-          
-          <div className="text-center max-w-sm">
-            <div className="w-20 h-20 bg-slate-50 rounded-full flex items-center justify-center mx-auto mb-6">
-              <User className="w-10 h-10 text-slate-400" />
+        {/* Content Area */}
+        <div className="flex-1 overflow-y-auto px-4 sm:px-8 pb-8 hide-scrollbar">
+          {loading ? (
+            <div className="flex items-center justify-center py-20">
+              <Loader2 className="w-8 h-8 animate-spin text-[#FF6B57]" />
             </div>
-            <h3 className="text-xl font-bold text-slate-900 mb-2">No staff members yet</h3>
-            <p className="text-slate-500 font-medium leading-relaxed">
-              Add your first employee to start managing access and permissions for your print shop.
-            </p>
-          </div>
+          ) : error ? (
+            <div className="bg-red-50 border border-red-200 rounded-2xl p-6 text-center max-w-md mx-auto mt-10">
+              <AlertCircle className="w-8 h-8 text-red-500 mx-auto mb-2" />
+              <p className="text-sm font-semibold text-red-700 mb-4">{error}</p>
+              <button
+                onClick={fetchStaff}
+                className="px-4 py-2 bg-red-600 text-white rounded-xl text-sm font-bold hover:bg-red-700"
+              >
+                Retry
+              </button>
+            </div>
+          ) : filteredStaff.length === 0 ? (
+            <div className="text-center max-w-sm mx-auto py-16">
+              <div className="w-20 h-20 bg-slate-100 rounded-full flex items-center justify-center mx-auto mb-6">
+                <User className="w-10 h-10 text-slate-400" />
+              </div>
+              <h3 className="text-xl font-bold text-slate-900 mb-2">
+                {employees.length === 0 ? "No staff members yet" : "No matching employees"}
+              </h3>
+              <p className="text-slate-500 font-medium leading-relaxed">
+                {employees.length === 0
+                  ? "Add your first employee with a 4–6 digit PIN to let them manage orders at your counter."
+                  : "Try clearing your search filter."}
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              {filteredStaff.map((emp) => {
+                const initials = (emp.display_name || "ST").substring(0, 2).toUpperCase();
+                return (
+                  <button
+                    key={emp.id}
+                    onClick={() => openEditor(emp)}
+                    className={`text-left bg-white rounded-2xl p-5 border transition-all shadow-sm hover:shadow-md ${
+                      selectedEmp?.id === emp.id
+                        ? "border-[#FF6B57] ring-2 ring-[#FF6B57]/15"
+                        : "border-slate-200 hover:border-slate-300"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-3 mb-4">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-11 h-11 rounded-2xl bg-[#FFF2F0] text-[#FF6B57] font-black flex items-center justify-center text-sm shrink-0">
+                          {initials}
+                        </div>
+                        <div className="min-w-0">
+                          <h3 className="font-bold text-slate-900 truncate">{emp.display_name}</h3>
+                          <p className="text-xs font-semibold text-slate-500">
+                            {ROLE_LABELS[emp.role] || emp.role}
+                          </p>
+                        </div>
+                      </div>
+                      <span
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-bold shrink-0 ${
+                          emp.active
+                            ? "bg-emerald-50 text-emerald-700"
+                            : "bg-slate-100 text-slate-500"
+                        }`}
+                      >
+                        {emp.active ? "Active" : "Disabled"}
+                      </span>
+                    </div>
 
+                    <div className="flex items-center gap-2 text-xs text-slate-600 font-medium">
+                      <Phone className="w-3.5 h-3.5 text-slate-400" />
+                      <span>{emp.phone}</span>
+                    </div>
+                    {emp.last_login_at && (
+                      <p className="text-[11px] text-slate-400 mt-2">
+                        Last login: {new Date(emp.last_login_at).toLocaleDateString()}
+                      </p>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
 
       {/* RIGHT CONTENT AREA: EMPLOYEE DETAILS */}
       <AnimatePresence>
         {selectedEmp && (
-          <motion.div 
+          <motion.div
             initial={{ x: 400, opacity: 0 }}
             animate={{ x: 0, opacity: 1 }}
             exit={{ x: 400, opacity: 0 }}
             transition={{ type: "spring", damping: 30, stiffness: 300 }}
-            className="w-full sm:w-[420px] absolute right-0 top-0 sm:relative bg-white h-full border-l border-slate-100 shadow-[-10px_0_30px_rgba(0,0,0,0.02)] flex flex-col z-50 shrink-0"
+            className="w-full sm:w-[400px] absolute right-0 top-0 sm:relative bg-white h-full border-l border-slate-100 shadow-[-10px_0_30px_rgba(0,0,0,0.04)] flex flex-col z-40 shrink-0"
           >
-            {/* Header */}
-            <div className="px-4 sm:px-8 py-6 flex justify-between items-center border-b border-transparent">
-              <h2 className="text-[20px] font-bold text-slate-900">Manage Access</h2>
+            <div className="px-6 py-5 flex justify-between items-center border-b border-slate-100">
+              <h2 className="text-lg font-bold text-slate-900">Manage Employee</h2>
+              <button
+                onClick={() => setSelectedEmp(null)}
+                className="w-8 h-8 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
 
-            {/* Profile Info */}
-            <div className="px-4 sm:px-8 pb-8 border-b border-slate-50 flex flex-col items-center text-center">
-              <div className="w-24 h-24 rounded-[2rem] bg-[#FFB5A7] text-[#FF6B57] flex items-center justify-center text-[28px] font-black mb-4">
-                {selectedEmp.avatar}
+            <form onSubmit={handleSaveEdit} className="flex-1 overflow-y-auto p-6 space-y-5">
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                  Display Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={editDisplayName}
+                  onChange={(e) => setEditDisplayName(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-medium focus:outline-none focus:border-[#FF6B57]"
+                />
               </div>
-              <h3 className="font-bold text-[20px] text-slate-800 mb-1">{selectedEmp.name}</h3>
-              <p className="text-[14px] text-slate-500 font-medium mb-4">{selectedEmp.role}</p>
-              
-              <div className={`px-4 py-1.5 rounded-full text-[12px] font-bold flex items-center gap-1.5 ${
-                selectedEmp.status === 'active' ? 'bg-[#F0FDF4] text-[#16A34A]' : 'bg-slate-100 text-slate-500'
-              }`}>
-                <span className={`w-1.5 h-1.5 rounded-full ${selectedEmp.status === 'active' ? 'bg-[#16A34A]' : 'bg-slate-400'}`}></span>
-                {selectedEmp.status === 'active' ? 'Currently Online' : 'Offline'}
-              </div>
-            </div>
 
-            {/* Permissions List */}
-            <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-6 hide-scrollbar flex flex-col gap-6">
-              <h4 className="font-bold text-[14px] text-slate-900 uppercase tracking-wider mb-2">Permissions</h4>
-              
-              {[
-                { name: "Manage Orders", desc: "Can view and update print jobs", enabled: true },
-                { name: "Financial Reports", desc: "Access to revenue and earnings", enabled: selectedEmp.role === 'Manager' },
-                { name: "Manage Staff", desc: "Can add or remove employees", enabled: selectedEmp.role === 'Manager' },
-                { name: "Shop Settings", desc: "Edit pricing and working hours", enabled: false },
-              ].map((perm, idx) => (
-                <div key={idx} className="flex gap-4 items-center justify-between">
-                  <div>
-                    <h4 className="font-bold text-[15px] text-slate-800 mb-0.5">{perm.name}</h4>
-                    <p className="text-[12px] text-slate-400 font-medium">{perm.desc}</p>
-                  </div>
-                  <div className={`w-12 h-6 rounded-full p-1 cursor-pointer transition-colors ${perm.enabled ? 'bg-[#FF6B57]' : 'bg-slate-200'}`}>
-                    <div className={`w-4 h-4 rounded-full bg-white transition-transform ${perm.enabled ? 'translate-x-6' : 'translate-x-0'}`}></div>
-                  </div>
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                  Phone Number
+                </label>
+                <input
+                  type="text"
+                  value={selectedEmp.phone}
+                  disabled
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-500 text-sm font-medium"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                  Role
+                </label>
+                <select
+                  value={editRole}
+                  onChange={(e) => setEditRole(e.target.value as StaffRole)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-medium bg-white focus:outline-none focus:border-[#FF6B57]"
+                >
+                  <option value="printer_operator">Printer Operator</option>
+                  <option value="cashier">Cashier</option>
+                  <option value="manager">Manager</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                  Reset PIN (Optional, 4-6 digits)
+                </label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={6}
+                    placeholder="Leave blank to keep existing PIN"
+                    value={editNewPin}
+                    onChange={(e) => setEditNewPin(e.target.value.replace(/\D/g, ""))}
+                    className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-medium focus:outline-none focus:border-[#FF6B57]"
+                  />
                 </div>
-              ))}
-            </div>
+              </div>
 
-            {/* Totals & Action */}
-            <div className="p-4 sm:p-8 bg-white border-t border-slate-50">
-              <div className="flex gap-3">
-                <button 
+              <div className="flex items-center justify-between p-4 rounded-xl bg-slate-50 border border-slate-200">
+                <div>
+                  <p className="font-bold text-sm text-slate-900">Active Access</p>
+                  <p className="text-xs text-slate-500">
+                    Disabling revokes active PIN sessions immediately.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditActive(!editActive)}
+                  className={`w-12 h-6 rounded-full p-1 transition-colors ${
+                    editActive ? "bg-emerald-500" : "bg-slate-300"
+                  }`}
+                >
+                  <div
+                    className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                      editActive ? "translate-x-6" : "translate-x-0"
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="flex gap-3 pt-4">
+                <button
+                  type="button"
                   onClick={() => setSelectedEmp(null)}
-                  className="flex-1 py-4 rounded-xl bg-slate-50 text-slate-600 font-bold text-[16px] hover:bg-slate-100 transition-colors"
+                  className="flex-1 min-h-[44px] py-3 rounded-xl bg-slate-100 text-slate-700 font-bold text-sm hover:bg-slate-200"
                 >
                   Cancel
                 </button>
-                <button 
-                  onClick={() => setSelectedEmp(null)}
-                  className="flex-1 py-4 rounded-xl bg-[#FF6B57] text-white font-bold text-[16px] hover:bg-[#F25C47] transition-colors shadow-lg shadow-[#FF6B57]/30"
+                <button
+                  type="submit"
+                  disabled={savingEdit}
+                  className="flex-1 min-h-[44px] py-3 rounded-xl bg-[#2A5BE9] text-white font-bold text-sm hover:bg-[#1f4cd9] disabled:opacity-60"
                 >
-                  Save Changes
+                  {savingEdit ? "Saving..." : "Save Changes"}
                 </button>
               </div>
-            </div>
+            </form>
           </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* ADD EMPLOYEE MODAL */}
+      <AnimatePresence>
+        {showAddModal && (
+          <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100"
+            >
+              <div className="flex items-center justify-between mb-5">
+                <h2 className="text-xl font-bold text-slate-900">Add Employee</h2>
+                <button
+                  onClick={() => setShowAddModal(false)}
+                  className="w-8 h-8 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-500"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleCreateStaff} className="space-y-4">
+                <div>
+                  <label className="block text-sm font-bold text-slate-700 mb-1">Full Name</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. Rahul Sharma"
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#FF6B57]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-bold text-slate-700 mb-1">Phone Number</label>
+                  <input
+                    type="tel"
+                    required
+                    placeholder="e.g. 9876543210"
+                    value={newPhone}
+                    onChange={(e) => setNewPhone(e.target.value)}
+                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#FF6B57]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-bold text-slate-700 mb-1">Role</label>
+                  <select
+                    value={newRole}
+                    onChange={(e) => setNewRole(e.target.value as StaffRole)}
+                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm bg-white focus:outline-none focus:border-[#FF6B57]"
+                  >
+                    <option value="printer_operator">Printer Operator</option>
+                    <option value="cashier">Cashier</option>
+                    <option value="manager">Manager</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-bold text-slate-700 mb-1">
+                    4–6 Digit Login PIN
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    required
+                    minLength={4}
+                    maxLength={6}
+                    placeholder="e.g. 1234"
+                    value={newPin}
+                    onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ""))}
+                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#FF6B57]"
+                  />
+                </div>
+
+                <div className="flex gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddModal(false)}
+                    className="flex-1 py-3 rounded-xl bg-slate-100 text-slate-700 font-bold text-sm hover:bg-slate-200"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={creating}
+                    className="flex-1 py-3 rounded-xl bg-[#FF6B57] text-white font-bold text-sm hover:bg-[#F25C47] disabled:opacity-60"
+                  >
+                    {creating ? "Adding..." : "Add Employee"}
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </div>
         )}
       </AnimatePresence>
     </div>

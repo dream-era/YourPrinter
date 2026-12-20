@@ -34,10 +34,11 @@ export async function POST(req: NextRequest) {
 
   const supabase = getServiceRoleClient();
 
-  // Group unsettled ledger rows by shop.
+  // Group unsettled ledger rows by shop, strictly excluding unpaid, failed, cancelled,
+  // or fully-refunded orders so abandoned checkouts are never invoiced.
   const { data: unsettledRows, error: fetchError } = await supabase
     .from("platform_commission_ledger")
-    .select("id, shop_id, commission_paise, created_at")
+    .select("id, shop_id, order_id, commission_paise, created_at")
     .eq("settled", false)
     .is("settlement_batch_id", null);
 
@@ -45,8 +46,28 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Failed to load ledger" }, { status: 500 });
   }
 
+  const orderIds = Array.from(new Set((unsettledRows ?? []).map((r) => r.order_id).filter(Boolean)));
+  const eligibleOrderIds = new Set<string>();
+  if (orderIds.length > 0) {
+    const { data: eligibleOrders, error: ordersError } = await supabase
+      .from("orders")
+      .select("id, status, refund_status")
+      .in("id", orderIds)
+      .in("status", ["accepted", "printing", "ready", "completed"]);
+
+    if (ordersError) {
+      return NextResponse.json({ error: "Failed to verify order eligibility for settlement" }, { status: 500 });
+    }
+    for (const ord of eligibleOrders ?? []) {
+      if (ord.refund_status !== "full") {
+        eligibleOrderIds.add(ord.id);
+      }
+    }
+  }
+
   const byShop = new Map<string, { total: number; ids: string[]; earliest: string }>();
   for (const row of unsettledRows ?? []) {
+    if (!eligibleOrderIds.has(row.order_id)) continue;
     const entry = byShop.get(row.shop_id) ?? { total: 0, ids: [] as string[], earliest: row.created_at };
     entry.total += row.commission_paise;
     entry.ids.push(row.id);
@@ -119,4 +140,8 @@ export async function POST(req: NextRequest) {
   }
 
   return NextResponse.json({ processed: results.length, results });
+}
+
+export async function GET(req: NextRequest) {
+  return POST(req);
 }

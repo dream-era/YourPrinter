@@ -1,354 +1,936 @@
 "use client";
 
-import React, { useState, useEffect, useMemo } from "react";
-import { motion, AnimatePresence } from "framer-motion";
+import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import { AnimatePresence } from "framer-motion";
 import { 
-  Bell, ChevronDown, Search, Plus, 
-  MoreVertical, CheckCircle2, Image as ImageIcon,
-  Clock, X
+  Search, 
+  CheckCircle2, Clock, AlertCircle, RefreshCw,
+  Columns, ArrowRight, Check, ChevronLeft, ChevronRight
 } from "lucide-react";
 import { toast } from "sonner";
 import { createClient } from "@/lib/supabase/client";
 import OrderDetailsPanel from "./OrderDetailsPanel";
+import { getDisplayOrderNumber, normalizeOrderSearchQuery } from "@/lib/orders/order-number";
 
 type PrintOptions = {
   color: "bw" | "color";
   copies: number;
   sides: "single" | "double";
   binding: string;
-  lamination: boolean;
+  lamination?: boolean;
+  paperSize?: string;
 };
 
 type Order = {
   id: string;
-  order_number: string;
+  daily_order_number?: string | null;
+  daily_order_date?: string | null;
+  order_number?: string;
   status: "accepted" | "printing" | "ready" | "pending_payment" | "completed" | "cancelled" | "failed";
   created_at: string;
+  paid_at?: string | null;
+  razorpay_payment_id?: string | null;
+  accepted_at?: string;
+  printing_started_at?: string;
+  ready_at?: string;
+  completed_at?: string;
   print_options: PrintOptions;
   amount_paise: number;
-  pickup_code?: string;
   student?: {
     full_name: string;
     phone?: string;
   };
+  document?: {
+    id: string;
+    original_filename: string;
+    page_count: number;
+    mime_type: string;
+    size_bytes?: number;
+  };
 };
 
-export default function BusinessDashboardClient({ shopId }: { shopId: string }) {
-  const [orders, setOrders] = useState<Order[]>([]);
-  const [loading, setLoading] = useState(true);
-  
-  // Filter & Search
-  const [filterStatus, setFilterStatus] = useState<string>("all");
-  const [searchQuery, setSearchQuery] = useState("");
+type QueueData = {
+  accepted: Order[];
+  printing: Order[];
+  ready: Order[];
+};
 
-  // Details Panel State
+export default function BusinessDashboardClient({
+  shopId,
+  isOwner = true,
+  staffRole = null,
+}: {
+  shopId: string;
+  isOwner?: boolean;
+  staffRole?: string | null;
+}) {
+  const [viewMode, setViewMode] = useState<"kanban" | "history">("kanban");
+  const [mobileStage, setMobileStage] = useState<"accepted" | "printing" | "ready">("accepted");
+  const [queue, setQueue] = useState<QueueData>({ accepted: [], printing: [], ready: [] });
+  const [overview, setOverview] = useState<{
+    pending_count: number;
+    completed_today_count: number;
+    revenue_today_paise: number;
+  } | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const canViewOverview = isOwner || staffRole === "manager";
+  const canViewHistory = isOwner || staffRole === "manager" || staffRole === "cashier";
+
+  // History state
+  const [historyOrders, setHistoryOrders] = useState<Order[]>([]);
+  const [historyTotal, setHistoryTotal] = useState(0);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyFilter, setHistoryFilter] = useState("all");
+  const [historyLoading, setHistoryLoading] = useState(false);
+
+  // Search & Selected Order
+  const [searchQuery, setSearchQuery] = useState("");
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
+  const [isUpdating, setIsUpdating] = useState<string | null>(null);
 
   const supabase = createClient();
+  const selectedOrderRef = useRef<Order | null>(selectedOrder);
+  selectedOrderRef.current = selectedOrder;
 
-  const fetchOrders = async () => {
+  // ── Fetch Active Queue ───────────────────────────────────────────────────
+  const fetchQueue = useCallback(async (isSilent = false) => {
+    if (!isSilent) setError(null);
     try {
-      // Instead of queue which returns split columns, we can just fetch the raw queue 
-      // or we can stitch them together. Let's stitch them for now.
       const res = await fetch(`/api/shops/${shopId}/orders/queue`);
-      if (res.ok) {
-        const data = await res.json();
-        const allOrders = [
-          ...(data.queue.accepted || []),
-          ...(data.queue.printing || []),
-          ...(data.queue.ready || [])
-        ];
-        
-        // Sort by created_at descending
-        allOrders.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-        setOrders(allOrders);
-        
-        // If an order is selected, update it
-        if (selectedOrder) {
-          const updated = allOrders.find(o => o.id === selectedOrder.id);
-          if (updated) setSelectedOrder(updated);
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to fetch queue (${res.status})`);
+      }
+
+      const q: QueueData = {
+        accepted: data.queue?.accepted || [],
+        printing: data.queue?.printing || [],
+        ready: data.queue?.ready || [],
+      };
+
+      setQueue(q);
+
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("yp:shop-queue-count", {
+            detail: {
+              shopId,
+              count: q.accepted.length + q.printing.length + q.ready.length,
+            },
+          })
+        );
+      }
+
+      if (canViewOverview) {
+        fetch(`/api/shops/${shopId}/analytics/overview`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((ovData) => {
+            if (ovData?.overview) {
+              setOverview({
+                pending_count: Number(ovData.overview.pending_count || 0),
+                completed_today_count: Number(ovData.overview.completed_today_count || 0),
+                revenue_today_paise: Number(ovData.overview.revenue_today_paise || 0),
+              });
+            }
+          })
+          .catch(() => {});
+      }
+
+      // Keep selected order updated
+      if (selectedOrderRef.current) {
+        const curId = selectedOrderRef.current.id;
+        const found =
+          q.accepted.find((o) => o.id === curId) ||
+          q.printing.find((o) => o.id === curId) ||
+          q.ready.find((o) => o.id === curId);
+        if (found) {
+          setSelectedOrder(found);
         }
       }
     } catch (err: any) {
-      console.error(err);
-      toast.error("Could not load orders");
+      console.error(`[BusinessDashboard] Queue fetch error: shopId=${shopId}`, err.message);
+      if (!isSilent) {
+        setError(err.message || "Failed to load orders");
+      }
     } finally {
-      setLoading(false);
+      if (!isSilent) setLoading(false);
     }
-  };
+  }, [shopId, canViewOverview]);
+
+  // ── Fetch History ────────────────────────────────────────────────────────
+  const fetchHistory = useCallback(async () => {
+    setHistoryLoading(true);
+    try {
+      const params = new URLSearchParams({
+        page: historyPage.toString(),
+        limit: "15",
+        filter: historyFilter,
+      });
+      if (searchQuery.trim()) {
+        params.set("search", searchQuery.trim());
+      }
+      const res = await fetch(`/api/shops/${shopId}/orders?${params.toString()}`);
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to fetch history (${res.status})`);
+      }
+      setHistoryOrders(data.orders || []);
+      setHistoryTotal(data.total || 0);
+    } catch (err: any) {
+      console.error(`[BusinessDashboard] History fetch error: shopId=${shopId}`, err.message);
+      toast.error(err.message || "Failed to load order history");
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [shopId, historyPage, historyFilter, searchQuery]);
+
+  // ── Realtime & Polling setup ─────────────────────────────────────────────
+  useEffect(() => {
+    fetchQueue();
+
+    let debounceTimer: NodeJS.Timeout | null = null;
+    const scheduleRefresh = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        fetchQueue(true);
+      }, 300);
+    };
+
+    let realtimeActive = false;
+    const channel = supabase
+      .channel(`shop_orders_queue_${shopId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "orders",
+          filter: `shop_id=eq.${shopId}`,
+        },
+        () => {
+          scheduleRefresh();
+        }
+      )
+      .subscribe((status) => {
+        realtimeActive = status === "SUBSCRIBED";
+        if (realtimeActive) {
+          scheduleRefresh();
+        }
+      });
+
+    // Skip background polling while tab is hidden; stretch fallback interval to 45s when Realtime is healthy
+    let lastPollAt = Date.now();
+    const intervalId = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      const now = Date.now();
+      if (realtimeActive && now - lastPollAt < 45000) return;
+      lastPollAt = now;
+      fetchQueue(true);
+    }, 10000);
+
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        fetchQueue(true);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", onVisibility);
+      supabase.removeChannel(channel);
+    };
+  }, [shopId, supabase, fetchQueue]);
 
   useEffect(() => {
-    fetchOrders();
-    const channel = supabase.channel("orders_grid")
-      .on("postgres_changes", { event: "*", schema: "public", table: "orders", filter: `shop_id=eq.${shopId}` }, () => {
-        fetchOrders(); 
-      }).subscribe();
-    return () => { supabase.removeChannel(channel); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shopId]);
+    if (viewMode === "history") {
+      fetchHistory();
+    }
+  }, [viewMode, fetchHistory]);
 
+  // Open specific order when navigated from Notification Center, Browser Alert, or Web Push
+  useEffect(() => {
+    const syncOrderFromUrl = () => {
+      const targetOrderId = new URLSearchParams(window.location.search).get("orderId");
+      if (targetOrderId) {
+        setSelectedOrder({ id: targetOrderId } as Order);
+        fetchQueue(true);
+      }
+    };
+
+    syncOrderFromUrl();
+
+    const onOpenOrder = (e: Event) => {
+      const orderId = (e as CustomEvent<{ orderId?: string }>).detail?.orderId;
+      if (orderId) {
+        setSelectedOrder({ id: orderId } as Order);
+        fetchQueue(true);
+      }
+    };
+
+    window.addEventListener("popstate", syncOrderFromUrl);
+    window.addEventListener("yp:open-order", onOpenOrder);
+    return () => {
+      window.removeEventListener("popstate", syncOrderFromUrl);
+      window.removeEventListener("yp:open-order", onOpenOrder);
+    };
+  }, [fetchQueue]);
+
+  // ── Status Transition (Only updates UI after 2xx; surfaces 409) ─────────
   const updateStatus = async (orderId: string, newStatus: string) => {
-    // Optimistic UI update
-    const previousOrders = [...orders];
-    setOrders(prev => prev.map(o => o.id === orderId ? { ...o, status: newStatus as any } : o));
-    
+    setIsUpdating(orderId);
     try {
       const res = await fetch(`/api/orders/${orderId}/status`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: newStatus })
+        body: JSON.stringify({ status: newStatus }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed");
-      
-      if (newStatus === "ready" && data.order?.pickup_code) {
-        toast.success(`Order marked as ready! Pickup Code: ${data.order.pickup_code}`, { duration: 8000 });
+
+      if (!res.ok) {
+        throw new Error(data.error || `Status update failed (${res.status})`);
+      }
+
+      if (newStatus === "completed") {
+        toast.success("Order marked as handed over");
       } else {
         toast.success(`Order status updated to ${newStatus}`);
       }
-      
+
       if (newStatus === "completed" || newStatus === "cancelled") {
-        setSelectedOrder(null);
+        if (selectedOrder?.id === orderId) {
+          setSelectedOrder(null);
+        }
       }
-      // fetchOrders is called by postgres_changes listener anyway, 
-      // but we can call it to sync.
-      fetchOrders();
+
+      await fetchQueue(true);
     } catch (err: any) {
-      // Revert optimistic update
-      setOrders(previousOrders);
-      toast.error(err.message);
+      console.error(`[BusinessDashboard] Status transition error: orderId=${orderId} newStatus=${newStatus}`, err.message);
+      toast.error(err.message || "Failed to update status");
+    } finally {
+      setIsUpdating(null);
     }
   };
 
-  const filteredOrders = useMemo(() => {
-    return orders.filter(o => {
-      const matchStatus = filterStatus === "all" || o.status === filterStatus;
-      const q = searchQuery.toLowerCase();
-      const name = `${o.student?.full_name || ""}`.toLowerCase();
-      const matchSearch = name.includes(q) || (o.order_number && o.order_number.toLowerCase().includes(q)) || o.id.toLowerCase().includes(q);
-      return matchStatus && matchSearch;
-    });
-  }, [orders, filterStatus, searchQuery]);
-
-  const getStatusColor = (status: string) => {
-    switch (status) {
-      case "accepted": return "bg-[#EEF2FF] text-[#4F46E5]"; // Blue
-      case "printing": return "bg-[#FFF7ED] text-[#EA580C]"; // Orange
-      case "ready": return "bg-[#F0FDF4] text-[#16A34A]"; // Green
-      case "completed": return "bg-[#F0FDF4] text-[#16A34A]"; // Green
-      default: return "bg-[#FEF2F2] text-[#DC2626]"; // Red/Error
-    }
-  };
-  
-  const getStatusLabel = (status: string) => {
-    switch (status) {
-      case "accepted": return "Accepted";
-      case "printing": return "Printing";
-      case "ready": return "Ready";
-      case "completed": return "Completed";
-      default: return "Error";
-    }
-  };
-
-  const getInitials = (fName: string, lName: string) => {
-    return `${fName?.charAt(0) || ""}${lName?.charAt(0) || ""}`.toUpperCase() || "GU";
+  const getInitials = (fullName: string) => {
+    const parts = (fullName || "Student").trim().split(" ");
+    return `${parts[0]?.charAt(0) || ""}${parts[1]?.charAt(0) || ""}`.toUpperCase() || "ST";
   };
 
   const formatTime = (isoString: string) => {
     return new Date(isoString).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
   };
-  
+
   const formatDate = (isoString: string) => {
-    return new Date(isoString).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+    return new Date(isoString).toLocaleDateString("en-US", {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
   };
 
+  // Filter queue by search (supports daily order number e.g. 01 / #01, order ID, and student name)
+  const filterList = useCallback(
+    (list: Order[]) => {
+      const cleaned = normalizeOrderSearchQuery(searchQuery).toLowerCase();
+      if (!cleaned) return list;
+      return list.filter((o) => {
+        const name = `${o.student?.full_name || ""}`.toLowerCase();
+        const daily = `${o.daily_order_number || ""}`.toLowerCase();
+        const num = `${o.order_number || ""}`.toLowerCase();
+        const id = o.id.toLowerCase();
+        return (
+          daily === cleaned ||
+          daily.includes(cleaned) ||
+          num.includes(cleaned) ||
+          name.includes(cleaned) ||
+          id.includes(cleaned)
+        );
+      });
+    },
+    [searchQuery]
+  );
+
+  const acceptedOrders = useMemo(() => filterList(queue.accepted), [queue.accepted, filterList]);
+  const printingOrders = useMemo(() => filterList(queue.printing), [queue.printing, filterList]);
+  const readyOrders = useMemo(() => filterList(queue.ready), [queue.ready, filterList]);
+
+  const totalActive = acceptedOrders.length + printingOrders.length + readyOrders.length;
+
+  // ── Render Loading State ─────────────────────────────────────────────────
   if (loading) {
     return (
-      <div className="h-full flex items-center justify-center bg-[#F9FAFB]">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-[#FF6B57]"></div>
+      <div className="h-full flex flex-col items-center justify-center bg-[#F9FAFB] p-8">
+        <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-blue-600 mb-4"></div>
+        <p className="text-slate-500 font-medium text-sm">Loading shop orders...</p>
+      </div>
+    );
+  }
+
+  // ── Render Error State ───────────────────────────────────────────────────
+  if (error) {
+    return (
+      <div className="h-full flex flex-col items-center justify-center bg-[#F9FAFB] p-8">
+        <div className="bg-white rounded-3xl p-8 max-w-md w-full text-center shadow-lg border border-red-100 flex flex-col items-center">
+          <div className="w-12 h-12 rounded-full bg-red-100 text-red-600 flex items-center justify-center mb-4">
+            <AlertCircle className="w-6 h-6" />
+          </div>
+          <h2 className="text-xl font-bold text-slate-900 mb-2">Unable to Load Orders</h2>
+          <p className="text-sm text-slate-600 mb-6">{error}</p>
+          <button
+            onClick={() => fetchQueue()}
+            className="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl flex items-center justify-center gap-2 transition"
+          >
+            <RefreshCw className="w-4 h-4" />
+            Try Again
+          </button>
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="flex h-full w-full">
-      
-      {/* LEFT CONTENT AREA */}
-      <div className="flex-1 flex flex-col h-full overflow-hidden relative">
-        
-        {/* Header Row */}
-        <header className="flex items-center justify-between px-4 sm:px-8 py-6 shrink-0 bg-[#F9FAFB]">
-          <h1 className="text-[26px] font-bold text-slate-900 tracking-tight">Orders</h1>
-          
-          <div className="flex items-center gap-6">
-            <button className="relative p-2 text-slate-400 hover:text-slate-600 transition-colors">
-              <Bell className="w-6 h-6" />
-              <span className="absolute top-1.5 right-2 w-2 h-2 bg-[#FF6B57] rounded-full border border-white"></span>
-            </button>
-            
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-full bg-[#FFB5A7] text-[#FF6B57] font-bold flex items-center justify-center text-sm">
-                MF
-              </div>
-              <div className="flex flex-col hidden sm:flex">
-                <span className="text-[14px] font-bold text-slate-800 leading-tight">Shop Admin</span>
-              </div>
+    <div className="flex h-full w-full overflow-x-hidden">
+      {/* Main Content Area */}
+      <div className="flex-1 flex flex-col min-h-0 overflow-y-auto lg:overflow-hidden relative bg-[#F8FAFC]">
+        {/* Top Header */}
+        <header className="flex flex-col sm:flex-row sm:items-center justify-between px-4 sm:px-6 py-4 shrink-0 bg-white border-b border-slate-200/80 gap-3">
+          <div className="flex flex-wrap items-center justify-between sm:justify-start gap-3">
+            <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">Shop Orders</h1>
+            <div className="flex items-center bg-slate-100 p-1 rounded-xl">
+              <button
+                type="button"
+                onClick={() => setViewMode("kanban")}
+                className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
+                  viewMode === "kanban" ? "bg-white text-[#2A5BE9] shadow-xs" : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <Columns className="w-3.5 h-3.5" />
+                Live Queue ({totalActive})
+              </button>
+              {canViewHistory && (
+                <button
+                  type="button"
+                  onClick={() => setViewMode("history")}
+                  className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
+                    viewMode === "history" ? "bg-white text-[#2A5BE9] shadow-xs" : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  History
+                </button>
+              )}
             </div>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <div className="relative flex-1 sm:w-64">
+              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input
+                type="search"
+                aria-label="Search orders by daily number, ID, or student"
+                placeholder="Search #01, order ID, or student..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full min-h-[44px] pl-9 pr-3 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#2A5BE9]/20 focus:border-[#2A5BE9] text-xs sm:text-sm font-medium text-slate-800"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => (viewMode === "kanban" ? fetchQueue() : fetchHistory())}
+              aria-label="Refresh orders"
+              className="min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl border border-slate-200 transition shrink-0"
+              title="Refresh"
+            >
+              <RefreshCw className="w-4 h-4" />
+            </button>
           </div>
         </header>
 
-        {/* Filter & Search Row */}
-        <div className="px-4 sm:px-8 pb-6 shrink-0 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-4 w-full lg:flex-1">
-            <div className="relative w-full sm:w-[320px]">
-              <Search className="w-5 h-5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-              <input 
-                type="text" 
-                placeholder="Search by name, order or etc"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:border-[#FF6B57] focus:ring-1 focus:ring-[#FF6B57]/20 text-[14px] text-slate-700 placeholder-slate-400 shadow-sm"
-              />
+        {/* Dashboard Summary Cards (Real DB counts + revenue for Owner/Manager) */}
+        <section aria-label="Queue summary" className="px-4 sm:px-6 pt-4 shrink-0">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+            <div className="bg-white rounded-2xl p-3 border border-slate-200/80 shadow-xs">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">New / Accepted</span>
+              <p className="text-xl font-black text-[#2A5BE9] mt-0.5">{queue.accepted.length}</p>
             </div>
-            
-            <div className="relative w-full sm:w-auto">
-              <select 
-                value={filterStatus}
-                onChange={(e) => setFilterStatus(e.target.value)}
-                className="appearance-none w-full sm:w-auto pl-4 pr-10 py-2.5 rounded-xl border border-slate-200 bg-white focus:outline-none focus:border-[#FF6B57] text-[14px] font-semibold text-slate-700 shadow-sm cursor-pointer"
-              >
-                <option value="all">All</option>
-                <option value="accepted">Accepted</option>
-                <option value="printing">Printing</option>
-                <option value="ready">Ready</option>
-              </select>
-              <ChevronDown className="w-4 h-4 absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+            <div className="bg-white rounded-2xl p-3 border border-slate-200/80 shadow-xs">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Printing</span>
+              <p className="text-xl font-black text-orange-600 mt-0.5">{queue.printing.length}</p>
             </div>
-          </div>
-
-          <button className="w-full lg:w-auto bg-[#FF6B57] hover:bg-[#F25C47] text-white px-5 py-2.5 rounded-xl font-semibold flex items-center justify-center gap-2 text-[14px] shadow-sm shadow-[#FF6B57]/20 transition-all active:scale-95">
-            <Plus className="w-5 h-5" />
-            New Order
-          </button>
-        </div>
-
-        {/* Grid Area */}
-        <div className="flex-1 overflow-y-auto px-4 sm:px-8 pb-8 hide-scrollbar">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <AnimatePresence>
-              {filteredOrders.map(order => {
-                const fullName = order.student?.full_name || "Guest";
-                const fName = fullName.split(' ')[0];
-                const lName = fullName.split(' ').slice(1).join(' ');
-                const isSelected = selectedOrder?.id === order.id;
-                
-                return (
-                  <motion.div
-                    layout
-                    initial={{ opacity: 0, scale: 0.95 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.95 }}
-                    key={order.id}
-                    onClick={() => setSelectedOrder(order)}
-                    className={`bg-white rounded-[24px] p-6 cursor-pointer transition-all duration-200 ${
-                      isSelected 
-                        ? "border-2 border-[#FF6B57] shadow-lg shadow-[#FF6B57]/10" 
-                        : "border border-slate-100 shadow-sm hover:shadow-md hover:border-slate-200"
-                    }`}
-                  >
-                    {/* Card Header */}
-                    <div className="flex justify-between items-start mb-6">
-                      <div className="flex gap-4 items-center">
-                        <div className={`w-12 h-12 rounded-2xl flex items-center justify-center text-[15px] font-bold ${
-                          order.status === "failed" || order.status === "pending_payment" ? "bg-[#FF6B57] text-white" : "bg-[#FFB5A7] text-[#FF6B57]"
-                        }`}>
-                          {getInitials(fName, lName)}
-                        </div>
-                        <div>
-                          <h3 className="font-bold text-[17px] text-slate-800">{fName} {lName}</h3>
-                          <p className="text-[13px] text-slate-400 mt-0.5">Order #{order.order_number || order.id.slice(0,8).toUpperCase()}</p>
-                        </div>
-                      </div>
-                      <div className={`px-3 py-1.5 rounded-lg text-[12px] font-bold ${getStatusColor(order.status)}`}>
-                        {getStatusLabel(order.status)}
-                      </div>
-                    </div>
-
-                    {/* Date Time */}
-                    <div className="flex justify-between items-center text-[13px] text-slate-500 font-medium mb-6">
-                      <span>{formatDate(order.created_at)}</span>
-                      <span>{formatTime(order.created_at)}</span>
-                    </div>
-
-                    {/* Table Header */}
-                    <div className="grid grid-cols-12 gap-2 text-[12px] font-bold text-slate-400 mb-3 px-1">
-                      <div className="col-span-8">Items</div>
-                      <div className="col-span-2 text-center">Qty</div>
-                      <div className="col-span-2 text-right">Price</div>
-                    </div>
-
-                    {/* Table Row */ }
-                    <div className="grid grid-cols-12 gap-2 text-[14px] font-semibold text-slate-700 mb-6 px-1 items-center">
-                      <div className="col-span-8 truncate pr-2">
-                        {order.print_options?.color === 'color' ? 'Color' : 'B&W'} Document Print
-                      </div>
-                      <div className="col-span-2 text-center">{order.print_options?.copies || 1}</div>
-                      <div className="col-span-2 text-right">₹{((order.amount_paise || 0) / 100).toFixed(2)}</div>
-                    </div>
-
-                    <div className="h-[1px] w-full bg-slate-100 mb-5"></div>
-
-                    {/* Total Row */}
-                    <div className="flex justify-between items-center mb-6 px-1">
-                      <span className="font-bold text-[18px] text-slate-800">Total</span>
-                      <span className="font-bold text-[18px] text-slate-800">₹{((order.amount_paise || 0) / 100).toFixed(2)}</span>
-                    </div>
-
-                    {/* Buttons */}
-                    <div className="flex gap-3">
-                      <button 
-                        onClick={(e) => { e.stopPropagation(); setSelectedOrder(order); }}
-                        className="flex-1 py-3.5 rounded-xl bg-slate-50 text-slate-600 font-bold text-[14px] hover:bg-slate-100 transition-colors"
-                      >
-                        See Details
-                      </button>
-                      <button 
-                        onClick={(e) => { 
-                          e.stopPropagation(); 
-                          if (order.status === "accepted") updateStatus(order.id, "printing");
-                          else if (order.status === "printing") updateStatus(order.id, "ready");
-                        }}
-                        className="flex-1 py-3.5 rounded-xl bg-[#FF6B57] text-white font-bold text-[14px] hover:bg-[#F25C47] transition-colors shadow-sm shadow-[#FF6B57]/20"
-                      >
-                        {order.status === "accepted" ? "Start Print" : order.status === "printing" ? "Mark Ready" : "Manage"}
-                      </button>
-                    </div>
-
-                  </motion.div>
-                );
-              })}
-            </AnimatePresence>
-            
-            {filteredOrders.length === 0 && (
-              <div className="col-span-full py-20 flex flex-col items-center justify-center text-slate-400">
-                <Search className="w-12 h-12 mb-4 text-slate-200" />
-                <p className="font-semibold text-slate-500">No orders found.</p>
-              </div>
+            <div className="bg-white rounded-2xl p-3 border border-slate-200/80 shadow-xs">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Ready Pickup</span>
+              <p className="text-xl font-black text-emerald-600 mt-0.5">{queue.ready.length}</p>
+            </div>
+            {canViewOverview && (
+              <>
+                <div className="bg-white rounded-2xl p-3 border border-slate-200/80 shadow-xs">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Pending Pay</span>
+                  <p className="text-xl font-black text-slate-700 mt-0.5">
+                    {overview ? overview.pending_count : "—"}
+                  </p>
+                </div>
+                <div className="bg-white rounded-2xl p-3 border border-slate-200/80 shadow-xs">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Completed Today</span>
+                  <p className="text-xl font-black text-slate-900 mt-0.5">
+                    {overview ? overview.completed_today_count : "—"}
+                  </p>
+                </div>
+                <div className="bg-white rounded-2xl p-3 border border-slate-200/80 shadow-xs">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Today Revenue</span>
+                  <p className="text-xl font-black text-slate-900 mt-0.5">
+                    {overview ? `₹${(overview.revenue_today_paise / 100).toFixed(0)}` : "—"}
+                  </p>
+                </div>
+              </>
             )}
           </div>
-        </div>
+        </section>
+
+        {/* View Content */}
+        {viewMode === "kanban" ? (
+          /* Adaptive Queue: Status Tabs on Mobile/Tablet (<1024px), 3-Column Board on Desktop (>=1024px) */
+          <div className="flex-1 lg:overflow-hidden p-4 sm:p-6 flex flex-col min-h-0">
+            {/* Mobile / Tablet Stage Tabs */}
+            <div className="grid grid-cols-3 gap-2 mb-4 lg:hidden shrink-0">
+              {[
+                { key: "accepted" as const, label: "New", count: acceptedOrders.length, activeCls: "bg-[#2A5BE9] text-white" },
+                { key: "printing" as const, label: "Printing", count: printingOrders.length, activeCls: "bg-orange-500 text-white" },
+                { key: "ready" as const, label: "Ready", count: readyOrders.length, activeCls: "bg-emerald-600 text-white" },
+              ].map((st) => (
+                <button
+                  key={st.key}
+                  type="button"
+                  onClick={() => setMobileStage(st.key)}
+                  className={`min-h-[44px] px-2 rounded-2xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-all ${
+                    mobileStage === st.key
+                      ? `${st.activeCls} border-transparent shadow-sm`
+                      : "bg-white text-slate-600 border-slate-200"
+                  }`}
+                >
+                  <span>{st.label}</span>
+                  <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-black ${mobileStage === st.key ? "bg-white/20 text-white" : "bg-slate-100 text-slate-700"}`}>
+                    {st.count}
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 flex-1 min-h-0">
+              {/* 1. Accepted Column */}
+              <div className={`${mobileStage === "accepted" ? "flex" : "hidden lg:flex"} flex-col bg-slate-100/70 rounded-2xl p-3.5 sm:p-4 lg:h-full lg:overflow-hidden border border-slate-200/70`}>
+                <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-200">
+                  <div className="flex items-center gap-2">
+                    <span className="w-2.5 h-2.5 rounded-full bg-[#2A5BE9]"></span>
+                    <h2 className="font-bold text-slate-800 text-sm">Accepted</h2>
+                  </div>
+                  <span className="bg-[#E9F0FF] text-[#2A5BE9] text-xs font-black px-2 py-0.5 rounded-full">
+                    {acceptedOrders.length}
+                  </span>
+                </div>
+
+                <div className="flex-1 lg:overflow-y-auto grid grid-cols-1 md:grid-cols-2 lg:grid-cols-1 gap-3 content-start">
+                  {acceptedOrders.length === 0 ? (
+                    <div className="md:col-span-2 lg:col-span-1 h-40 flex flex-col items-center justify-center text-center p-4">
+                      <p className="text-xs font-semibold text-slate-400">No new orders waiting</p>
+                    </div>
+                  ) : (
+                    acceptedOrders.map((order) => (
+                      <KanbanCard
+                        key={order.id}
+                        order={order}
+                        selected={selectedOrder?.id === order.id}
+                        onClick={() => setSelectedOrder(order)}
+                        getInitials={getInitials}
+                        formatTime={formatTime}
+                        actionButton={
+                          <button
+                            type="button"
+                            disabled={isUpdating === order.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              updateStatus(order.id, "printing");
+                            }}
+                            className="flex-1 min-h-[44px] py-2 px-3 bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white text-xs font-bold rounded-xl transition shadow-sm disabled:opacity-50 flex items-center justify-center gap-1.5"
+                          >
+                            <span>Start Printing</span>
+                            <ArrowRight className="w-3.5 h-3.5" />
+                          </button>
+                        }
+                      />
+                    ))
+                  )}
+                </div>
+              </div>
+
+              {/* 2. Printing Column */}
+              <div className={`${mobileStage === "printing" ? "flex" : "hidden lg:flex"} flex-col bg-slate-100/70 rounded-2xl p-3.5 sm:p-4 lg:h-full lg:overflow-hidden border border-slate-200/70`}>
+                <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-200">
+                  <div className="flex items-center gap-2">
+                    <span className="w-2.5 h-2.5 rounded-full bg-orange-500 animate-pulse"></span>
+                    <h2 className="font-bold text-slate-800 text-sm">Printing</h2>
+                  </div>
+                  <span className="bg-orange-100 text-orange-800 text-xs font-black px-2 py-0.5 rounded-full">
+                    {printingOrders.length}
+                  </span>
+                </div>
+
+                <div className="flex-1 lg:overflow-y-auto grid grid-cols-1 md:grid-cols-2 lg:grid-cols-1 gap-3 content-start">
+                  {printingOrders.length === 0 ? (
+                    <div className="md:col-span-2 lg:col-span-1 h-40 flex flex-col items-center justify-center text-center p-4">
+                      <p className="text-xs font-semibold text-slate-400">No print jobs in progress</p>
+                    </div>
+                  ) : (
+                    printingOrders.map((order) => (
+                      <KanbanCard
+                        key={order.id}
+                        order={order}
+                        selected={selectedOrder?.id === order.id}
+                        onClick={() => setSelectedOrder(order)}
+                        getInitials={getInitials}
+                        formatTime={formatTime}
+                        actionButton={
+                          <button
+                            type="button"
+                            disabled={isUpdating === order.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              updateStatus(order.id, "ready");
+                            }}
+                            className="flex-1 min-h-[44px] py-2 px-3 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl transition shadow-sm disabled:opacity-50 flex items-center justify-center gap-1.5"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Mark Ready</span>
+                          </button>
+                        }
+                      />
+                    ))
+                  )}
+                </div>
+              </div>
+
+              {/* 3. Ready Column */}
+              <div className={`${mobileStage === "ready" ? "flex" : "hidden lg:flex"} flex-col bg-slate-100/70 rounded-2xl p-3.5 sm:p-4 lg:h-full lg:overflow-hidden border border-slate-200/70`}>
+                <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-200">
+                  <div className="flex items-center gap-2">
+                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
+                    <h2 className="font-bold text-slate-800 text-sm">Ready for Pickup</h2>
+                  </div>
+                  <span className="bg-emerald-100 text-emerald-800 text-xs font-black px-2 py-0.5 rounded-full">
+                    {readyOrders.length}
+                  </span>
+                </div>
+
+                <div className="flex-1 lg:overflow-y-auto grid grid-cols-1 md:grid-cols-2 lg:grid-cols-1 gap-3 content-start">
+                  {readyOrders.length === 0 ? (
+                    <div className="md:col-span-2 lg:col-span-1 h-40 flex flex-col items-center justify-center text-center p-4">
+                      <p className="text-xs font-semibold text-slate-400">No orders awaiting pickup</p>
+                    </div>
+                  ) : (
+                    readyOrders.map((order) => (
+                      <KanbanCard
+                        key={order.id}
+                        order={order}
+                        selected={selectedOrder?.id === order.id}
+                        onClick={() => setSelectedOrder(order)}
+                        getInitials={getInitials}
+                        formatTime={formatTime}
+                        actionButton={
+                          <button
+                            type="button"
+                            disabled={
+                              isUpdating === order.id ||
+                              (!order.paid_at && !order.razorpay_payment_id)
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              updateStatus(order.id, "completed");
+                            }}
+                            className="flex-1 min-h-[44px] py-2 px-3 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition shadow-sm disabled:opacity-50 flex items-center justify-center gap-1.5"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Mark Handed Over</span>
+                          </button>
+                        }
+                      />
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : (
+          /* History View: Mobile Cards + Desktop Table */
+          <div className="flex-1 flex flex-col min-h-0 p-4 sm:p-6">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+              <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                {["all", "completed", "cancelled"].map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => {
+                      setHistoryFilter(f);
+                      setHistoryPage(1);
+                    }}
+                    className={`min-h-[40px] px-3.5 rounded-xl text-xs font-bold capitalize transition ${
+                      historyFilter === f
+                        ? "bg-slate-900 text-white shadow-sm"
+                        : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
+                    }`}
+                  >
+                    {f}
+                  </button>
+                ))}
+              </div>
+
+              <span className="text-xs font-medium text-slate-500">
+                Total: {historyTotal} orders
+              </span>
+            </div>
+
+            <div className="flex-1 bg-white rounded-2xl border border-slate-200 overflow-y-auto">
+              {historyLoading ? (
+                <div className="h-64 flex items-center justify-center">
+                  <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-slate-900"></div>
+                </div>
+              ) : historyOrders.length === 0 ? (
+                <div className="h-64 flex flex-col items-center justify-center text-slate-400">
+                  <Search className="w-8 h-8 mb-2 text-slate-300" />
+                  <p className="text-sm font-semibold">No orders found in history</p>
+                </div>
+              ) : (
+                <>
+                  {/* Mobile History Cards */}
+                  <div className="md:hidden divide-y divide-slate-100">
+                    {historyOrders.map((ord) => (
+                      <div
+                        key={ord.id}
+                        onClick={() => setSelectedOrder(ord)}
+                        className="p-4 space-y-2 hover:bg-slate-50 cursor-pointer"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-bold text-sm text-slate-900">
+                            #{getDisplayOrderNumber(ord)}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full font-bold uppercase text-[10px] bg-slate-100 text-slate-700">
+                            {ord.status}
+                          </span>
+                        </div>
+                        <div className="flex justify-between text-xs text-slate-600">
+                          <span>{ord.student?.full_name || "Student"}</span>
+                          <span className="font-bold text-slate-900">
+                            ₹{((ord.amount_paise || 0) / 100).toFixed(2)}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Desktop History Table */}
+                  <table className="hidden md:table w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-100 text-[11px] font-bold text-slate-400 uppercase tracking-wider">
+                        <th className="py-3 px-4">Order #</th>
+                        <th className="py-3 px-4">Student</th>
+                        <th className="py-3 px-4">Date</th>
+                        <th className="py-3 px-4">Status</th>
+                        <th className="py-3 px-4 text-right">Amount</th>
+                        <th className="py-3 px-4 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-xs">
+                      {historyOrders.map((ord) => (
+                        <tr
+                          key={ord.id}
+                          onClick={() => setSelectedOrder(ord)}
+                          className="hover:bg-slate-50 cursor-pointer transition"
+                        >
+                          <td className="py-3 px-4 font-mono font-bold text-slate-800">
+                            #{getDisplayOrderNumber(ord)}
+                          </td>
+                          <td className="py-3 px-4 font-semibold text-slate-700">
+                            {ord.student?.full_name || "Student"}
+                          </td>
+                          <td className="py-3 px-4 text-slate-500">{formatDate(ord.created_at)}</td>
+                          <td className="py-3 px-4">
+                            <span
+                              className={`px-2 py-0.5 rounded-full font-bold uppercase text-[10px] ${
+                                ord.status === "completed"
+                                  ? "bg-emerald-100 text-emerald-800"
+                                  : ord.status === "cancelled"
+                                  ? "bg-red-100 text-red-800"
+                                  : "bg-slate-100 text-slate-700"
+                              }`}
+                            >
+                              {ord.status}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right font-bold text-slate-800">
+                            ₹{((ord.amount_paise || 0) / 100).toFixed(2)}
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedOrder(ord);
+                              }}
+                              className="min-h-[36px] px-3 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[11px] transition"
+                            >
+                              View
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </>
+              )}
+            </div>
+
+            {/* Pagination Controls */}
+            <div className="flex items-center justify-between mt-4 px-2">
+              <span className="text-xs text-slate-500">
+                Page {historyPage} of {Math.max(1, Math.ceil(historyTotal / 15))}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={historyPage <= 1}
+                  onClick={() => setHistoryPage((p) => Math.max(1, p - 1))}
+                  aria-label="Previous history page"
+                  className="min-w-[44px] min-h-[44px] flex items-center justify-center bg-white border border-slate-200 rounded-xl text-slate-700 disabled:opacity-40 hover:bg-slate-50 transition"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  disabled={historyPage >= Math.ceil(historyTotal / 15)}
+                  onClick={() => setHistoryPage((p) => p + 1)}
+                  aria-label="Next history page"
+                  className="min-w-[44px] min-h-[44px] flex items-center justify-center bg-white border border-slate-200 rounded-xl text-slate-700 disabled:opacity-40 hover:bg-slate-50 transition"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* RIGHT CONTENT AREA: ORDER DETAILS */}
+      {/* Details Side Panel */}
       <AnimatePresence>
         {selectedOrder && (
-          <OrderDetailsPanel 
-            key={selectedOrder.id} 
-            orderId={selectedOrder.id} 
-            onClose={() => setSelectedOrder(null)} 
+          <OrderDetailsPanel
+            key={selectedOrder.id}
+            orderId={selectedOrder.id}
+            onClose={() => setSelectedOrder(null)}
+            onStatusUpdated={() => {
+              fetchQueue(true);
+              if (viewMode === "history") fetchHistory();
+            }}
           />
         )}
       </AnimatePresence>
+    </div>
+  );
+}
+
+// Subcomponent: Kanban Card
+function KanbanCard({
+  order,
+  selected,
+  onClick,
+  getInitials,
+  formatTime,
+  actionButton,
+}: {
+  order: Order;
+  selected: boolean;
+  onClick: () => void;
+  getInitials: (name: string) => string;
+  formatTime: (iso: string) => string;
+  actionButton: React.ReactNode;
+}) {
+  const fullName = order.student?.full_name || "Guest Student";
+  const displayOrderNum = getDisplayOrderNumber(order);
+  const isPaidOrder =
+    Boolean(order.paid_at || order.razorpay_payment_id) ||
+    ["accepted", "printing", "ready", "completed"].includes(order.status);
+
+  return (
+    <div
+      onClick={onClick}
+      className={`bg-white rounded-2xl p-4 cursor-pointer transition-all border ${
+        selected
+          ? "border-blue-600 shadow-md ring-2 ring-blue-500/10"
+          : "border-slate-200/80 shadow-sm hover:shadow-md hover:border-slate-300"
+      }`}
+    >
+      <div className="flex items-start justify-between gap-2 mb-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="min-w-[40px] h-10 px-2 rounded-xl bg-[#2A5BE9] text-white font-black text-sm flex items-center justify-center shrink-0 shadow-xs">
+            #{displayOrderNum}
+          </div>
+          <div className="min-w-0">
+            <h4 className="font-bold text-slate-900 text-xs truncate max-w-[130px]">{fullName}</h4>
+            <p className="text-[11px] text-slate-400 font-mono mt-0.5">
+              {getInitials(fullName)} • {order.id.slice(0, 6).toUpperCase()}
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-col items-end gap-1 shrink-0">
+          <span className="text-[11px] text-slate-400 font-medium">{formatTime(order.created_at)}</span>
+          {isPaidOrder && (
+            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase tracking-wider">
+              PAID
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="bg-slate-50 rounded-xl p-2.5 mb-3 text-[11px] text-slate-600 space-y-1">
+        {order.document?.original_filename && (
+          <div className="flex justify-between gap-2">
+            <span className="text-slate-400 shrink-0">Doc:</span>
+            <span className="font-semibold text-slate-800 truncate">{order.document.original_filename}</span>
+          </div>
+        )}
+        <div className="flex justify-between">
+          <span className="text-slate-400">Options:</span>
+          <span className="font-semibold text-slate-700 capitalize">
+            {order.print_options?.color === "color" ? "Color" : "B&W"} • {order.print_options?.sides || "single"}
+          </span>
+        </div>
+        <div className="flex justify-between">
+          <span className="text-slate-400">Pages / Copies:</span>
+          <span className="font-semibold text-slate-700">
+            {order.document?.page_count || "—"}p × {order.print_options?.copies || 1}
+          </span>
+        </div>
+        <div className="flex justify-between pt-1 border-t border-slate-200/60 font-bold">
+          <span>Total:</span>
+          <span className="text-slate-900">₹{((order.amount_paise || 0) / 100).toFixed(2)}</span>
+        </div>
+      </div>
+
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onClick();
+          }}
+          className="min-h-[44px] px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-bold text-xs shrink-0 transition-colors"
+        >
+          View Details
+        </button>
+        {actionButton}
+      </div>
     </div>
   );
 }

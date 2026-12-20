@@ -1,12 +1,13 @@
 "use client";
 
 import React, { useState, useRef, useEffect } from "react";
-import { Bell, ChevronDown, LogOut, MapPin } from "lucide-react";
+import { Bell, LogOut, MapPin } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { toast } from "sonner";
+import NotificationPreferencesPanel from "@/components/business/NotificationPreferencesPanel";
 
-export default function SettingsClient({ shopId }: { shopId: string }) {
+export default function SettingsClient({ shopId, isOwner = true }: { shopId: string; isOwner?: boolean }) {
   const router = useRouter();
   const supabase = createClient();
 
@@ -51,8 +52,10 @@ export default function SettingsClient({ shopId }: { shopId: string }) {
             businessHours: typeof data.business_hours === "string" ? data.business_hours : JSON.stringify(data.business_hours || {}),
           });
           if (data.logo_url) setProfileImg(data.logo_url);
+        } else {
+          toast.error("Failed to load shop settings.");
         }
-      } catch (err) {
+      } catch {
         toast.error("Failed to load shop settings.");
       } finally {
         setLoading(false);
@@ -168,11 +171,14 @@ export default function SettingsClient({ shopId }: { shopId: string }) {
 
   const handleLogout = async () => {
     try {
-      await supabase.auth.signOut();
+      await Promise.all([
+        supabase.auth.signOut(),
+        fetch("/api/auth/staff-logout", { method: "POST" }).catch(() => {}),
+      ]);
       toast.success("Logged out successfully");
       router.push("/");
       router.refresh();
-    } catch (error) {
+    } catch {
       toast.error("Failed to log out");
     }
   };
@@ -192,19 +198,18 @@ export default function SettingsClient({ shopId }: { shopId: string }) {
             <Bell className="w-5 h-5 text-[#6B7280]" />
             <div className="absolute top-2 right-2 w-2 h-2 bg-red-500 rounded-full border-2 border-white" />
           </button>
-          <div className="flex items-center gap-3 cursor-pointer" onClick={() => alert("Profile dropdown opened")}>
+          <div className="flex items-center gap-3">
             {profileImg ? (
               <img src={profileImg} alt="Profile" className="w-10 h-10 rounded-full object-cover shadow-sm border border-slate-100" />
             ) : (
               <div className="w-10 h-10 rounded-full bg-[#FFB5A7] text-[#FF6B57] font-bold flex items-center justify-center text-sm shadow-sm border border-slate-100">
-                ME
+                {isOwner ? "OW" : "ST"}
               </div>
             )}
             <div className="hidden md:flex flex-col">
               <span className="text-[14px] font-bold text-[#111827]">{ownerName}</span>
-              <span className="text-[12px] font-medium text-[#6B7280]">Owner</span>
+              <span className="text-[12px] font-medium text-[#6B7280]">{isOwner ? "Owner" : "Staff"}</span>
             </div>
-            <ChevronDown className="hidden md:block w-4 h-4 text-slate-400 ml-1" />
           </div>
         </div>
       </header>
@@ -219,26 +224,34 @@ export default function SettingsClient({ shopId }: { shopId: string }) {
             <p className="text-[14px] text-[#6B7280] mt-1">Configure pricing for print, xerox, binding, and other services.</p>
           </div>
           <button 
+            type="button"
             onClick={() => router.push("/shop/pricing")}
-            className="w-full md:w-auto px-6 py-2.5 bg-white border border-[#E5EAF5] text-[#111827] font-bold text-[14px] rounded-[12px] hover:bg-slate-50 transition-colors shadow-sm"
+            className="w-full md:w-auto min-h-[44px] px-6 py-2.5 bg-white border border-[#E5EAF5] text-[#111827] font-bold text-[14px] rounded-[12px] hover:bg-slate-50 transition-colors shadow-xs"
           >
             Customize Prices
           </button>
         </div>
 
-        {/* Payment Setup Link Card */}
-        <div className="bg-white border border-[#E5EAF5] rounded-[16px] shadow-sm overflow-hidden mb-6 md:mb-8 p-4 md:p-6 flex flex-col md:flex-row gap-4 items-start md:items-center justify-between">
-          <div>
-            <h2 className="text-[18px] font-bold text-[#111827]">Payment Setup</h2>
-            <p className="text-[14px] text-[#6B7280] mt-1">Connect your Razorpay account to receive payments.</p>
+        {/* Payment Setup Link Card (Owner only) */}
+        {isOwner ? (
+          <div className="bg-white border border-[#E5EAF5] rounded-[16px] shadow-sm overflow-hidden mb-6 md:mb-8 p-4 md:p-6 flex flex-col md:flex-row gap-4 items-start md:items-center justify-between">
+            <div>
+              <h2 className="text-[18px] font-bold text-[#111827]">Payment Setup</h2>
+              <p className="text-[14px] text-[#6B7280] mt-1">Connect your Razorpay account to receive payments.</p>
+            </div>
+            <button 
+              type="button"
+              onClick={() => router.push("/shop/settings/payment")}
+              className="w-full md:w-auto min-h-[44px] px-6 py-2.5 bg-white border border-[#E5EAF5] text-[#111827] font-bold text-[14px] rounded-[12px] hover:bg-slate-50 transition-colors shadow-xs"
+            >
+              Configure Payments
+            </button>
           </div>
-          <button 
-            onClick={() => router.push("/shop/settings/payment")}
-            className="w-full md:w-auto px-6 py-2.5 bg-white border border-[#E5EAF5] text-[#111827] font-bold text-[14px] rounded-[12px] hover:bg-slate-50 transition-colors shadow-sm"
-          >
-            Configure Payments
-          </button>
-        </div>
+        ) : (
+          <div className="bg-amber-50 border border-amber-200 rounded-[16px] p-4 mb-6 md:mb-8 text-sm font-medium text-amber-800">
+            Viewing shop settings in read-only mode. Only the shop owner can edit shop details or payment settings.
+          </div>
+        )}
 
         {/* Single Settings Card */}
         <div className="bg-white border border-[#E5EAF5] rounded-[16px] shadow-sm overflow-hidden">
@@ -394,15 +407,33 @@ export default function SettingsClient({ shopId }: { shopId: string }) {
             </div>
 
             {/* Submit Button */}
-            <div className="pt-4">
-              <button 
-                onClick={handleSave}
-                disabled={loading}
-                className="w-full sm:w-auto bg-[#2A5BE9] hover:bg-[#1f4cd9] disabled:opacity-50 text-white font-bold h-12 px-8 rounded-[12px] shadow-sm transition-colors text-[15px]"
-              >
-                Save Changes
-              </button>
-            </div>
+            {isOwner && (
+              <div className="pt-4">
+                <button 
+                  onClick={handleSave}
+                  disabled={loading}
+                  className="w-full sm:w-auto bg-[#2A5BE9] hover:bg-[#1f4cd9] disabled:opacity-50 text-white font-bold h-12 px-8 rounded-[12px] shadow-sm transition-colors text-[15px]"
+                >
+                  Save Changes
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Notification & Push Alert Preferences */}
+        <div className="bg-white border border-[#E5EAF5] rounded-[16px] shadow-sm overflow-hidden mt-6 md:mt-8">
+          <div className="px-4 md:px-8 py-6 border-b border-[#E5EAF5]">
+            <h2 className="text-[20px] font-bold text-[#111827] flex items-center gap-2">
+              <Bell className="w-5 h-5 text-[#2A5BE9]" />
+              Notification Preferences
+            </h2>
+            <p className="text-[14px] text-[#6B7280] mt-1">
+              Manage browser notifications, background multi-device Web Push, order alerts, and sound.
+            </p>
+          </div>
+          <div className="p-4 md:p-8">
+            <NotificationPreferencesPanel />
           </div>
         </div>
 

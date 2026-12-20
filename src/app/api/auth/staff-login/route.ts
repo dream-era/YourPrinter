@@ -17,14 +17,19 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { verifyPin } from "@/lib/security/pin";
-import { signStaffToken } from "@/lib/auth/staff-jwt";
+import { signStaffToken, STAFF_SESSION_COOKIE } from "@/lib/auth/staff-jwt";
 import { getStaffLoginLimiter, checkRateLimit } from "@/lib/security/rate-limit";
 
-const bodySchema = z.object({
-  shopId: z.string().uuid(),
-  phone: z.string().min(6).max(20),
-  pin: z.string().regex(/^\d{4,6}$/),
-});
+const bodySchema = z
+  .object({
+    shopId: z.string().uuid().optional(),
+    shopSlug: z.string().min(2).max(60).optional(),
+    phone: z.string().min(6).max(20),
+    pin: z.string().regex(/^\d{4,6}$/),
+  })
+  .refine((d) => Boolean(d.shopId || d.shopSlug), {
+    message: "Either shopId or shopSlug is required",
+  });
 
 export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => null);
@@ -35,7 +40,23 @@ export async function POST(req: NextRequest) {
       { status: 400 }
     );
   }
-  const { shopId, phone, pin } = parsed.data;
+  const { phone, pin } = parsed.data;
+  const supabase = getServiceRoleClient();
+
+  let resolvedShopId = parsed.data.shopId;
+  if (!resolvedShopId && parsed.data.shopSlug) {
+    const { data: shopRow } = await supabase
+      .from("shops")
+      .select("id")
+      .eq("slug", parsed.data.shopSlug.trim().toLowerCase())
+      .maybeSingle();
+    resolvedShopId = shopRow?.id;
+  }
+
+  if (!resolvedShopId) {
+    return NextResponse.json({ error: "Invalid shop or credentials" }, { status: 401 });
+  }
+  const shopId = resolvedShopId;
 
   const rateLimitKey = `${shopId}:${phone}`;
   const { allowed, resetAt } = await checkRateLimit(getStaffLoginLimiter(), rateLimitKey);
@@ -47,7 +68,6 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const supabase = getServiceRoleClient();
   const { data: staffRow, error } = await supabase
     .from("shop_staff")
     .select("id, user_id, role, active, pin_hash")
@@ -77,9 +97,21 @@ export async function POST(req: NextRequest) {
     .update({ last_login_at: new Date().toISOString() })
     .eq("id", staffRow.id);
 
-  return NextResponse.json({
+  const response = NextResponse.json({
     token,
     role: staffRow.role,
+    shopId,
+    staffId: staffRow.id,
     expiresIn: "12h",
   });
+
+  response.cookies.set(STAFF_SESSION_COOKIE, token, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    maxAge: 60 * 60 * 12,
+  });
+
+  return response;
 }

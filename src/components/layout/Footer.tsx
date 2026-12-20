@@ -82,8 +82,8 @@ export function Footer() {
             <h4 className="font-bold text-white mb-6 text-lg">For Shop Owners</h4>
             <ul className="space-y-4">
               <li><Link href="/auth/register-shop" className="text-slate-400 font-medium hover:text-[#D9FF47] transition-colors">Register Your Shop</Link></li>
-              <li><Link href="/shop/dashboard" className="text-slate-400 font-medium hover:text-[#D9FF47] transition-colors">Shop Dashboard</Link></li>
-              <li><Link href="/shop/orders" className="text-slate-400 font-medium hover:text-[#D9FF47] transition-colors">Manage Orders</Link></li>
+              <li><Link href="/shop/orders" className="text-slate-400 font-medium hover:text-[#D9FF47] transition-colors">Shop Dashboard</Link></li>
+              <li><Link href="/shop/history" className="text-slate-400 font-medium hover:text-[#D9FF47] transition-colors">Order History</Link></li>
               <li><Link href="/shop/pricing" className="text-slate-400 font-medium hover:text-[#D9FF47] transition-colors">Pricing & Services</Link></li>
               <li><Link href="/shop/settings/payment" className="text-slate-400 font-medium hover:text-[#D9FF47] transition-colors">Payment Setup</Link></li>
               <li><span className="text-slate-500 font-medium cursor-not-allowed">Help & Support (Soon)</span></li>

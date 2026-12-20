@@ -43,3 +43,5 @@ export async function createClient() {
     }
   );
 }
+
+export { getServiceRoleClient } from "@/lib/supabase/admin";

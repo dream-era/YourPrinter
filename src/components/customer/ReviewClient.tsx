@@ -5,16 +5,32 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { motion } from "framer-motion";
 import { 
   ArrowLeft, FileText, CheckCircle2, Clock, 
-  CreditCard, Smartphone, ShieldCheck
+  CreditCard, Smartphone, ShieldCheck, Loader2, AlertCircle
 } from "lucide-react";
 import { toast } from "sonner";
-import { calculatePrintCost } from "@/features/documents/pdf-utils";
+import {
+  formatBindingLabel,
+  normalizeBinding,
+  normalizePaperSize,
+} from "@/lib/validations/payment";
 
 interface ShopDetails {
   id: string;
   name: string;
   queueStatus: string;
   estimatedWaitMins: number;
+  paymentReady?: boolean;
+  paymentUnavailableReason?: string | null;
+}
+
+interface ServerPriceBreakdown {
+  baseAmountPaise: number;
+  bindingAmountPaise: number;
+  laminationAmountPaise: number;
+  urgentFeeAmountPaise: number;
+  totalAmountPaise: number;
+  pageCount: number;
+  effectivePages: number;
 }
 
 export default function ReviewClient() {
@@ -23,70 +39,168 @@ export default function ReviewClient() {
   
   // Extract query params for state
   const shopId = searchParams.get("shopId") || "";
+  const documentId = searchParams.get("documentId") || "";
   const file = searchParams.get("file") || "document.pdf";
-  const pages = parseInt(searchParams.get("pages") || "10", 10);
+  const pages = parseInt(searchParams.get("pages") || "1", 10);
   const copies = parseInt(searchParams.get("copies") || "1", 10);
-  const colorMode = (searchParams.get("colorMode") || "bw") as "bw" | "color";
+  const colorMode = (searchParams.get("colorMode") === "color" ? "color" : "bw") as "bw" | "color";
   const duplex = searchParams.get("duplex") === "true";
-  const paperSize = (searchParams.get("paperSize") || "A4") as "A4" | "A3" | "A5" | "Letter" | "Legal";
+  const paperSize = normalizePaperSize(searchParams.get("paperSize"));
+  const paperQuality = (searchParams.get("paperQuality") === "Premium" || searchParams.get("paperQuality") === "Glossy"
+    ? searchParams.get("paperQuality")
+    : "Standard") as "Standard" | "Premium" | "Glossy";
+  const orientation = (searchParams.get("orientation") === "landscape" ? "landscape" : "portrait") as "portrait" | "landscape";
+  const binding = normalizeBinding(searchParams.get("binding"));
+  const lamination = searchParams.get("lamination") === "true";
+  const urgent = searchParams.get("urgent") === "true";
+  const highQuality = searchParams.get("highQuality") === "true";
+  const autoBothSides = searchParams.get("autoBothSides") === "true";
+  const pageNumbering = searchParams.get("pageNumbering") === "true";
+  const specialInstructions = searchParams.get("specialInstructions") || "";
+  const pageRangeStart = searchParams.get("pageRangeStart")
+    ? parseInt(searchParams.get("pageRangeStart")!, 10)
+    : undefined;
+  const pageRangeEnd = searchParams.get("pageRangeEnd")
+    ? parseInt(searchParams.get("pageRangeEnd")!, 10)
+    : undefined;
 
   const [shop, setShop] = useState<ShopDetails | null>(null);
   const [loadingShop, setLoadingShop] = useState(true);
+  const [priceBreakdown, setPriceBreakdown] = useState<ServerPriceBreakdown | null>(null);
+  const [loadingPrice, setLoadingPrice] = useState(true);
+  const [priceError, setPriceError] = useState<string | null>(null);
   const [paymentMethod, setPaymentMethod] = useState<"upi" | "card">("upi");
   const [processing, setProcessing] = useState(false);
 
   useEffect(() => {
-    if (!shopId) {
-      toast.error("No shop selected. Redirecting...");
-      router.push("/customer/shops");
+    if (!shopId || !documentId) {
+      toast.error("Missing shop or document selection. Redirecting...");
+      router.push(shopId ? `/customer/upload?shopId=${shopId}` : "/customer/shops");
       return;
     }
 
-    const fetchShop = async () => {
+    let active = true;
+
+    const fetchShopAndPrice = async () => {
+      setLoadingShop(true);
+      setLoadingPrice(true);
+      setPriceError(null);
       try {
-        const res = await fetch(`/api/shops/${shopId}`);
-        if (!res.ok) throw new Error("Shop not found");
-        const data = await res.json();
-        setShop(data);
-      } catch (e) {
-        toast.error("Failed to load shop details.");
+        const [shopRes, priceRes] = await Promise.all([
+          fetch(`/api/shops/${shopId}`),
+          fetch("/api/pricing/calculate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              shopId,
+              documentId,
+              printOptions: {
+                color: colorMode,
+                sides: duplex ? "double" : "single",
+                copies,
+                paperSize,
+                paperQuality,
+                orientation,
+                binding,
+                lamination,
+                urgent,
+                highQuality,
+                autoBothSides,
+                pageNumbering,
+                ...(specialInstructions.trim() ? { specialInstructions: specialInstructions.trim() } : {}),
+                ...(pageRangeStart ? { pageRangeStart } : {}),
+                ...(pageRangeEnd ? { pageRangeEnd } : {}),
+              },
+            }),
+          }),
+        ]);
+
+        if (!shopRes.ok) throw new Error("Shop not found");
+        const shopData = await shopRes.json();
+        if (active) setShop(shopData);
+
+        const priceData = await priceRes.json().catch(() => ({}));
+        if (!priceRes.ok) {
+          if (active) setPriceError(priceData.error || "Failed to calculate price");
+        } else if (active) {
+          setPriceBreakdown(priceData);
+        }
+      } catch {
+        if (active) {
+          toast.error("Failed to load order review details.");
+          setPriceError("Could not verify shop or price.");
+        }
       } finally {
-        setLoadingShop(false);
+        if (active) {
+          setLoadingShop(false);
+          setLoadingPrice(false);
+        }
       }
     };
-    fetchShop();
-  }, [shopId, router]);
 
-  // Calculate pricing
-  const pricing = calculatePrintCost({
-    pageCount: pages,
-    copies,
-    paperSize,
+    fetchShopAndPrice();
+    return () => {
+      active = false;
+    };
+  }, [
+    shopId,
+    documentId,
     colorMode,
     duplex,
-  });
+    copies,
+    paperSize,
+    paperQuality,
+    orientation,
+    binding,
+    lamination,
+    urgent,
+    highQuality,
+    autoBothSides,
+    pageNumbering,
+    specialInstructions,
+    pageRangeStart,
+    pageRangeEnd,
+    router,
+  ]);
+
+  const totalRupees = priceBreakdown ? priceBreakdown.totalAmountPaise / 100 : 0;
+  const baseRupees = priceBreakdown ? priceBreakdown.baseAmountPaise / 100 : 0;
+  const bindingRupees = priceBreakdown ? priceBreakdown.bindingAmountPaise / 100 : 0;
+  const laminationRupees = priceBreakdown ? priceBreakdown.laminationAmountPaise / 100 : 0;
+  const urgentRupees = priceBreakdown ? priceBreakdown.urgentFeeAmountPaise / 100 : 0;
+  const displayPages = priceBreakdown?.pageCount ?? pages;
 
   const handleProceedToPay = async () => {
+    if (!shopId || !documentId || !priceBreakdown) return;
+    if (shop && !shop.paymentReady) {
+      toast.error("This shop cannot accept payments yet.");
+      return;
+    }
     setProcessing(true);
     try {
-      // We pass the configuration to the Payment page, where the order will actually be created before Razorpay checkout!
-      
-      toast.success("Order confirmed! Redirecting to payment...");
-      // Prepare all params to pass to the payment page
       const url = new URLSearchParams({
         shopId,
-        file: file,
-        pages: pages.toString(),
+        documentId,
+        file,
+        pages: displayPages.toString(),
         colorMode,
         copies: copies.toString(),
         duplex: duplex.toString(),
-        binding: "None",
-        total: pricing.total.toString(),
+        paperSize,
+        paperQuality,
+        orientation,
+        binding,
+        lamination: lamination.toString(),
+        urgent: urgent.toString(),
+        highQuality: highQuality.toString(),
+        autoBothSides: autoBothSides.toString(),
+        pageNumbering: pageNumbering.toString(),
       });
-      
-      // Navigate to Payment step
-      router.push(`/customer/payment?${url.toString()}`);
+      if (specialInstructions.trim()) url.set("specialInstructions", specialInstructions.trim());
+      if (pageRangeStart) url.set("pageRangeStart", pageRangeStart.toString());
+      if (pageRangeEnd) url.set("pageRangeEnd", pageRangeEnd.toString());
 
+      router.push(`/customer/payment?${url.toString()}`);
     } catch (e: any) {
       toast.error(e.message || "An error occurred during checkout.");
       setProcessing(false);
@@ -159,7 +273,7 @@ export default function ReviewClient() {
             <div className="pt-4 grid grid-cols-2 gap-y-4 gap-x-2">
               <div>
                 <span className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Pages</span>
-                <span className="font-semibold text-slate-800">{pages} <span className="text-slate-400 text-sm font-normal">× {copies}</span></span>
+                <span className="font-semibold text-slate-800">{displayPages} <span className="text-slate-400 text-sm font-normal">× {copies}</span></span>
               </div>
               <div>
                 <span className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Color Mode</span>
@@ -171,8 +285,22 @@ export default function ReviewClient() {
               </div>
               <div>
                 <span className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Paper</span>
-                <span className="font-semibold text-slate-800">{paperSize}</span>
+                <span className="font-semibold text-slate-800 uppercase">{paperSize} • {paperQuality}</span>
               </div>
+              <div>
+                <span className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Orientation</span>
+                <span className="font-semibold text-slate-800 capitalize">{orientation}</span>
+              </div>
+              <div>
+                <span className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Binding</span>
+                <span className="font-semibold text-slate-800">{formatBindingLabel(binding)}</span>
+              </div>
+              {lamination && (
+                <div>
+                  <span className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Cover / Lamination</span>
+                  <span className="font-semibold text-slate-800">Included</span>
+                </div>
+              )}
             </div>
           </div>
         </section>
@@ -253,54 +381,78 @@ export default function ReviewClient() {
         <section className="bg-white rounded-2xl p-5 shadow-sm border border-slate-100 mb-8">
           <h2 className="text-[15px] font-bold text-slate-900 mb-4">Price Breakdown</h2>
           
-          <div className="space-y-3 text-sm">
-            <div className="flex justify-between text-slate-600">
-              <span>Subtotal ({pages * copies} pages)</span>
-              <span className="font-semibold text-slate-800">₹{pricing.subtotal.toFixed(2)}</span>
+          {loadingPrice ? (
+            <div className="flex items-center justify-center py-6 gap-2 text-slate-500 text-sm">
+              <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
+              <span>Calculating verified shop pricing...</span>
             </div>
-            
-            {pricing.duplexDiscount > 0 && (
-              <div className="flex justify-between text-emerald-600">
-                <span>Duplex Discount (10%)</span>
-                <span className="font-semibold">-₹{pricing.duplexDiscount.toFixed(2)}</span>
-              </div>
-            )}
-            
-            {pricing.bulkDiscount > 0 && (
-              <div className="flex justify-between text-emerald-600">
-                <span>Bulk Discount (15%)</span>
-                <span className="font-semibold">-₹{pricing.bulkDiscount.toFixed(2)}</span>
-              </div>
-            )}
-            
-            <div className="flex justify-between text-slate-600">
-              <span>GST (18%)</span>
-              <span className="font-semibold text-slate-800">₹{pricing.tax.toFixed(2)}</span>
+          ) : priceError || !priceBreakdown ? (
+            <div className="flex items-center gap-2 text-sm font-medium text-red-600 bg-red-50 border border-red-200 rounded-xl p-3">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{priceError || "Unable to load price breakdown."}</span>
             </div>
-          </div>
-          
-          <div className="mt-4 pt-4 border-t border-slate-100 flex justify-between items-center">
-            <span className="font-bold text-slate-900">Total Amount</span>
-            <span className="text-xl font-black text-blue-600">₹{pricing.total.toFixed(2)}</span>
-          </div>
+          ) : (
+            <>
+              <div className="space-y-3 text-sm">
+                <div className="flex justify-between text-slate-600">
+                  <span>Printing ({displayPages} pages × {copies})</span>
+                  <span className="font-semibold text-slate-800">₹{baseRupees.toFixed(2)}</span>
+                </div>
+                
+                {bindingRupees > 0 && (
+                  <div className="flex justify-between text-slate-600">
+                    <span>Binding ({formatBindingLabel(binding)})</span>
+                    <span className="font-semibold text-slate-800">₹{bindingRupees.toFixed(2)}</span>
+                  </div>
+                )}
+                
+                {laminationRupees > 0 && (
+                  <div className="flex justify-between text-slate-600">
+                    <span>Lamination / Transparent Cover</span>
+                    <span className="font-semibold text-slate-800">₹{laminationRupees.toFixed(2)}</span>
+                  </div>
+                )}
+                
+                {urgentRupees > 0 && (
+                  <div className="flex justify-between text-slate-600">
+                    <span>Priority Fee</span>
+                    <span className="font-semibold text-slate-800">₹{urgentRupees.toFixed(2)}</span>
+                  </div>
+                )}
+              </div>
+              
+              <div className="mt-4 pt-4 border-t border-slate-100 flex justify-between items-center">
+                <span className="font-bold text-slate-900">Total Amount</span>
+                <span className="text-xl font-black text-blue-600">₹{totalRupees.toFixed(2)}</span>
+              </div>
+            </>
+          )}
         </section>
 
       </div>
       </div>
 
       {/* Sticky Bottom Primary Action */}
-      <div className="fixed bottom-0 left-0 right-0 p-4 bg-white/90 backdrop-blur-md border-t border-slate-100 pb-safe shadow-[0_-10px_40px_rgba(0,0,0,0.05)] z-40">
+      <div className="fixed bottom-0 left-0 lg:left-[256px] right-0 p-4 bg-white/95 backdrop-blur-md border-t border-slate-100 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-[0_-10px_40px_rgba(0,0,0,0.05)] z-40">
         <div className="max-w-3xl mx-auto">
+          {shop && !shop.paymentReady && (
+            <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{shop.paymentUnavailableReason || "This shop has not finished payment setup and cannot accept orders yet."}</span>
+            </div>
+          )}
           <motion.button 
             whileTap={{ scale: 0.98 }}
             onClick={handleProceedToPay}
-            disabled={processing || loadingShop}
-            className="w-full bg-blue-600 disabled:bg-blue-400 text-white font-bold text-lg py-4 rounded-[20px] shadow-xl hover:bg-blue-700 transition-colors flex items-center justify-center gap-2"
+            disabled={processing || loadingShop || loadingPrice || !priceBreakdown || !!priceError || (shop ? !shop.paymentReady : false)}
+            className="w-full min-h-[48px] bg-[#2A5BE9] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-bold text-base sm:text-lg py-3.5 rounded-[20px] shadow-xl hover:bg-[#1f4cd9] transition-colors flex items-center justify-center gap-2"
           >
             {processing ? (
               <>Processing...</>
+            ) : loadingPrice ? (
+              <>Loading price...</>
             ) : (
-              <>Proceed to Pay ₹{pricing.total.toFixed(2)}</>
+              <>Proceed to Pay ₹{totalRupees.toFixed(2)}</>
             )}
           </motion.button>
         </div>

@@ -1,7 +1,6 @@
 import { Metadata } from "next";
 import StaffClient from "@/components/business/StaffClient";
-import { redirect } from "next/navigation";
-import { createClient } from "@/lib/supabase/server";
+import { resolveUserShop } from "@/lib/auth/resolve-user-shop";
 
 export const metadata: Metadata = {
   title: "Employees | YourPrinter Shop",
@@ -9,17 +8,7 @@ export const metadata: Metadata = {
 };
 
 export default async function StaffPage() {
-  const supabaseAuth = await createClient();
-  const { data: { user } } = await supabaseAuth.auth.getUser();
-  
-  if (!user) {
-    redirect("/auth/login");
-  }
+  const { shopId, isOwner } = await resolveUserShop();
 
-  const { data: shop } = await supabaseAuth.from('shops').select('id').eq('owner_id', user.id).single();
-  if (!shop) {
-    redirect("/auth/register-shop");
-  }
-
-  return <StaffClient shopId={shop.id} />;
+  return <StaffClient shopId={shopId} isOwner={isOwner} />;
 }

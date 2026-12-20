@@ -82,8 +82,16 @@ export async function POST(req: NextRequest, props: { params: Promise<{ orderId:
   await notifyShopTeam({
     shopId: order.shop_id,
     orderId: order.id,
-    type: "order_cancelled", // reuse existing notification type; add "dispute_opened" to the enum if you want it distinct
-    title: "A customer raised a dispute on an order",
+    type: "order_cancelled",
+    title: `Dispute opened on order #${order.id.slice(0, 8).toUpperCase()}`,
+    body: "A customer raised an issue requiring shop review.",
+    requiredPermission: "disputes:view",
+    data: {
+      orderId: order.id,
+      shopId: order.shop_id,
+      shopNotification: true,
+      url: `/shop/orders?orderId=${order.id}`,
+    },
   });
 
   return NextResponse.json({ dispute }, { status: 201 });

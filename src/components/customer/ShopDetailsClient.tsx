@@ -28,6 +28,8 @@ interface ShopDetails {
   services: string[];
   autoPrintEnabled: boolean;
   paymentReady?: boolean;
+  orderReady?: boolean;
+  paymentUnavailableReason?: string | null;
 }
 
 const SERVICE_ICONS: Record<string, React.ReactNode> = {
@@ -138,23 +140,29 @@ export default function ShopDetailsClient({ shopId }: { shopId: string }) {
   return (
     <div className="min-h-screen bg-white pb-32 font-sans">
       {/* Header */}
-      <header className="sticky top-0 z-50 bg-white/80 backdrop-blur-md px-4 py-4 flex items-center justify-between max-w-3xl mx-auto">
+      <header className="sticky top-0 z-40 bg-white/90 backdrop-blur-md px-4 py-3 flex items-center justify-between max-w-3xl mx-auto">
         <button 
+          type="button"
           onClick={() => router.back()} 
-          className="w-10 h-10 flex items-center justify-center rounded-full hover:bg-slate-100 transition"
+          aria-label="Go back"
+          className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-slate-100 transition"
         >
           <ArrowLeft className="w-6 h-6 text-slate-800" />
         </button>
         <div className="flex items-center gap-2">
           <button 
+            type="button"
             onClick={handleShare}
-            className="w-10 h-10 flex items-center justify-center rounded-full hover:bg-slate-100 transition"
+            aria-label="Share shop"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-slate-100 transition"
           >
             <Share className="w-5 h-5 text-slate-800" />
           </button>
           <button 
+            type="button"
             onClick={() => setIsFavorite(!isFavorite)}
-            className="w-10 h-10 flex items-center justify-center rounded-full hover:bg-slate-100 transition"
+            aria-label={isFavorite ? "Remove from favorites" : "Add to favorites"}
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-slate-100 transition"
           >
             <Heart className={`w-6 h-6 ${isFavorite ? "fill-rose-500 text-rose-500" : "text-slate-800"}`} />
           </button>
@@ -273,21 +281,22 @@ export default function ShopDetailsClient({ shopId }: { shopId: string }) {
       </div>
 
       {/* Sticky Bottom Primary Action */}
-      <div className="fixed bottom-0 left-0 right-0 p-4 bg-white/90 backdrop-blur-md border-t border-slate-100 pb-safe shadow-[0_-10px_40px_rgba(0,0,0,0.05)] z-40">
+      <div className="fixed bottom-0 left-0 lg:left-[256px] right-0 p-4 bg-white/95 backdrop-blur-md border-t border-slate-100 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-[0_-10px_40px_rgba(0,0,0,0.05)] z-40">
         <div className="max-w-3xl mx-auto">
-          {shop.paymentReady ? (
+          {shop.orderReady ?? shop.paymentReady ? (
             <motion.button 
               whileTap={{ scale: 0.98 }}
               onClick={() => router.push(`/customer/upload?shopId=${shop.id}`)}
-              className="w-full bg-slate-900 text-white font-semibold text-lg py-4 rounded-[20px] shadow-xl hover:bg-slate-800 transition-colors flex items-center justify-center gap-2"
+              className="w-full min-h-[48px] bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white font-bold text-base sm:text-lg py-3.5 rounded-[20px] shadow-xl shadow-[#2A5BE9]/20 transition-colors flex items-center justify-center gap-2"
             >
               <FileText className="w-5 h-5" />
-              Upload & Print
+              Upload &amp; Print
             </motion.button>
           ) : (
-            <div className="w-full bg-slate-100 text-slate-500 font-medium text-center py-4 rounded-[20px] border border-slate-200 flex flex-col items-center justify-center">
-              <span className="text-sm">This shop is currently completing setup</span>
-              <span className="text-xs">and cannot accept orders yet.</span>
+            <div className="w-full bg-slate-100 text-slate-600 font-medium text-center py-3.5 px-4 rounded-[20px] border border-slate-200 flex flex-col items-center justify-center">
+              <span className="text-sm font-semibold">
+                {shop.paymentUnavailableReason || "This shop is currently completing setup and cannot accept orders yet."}
+              </span>
             </div>
           )}
         </div>

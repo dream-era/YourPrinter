@@ -1,7 +1,6 @@
 import { Metadata } from "next";
 import ReportsClient from "@/components/business/ReportsClient";
-import { redirect } from "next/navigation";
-import { createClient } from "@/lib/supabase/server";
+import { resolveUserShop } from "@/lib/auth/resolve-user-shop";
 
 export const metadata: Metadata = {
   title: "Reports & Analytics | YourPrinter Shop",
@@ -9,17 +8,7 @@ export const metadata: Metadata = {
 };
 
 export default async function ReportsPage() {
-  const supabaseAuth = await createClient();
-  const { data: { user } } = await supabaseAuth.auth.getUser();
-  
-  if (!user) {
-    redirect("/auth/login");
-  }
+  const { shopId } = await resolveUserShop();
 
-  const { data: shop } = await supabaseAuth.from('shops').select('id').eq('owner_id', user.id).single();
-  if (!shop) {
-    redirect("/auth/register-shop");
-  }
-
-  return <ReportsClient shopId={shop.id} />;
+  return <ReportsClient shopId={shopId} />;
 }

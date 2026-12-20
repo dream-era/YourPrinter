@@ -1,101 +1,134 @@
 /**
- * PDF Engine & Price Calculator Utilities for YourPrinter
+ * Document File Validation & Magic-Byte Utilities for YourPrinter
  */
 
-export interface PrintConfigOptions {
-  pageCount: number;
-  copies: number;
-  paperSize: "A4" | "A3" | "A5" | "Letter" | "Legal";
-  colorMode: "bw" | "color";
-  duplex: boolean;
-  basePricePerPage?: number;
+export const MAX_UPLOAD_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB
+
+const EXTENSION_TO_MIME: Record<string, string> = {
+  ".pdf": "application/pdf",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+};
+
+export const SUPPORTED_UPLOAD_MIME_TYPES = [
+  "application/pdf",
+  "image/png",
+  "image/jpeg",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+];
+
+/**
+ * Resolves a canonical MIME type from File.type, falling back to extension
+ * mapping when OS/browsers leave File.type blank for .docx/.pptx files.
+ */
+export function resolveSupportedMimeType(file: File): string {
+  const raw = (file.type || "").trim().toLowerCase();
+  if (SUPPORTED_UPLOAD_MIME_TYPES.includes(raw)) {
+    return raw;
+  }
+  const lowerName = (file.name || "").toLowerCase();
+  for (const [ext, mime] of Object.entries(EXTENSION_TO_MIME)) {
+    if (lowerName.endsWith(ext)) {
+      return mime;
+    }
+  }
+  return raw;
 }
 
 /**
- * Validate if file is a valid PDF
+ * Verifies leading magic bytes match the declared document MIME type.
  */
-export function validatePDFFile(file: File): { isValid: boolean; error?: string } {
+export function matchesMagicBytes(mimeType: string, bytes: Uint8Array): boolean {
+  if (!bytes || bytes.length < 4) return false;
+
+  switch (mimeType) {
+    case "application/pdf":
+      // %PDF-
+      return bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46;
+    case "image/png":
+      // 89 50 4E 47
+      return bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+    case "image/jpeg":
+      // FF D8 FF
+      return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+    case "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+      // ZIP local file header PK\x03\x04 (or empty ZIP PK\x05\x06)
+      return (
+        bytes[0] === 0x50 &&
+        bytes[1] === 0x4b &&
+        (bytes[2] === 0x03 || bytes[2] === 0x05) &&
+        (bytes[3] === 0x04 || bytes[3] === 0x06)
+      );
+    default:
+      return false;
+  }
+}
+
+export async function validateFileHeaderSignature(
+  file: File,
+  mimeType: string
+): Promise<{ isValid: boolean; error?: string }> {
+  try {
+    const slice = await file.slice(0, 16).arrayBuffer();
+    const bytes = new Uint8Array(slice);
+    if (!matchesMagicBytes(mimeType, bytes)) {
+      return {
+        isValid: false,
+        error: "File contents do not match its file extension. Please upload a valid PDF, DOCX, PPTX, PNG, or JPG.",
+      };
+    }
+    return { isValid: true };
+  } catch {
+    return { isValid: false, error: "Unable to read the selected file." };
+  }
+}
+
+/**
+ * Validate if uploaded file is an allowed type and within size limits.
+ */
+export function validatePDFFile(
+  file: File
+): { isValid: boolean; mimeType?: string; error?: string } {
   if (!file) {
     return { isValid: false, error: "No file provided." };
   }
-
-  const allowedTypes = [
-    "application/pdf",
-    "image/png",
-    "image/jpeg",
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-  ];
-  const allowedExtensions = [".pdf", ".png", ".jpg", ".jpeg", ".pptx", ".docx"];
-
-  const isValidType = allowedTypes.includes(file.type);
-  const isValidExt = allowedExtensions.some(ext => file.name.toLowerCase().endsWith(ext));
-
-  if (!isValidType && !isValidExt) {
-    return { isValid: false, error: "Only PDF, DOCX, PPTX, PNG, and JPG files are allowed." };
+  if (file.size <= 0) {
+    return { isValid: false, error: "Selected file is empty (0 bytes)." };
   }
 
-  const MAX_SIZE_MB = 50;
-  if (file.size > MAX_SIZE_MB * 1024 * 1024) {
-    return { isValid: false, error: `File size exceeds the ${MAX_SIZE_MB}MB limit.` };
+  const lowerName = (file.name || "").toLowerCase();
+  const hasAllowedExt = Object.keys(EXTENSION_TO_MIME).some((ext) => lowerName.endsWith(ext));
+  const resolvedMime = resolveSupportedMimeType(file);
+  const hasAllowedMime = SUPPORTED_UPLOAD_MIME_TYPES.includes(resolvedMime);
+
+  if (!hasAllowedExt || !hasAllowedMime) {
+    return {
+      isValid: false,
+      error: "Only PDF, DOCX, PPTX, PNG, and JPG files are allowed.",
+    };
   }
 
-  return { isValid: true };
-}
+  const expectedExtMime = Object.entries(EXTENSION_TO_MIME).find(([ext]) =>
+    lowerName.endsWith(ext)
+  )?.[1];
+  if (expectedExtMime && resolvedMime !== expectedExtMime) {
+    return {
+      isValid: false,
+      error: "File extension does not match its content type.",
+    };
+  }
 
-/**
- * Estimate page count for uploaded PDF file (Mock/Client parser)
- */
-export async function estimatePDFPageCount(file: File): Promise<number> {
-  const sizeKB = file.size / 1024;
-  if (sizeKB < 100) return 2;
-  if (sizeKB < 500) return 6;
-  if (sizeKB < 2000) return 14;
-  return Math.min(100, Math.ceil(sizeKB / 150));
-}
+  if (file.size > MAX_UPLOAD_SIZE_BYTES) {
+    return {
+      isValid: false,
+      error: "File size exceeds the 50MB limit.",
+    };
+  }
 
-/**
- * Calculate total print job cost based on parameters and shop rates
- */
-export function calculatePrintCost(options: PrintConfigOptions): {
-  subtotal: number;
-  duplexDiscount: number;
-  bulkDiscount: number;
-  tax: number;
-  total: number;
-  pricePerPage: number;
-} {
-  const { pageCount, copies, paperSize, colorMode, duplex } = options;
-
-  // Base per-page rates (INR)
-  let ratePerPage = colorMode === "color" ? 10.0 : 2.0;
-
-  // Paper size multiplier
-  if (paperSize === "A3") ratePerPage *= 2.0;
-  if (paperSize === "A5") ratePerPage *= 0.8;
-  if (paperSize === "Legal") ratePerPage *= 1.25;
-
-  const totalPages = pageCount * copies;
-  const rawSubtotal = totalPages * ratePerPage;
-
-  // Duplexing discount (10% paper savings)
-  const duplexDiscount = duplex ? Math.round(rawSubtotal * 0.1 * 100) / 100 : 0;
-  let runningTotal = rawSubtotal - duplexDiscount;
-
-  // Bulk quantity discount (15% off if total pages > 50)
-  const bulkDiscount = totalPages >= 50 ? Math.round(runningTotal * 0.15 * 100) / 100 : 0;
-  runningTotal -= bulkDiscount;
-
-  // 18% GST Tax
-  const tax = Math.round(runningTotal * 0.18 * 100) / 100;
-  const total = Math.round((runningTotal + tax) * 100) / 100;
-
-  return {
-    subtotal: Math.round(rawSubtotal * 100) / 100,
-    duplexDiscount,
-    bulkDiscount,
-    tax,
-    total,
-    pricePerPage: ratePerPage,
-  };
+  return { isValid: true, mimeType: resolvedMime };
 }

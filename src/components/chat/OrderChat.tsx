@@ -14,21 +14,39 @@ export default function OrderChat({ orderId }: { orderId: string }) {
   const supabase = createClient();
 
   useEffect(() => {
-    const initChat = async () => {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (session) setCurrentUserId(session.user.id);
+    let mounted = true;
+    let pollInterval: ReturnType<typeof setInterval> | null = null;
 
-      const { data } = await supabase
-        .from("order_status_history")
-        .select("id, note, created_at, changed_by")
-        .eq("order_id", orderId)
-        .eq("from_status", "chat")
-        .order("created_at", { ascending: true });
-      if (data) setMessages(data);
-      setLoading(false);
+    const loadChat = async () => {
+      try {
+        const res = await fetch(`/api/orders/${orderId}/chat`);
+        if (res.ok) {
+          const json = await res.json();
+          if (mounted) {
+            setMessages(json.messages || []);
+            if (json.viewerUserId) setCurrentUserId(json.viewerUserId);
+          }
+        }
+      } catch {
+        // Retry via poll or realtime
+      } finally {
+        if (mounted) setLoading(false);
+      }
     };
 
-    initChat();
+    const setup = async () => {
+      await loadChat();
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session && mounted) {
+        // PIN staff sessions do not have a Supabase session, so poll API only when visible
+        pollInterval = setInterval(() => {
+          if (typeof document !== "undefined" && document.hidden) return;
+          loadChat();
+        }, 6000);
+      }
+    };
+
+    setup();
 
     const channel = supabase
       .channel(`chat-${orderId}`)
@@ -47,7 +65,11 @@ export default function OrderChat({ orderId }: { orderId: string }) {
       })
       .subscribe();
 
-    return () => { supabase.removeChannel(channel); };
+    return () => {
+      mounted = false;
+      if (pollInterval) clearInterval(pollInterval);
+      supabase.removeChannel(channel);
+    };
   }, [orderId, supabase]);
 
   useEffect(() => {
@@ -68,7 +90,11 @@ export default function OrderChat({ orderId }: { orderId: string }) {
         body: JSON.stringify({ message: msg })
       });
       if (!res.ok) throw new Error("Failed to send");
-    } catch (err) {
+      const json = await res.json().catch(() => ({}));
+      if (json.message) {
+        setMessages((prev) => (prev.some((m) => m.id === json.message.id) ? prev : [...prev, json.message]));
+      }
+    } catch {
       toast.error("Failed to send message");
       setInput(msg); // restore input
     }

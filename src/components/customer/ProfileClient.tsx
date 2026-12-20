@@ -4,17 +4,16 @@ import React, { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { createClient } from "@/lib/supabase/client";
 import { 
-  Settings, ClipboardList, Heart, CreditCard, 
-  MapPin, Bell, Headphones, Info, LogOut, ChevronRight, X
+  Settings, LogOut, X
 } from "lucide-react";
-import Link from "next/link";
+import { normalizeProfile, type NormalizedProfile, type RawProfileRecord } from "@/lib/profile/normalize";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 
-export default function ProfileClient({ initialUser }: { initialUser: any }) {
+export default function ProfileClient({ initialUser }: { initialUser: RawProfileRecord | NormalizedProfile | null }) {
   const router = useRouter();
   const supabase = createClient();
-  const [user, setUser] = useState<any>(initialUser);
+  const [user, setUser] = useState<NormalizedProfile>(normalizeProfile(initialUser));
   const [loading, setLoading] = useState(!initialUser);
   const [showLogoutModal, setShowLogoutModal] = useState(false);
 
@@ -22,20 +21,15 @@ export default function ProfileClient({ initialUser }: { initialUser: any }) {
     if (initialUser) return;
     const fetchUser = async () => {
       try {
-        const { data: { user } } = await supabase.auth.getUser();
-        if (user) {
+        const { data: { user: authUser } } = await supabase.auth.getUser();
+        if (authUser) {
           const { data: profile } = await supabase
             .from("profiles")
             .select("*")
-            .eq("id", user.id)
-            .single();
-            
-            setUser(profile || {
-              fullName: user.user_metadata?.full_name || user.email?.split('@')[0] || "User",
-              email: user.email,
-              phone: user.user_metadata?.phone || "",
-              avatarUrl: user.user_metadata?.avatar_url || "",
-            });
+            .eq("id", authUser.id)
+            .maybeSingle();
+
+          setUser(normalizeProfile(profile, authUser));
         } else {
           router.push("/auth/login");
         }
@@ -55,20 +49,10 @@ export default function ProfileClient({ initialUser }: { initialUser: any }) {
       toast.success("Logged out successfully");
       router.push("/");
       router.refresh();
-    } catch (error) {
+    } catch {
       toast.error("Failed to log out");
     }
   };
-
-  const menuItems = [
-    { label: "My Orders", icon: ClipboardList, href: "/customer/orders", color: "text-[#2563EB]" },
-    { label: "Saved Shops", icon: Heart, href: "/customer/saved-shops", color: "text-[#2563EB]" },
-    { label: "Payment Methods", icon: CreditCard, href: "/customer/payment-methods", color: "text-[#2563EB]" },
-    { label: "Addresses", icon: MapPin, href: "/customer/addresses", color: "text-[#2563EB]" },
-    { label: "Notifications", icon: Bell, href: "/customer/notifications", color: "text-[#2563EB]" },
-    { label: "Help & Support", icon: Headphones, href: "/customer/support", color: "text-[#2563EB]" },
-    { label: "About YourPrinter", icon: Info, href: "/customer/about", color: "text-[#2563EB]" },
-  ];
 
   if (loading) {
     return (
@@ -157,15 +141,24 @@ export default function ProfileClient({ initialUser }: { initialUser: any }) {
           <button 
             onClick={async () => {
               try {
+                const payload: { fullName?: string; phone?: string } = {};
+                if (user.fullName?.trim()) payload.fullName = user.fullName.trim();
+                if (user.phone?.trim()) payload.phone = user.phone.trim();
+
                 const res = await fetch("/api/profile", {
                   method: "PATCH",
                   headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ fullName: user.fullName, phone: user.phone }),
+                  body: JSON.stringify(payload),
                 });
-                if (!res.ok) throw new Error("Failed to update profile");
+                const resData = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(resData.error || "Failed to update profile");
+                if (resData.profile) {
+                  setUser((prev) => normalizeProfile(resData.profile, { email: prev.email }));
+                }
                 toast.success("Profile updated successfully!");
-              } catch (error: any) {
-                toast.error(error.message);
+              } catch (error: unknown) {
+                const message = error instanceof Error ? error.message : "Failed to update profile";
+                toast.error(message);
               }
             }}
             className="w-full bg-[#2563EB] hover:bg-blue-700 text-white font-bold py-3.5 rounded-xl transition-colors flex items-center justify-center shadow-lg shadow-blue-500/30 mt-2"
@@ -173,6 +166,19 @@ export default function ProfileClient({ initialUser }: { initialUser: any }) {
             Save Changes
           </button>
         </div>
+
+        {/* Help & Support Section */}
+        <section
+          id="help"
+          className="bg-white rounded-[24px] p-5 border border-slate-200/80 shadow-xs space-y-3"
+        >
+          <h2 className="text-base font-bold text-slate-900">Help &amp; Pickup Guide</h2>
+          <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+            Once your print job reaches <strong>Ready</strong> status, open your order card in{" "}
+            <strong>My Orders</strong> and show your QR code or 6-digit pickup PIN at the shop counter.
+            If a payment settles after closing your browser tab, refresh your order tracking page to sync automatically.
+          </p>
+        </section>
 
         {/* Logout Button */}
         <motion.button 

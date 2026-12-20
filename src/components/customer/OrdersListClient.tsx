@@ -28,7 +28,13 @@ type Order = {
   };
 };
 
-export default function OrdersListClient({ initialOrders }: { initialOrders: Order[] }) {
+export default function OrdersListClient({
+  initialOrders,
+  studentId,
+}: {
+  initialOrders: Order[];
+  studentId?: string;
+}) {
   const router = useRouter();
   const supabase = createClient();
   const [orders, setOrders] = useState<Order[]>(initialOrders);
@@ -37,32 +43,54 @@ export default function OrdersListClient({ initialOrders }: { initialOrders: Ord
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   useEffect(() => {
-    // Subscribe to realtime order updates
+    setOrders(initialOrders);
+  }, [initialOrders]);
+
+  useEffect(() => {
+    // Subscribe to realtime order updates filtered to this student
     const channel = supabase
-      .channel("my-orders-updates")
+      .channel(`student_orders_${studentId || "all"}`)
       .on(
         "postgres_changes",
         {
           event: "UPDATE",
           schema: "public",
           table: "orders",
+          filter: studentId ? `student_id=eq.${studentId}` : undefined,
         },
         (payload) => {
           setOrders((prev) => {
-            const index = prev.findIndex(o => o.id === payload.new.id);
+            const index = prev.findIndex((o) => o.id === payload.new.id);
             if (index > -1) {
               const updated = [...prev];
-              updated[index] = { ...updated[index], ...payload.new };
-              
+              const existing = updated[index];
+              const nextStatus = payload.new.status ?? existing.status;
+              const nextDailyNum = payload.new.daily_order_number;
+              const shortNum = nextDailyNum || existing.orderNumber || existing.id.slice(0, 8).toUpperCase();
+
+              updated[index] = {
+                ...existing,
+                status: nextStatus,
+                orderNumber: shortNum,
+              };
+
               // Show toast notification for status change
-              const oldStatus = prev[index].status;
-              const newStatus = payload.new.status;
-              if (oldStatus !== newStatus) {
-                if (newStatus === "processing") toast.success(`Order #${updated[index].orderNumber} is now printing!`);
-                if (newStatus === "ready_for_pickup") toast.success(`Order #${updated[index].orderNumber} is ready for pickup!`);
-                if (newStatus === "completed") toast.success(`Order #${updated[index].orderNumber} completed successfully.`);
+              const oldStatus = existing.status;
+              if (oldStatus !== nextStatus) {
+                if (nextStatus === "printing") {
+                  toast.success(`Order #${shortNum} is now printing!`);
+                }
+                if (nextStatus === "ready") {
+                  toast.success(`Order #${shortNum} is ready for pickup!`);
+                }
+                if (nextStatus === "completed") {
+                  toast.success(`Order #${shortNum} completed successfully.`);
+                }
+                if (nextStatus === "cancelled") {
+                  toast.error(`Order #${shortNum} was cancelled.`);
+                }
               }
-              
+
               return updated;
             }
             return prev;
@@ -75,18 +103,22 @@ export default function OrdersListClient({ initialOrders }: { initialOrders: Ord
           event: "INSERT",
           schema: "public",
           table: "orders",
+          filter: studentId ? `student_id=eq.${studentId}` : undefined,
         },
-        (payload) => {
-          // Refresh the server component which securely fetches the user's data
+        () => {
           router.refresh();
         }
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          router.refresh();
+        }
+      });
 
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [supabase, router]);
+  }, [supabase, router, studentId]);
 
   const tabs = [
     { id: "All", label: "All", icon: Grid },
@@ -102,17 +134,27 @@ export default function OrdersListClient({ initialOrders }: { initialOrders: Ord
   };
 
   const getFilteredOrders = () => {
-    return orders.filter(order => {
+    return orders.filter((order) => {
       // Tab Filter
-      if (activeTab === "In Progress" && !["pending", "accepted", "processing"].includes(order.status)) return false;
-      if (activeTab === "Ready" && order.status !== "ready_for_pickup") return false;
-      if (activeTab === "Completed" && order.status !== "completed") return false;
-      
+      if (
+        activeTab === "In Progress" &&
+        !["pending_payment", "pending", "accepted", "printing", "processing"].includes(order.status)
+      ) {
+        return false;
+      }
+      if (activeTab === "Ready" && !["ready", "ready_for_pickup"].includes(order.status)) {
+        return false;
+      }
+      if (activeTab === "Completed" && order.status !== "completed") {
+        return false;
+      }
+
       // Search Filter
       if (searchQuery) {
-        const query = searchQuery.toLowerCase();
+        const query = searchQuery.trim().replace(/^#+/, "").toLowerCase();
         return (
           order.orderNumber?.toLowerCase().includes(query) ||
+          order.id?.toLowerCase().includes(query) ||
           order.document?.fileName?.toLowerCase().includes(query) ||
           order.shop?.name?.toLowerCase().includes(query)
         );
@@ -125,25 +167,33 @@ export default function OrdersListClient({ initialOrders }: { initialOrders: Ord
 
   const getCardStyle = (status: string) => {
     switch (status) {
+      case "pending_payment":
       case "pending":
       case "accepted":
+      case "printing":
       case "processing":
         return {
           iconBg: "bg-blue-50 text-[#2563EB]",
           badgeBg: "bg-blue-50 text-[#2563EB]",
-          label: "In Progress"
+          label:
+            status === "printing" || status === "processing"
+              ? "Printing"
+              : status === "accepted"
+              ? "Accepted"
+              : "In Progress",
         };
+      case "ready":
       case "ready_for_pickup":
         return {
           iconBg: "bg-purple-50 text-purple-500",
           badgeBg: "bg-green-50 text-green-700",
-          label: "Ready for Pickup"
+          label: "Ready for Pickup",
         };
       case "completed":
         return {
           iconBg: "bg-green-50 text-green-500",
           badgeBg: "bg-green-50 text-green-700",
-          label: "Completed"
+          label: "Completed",
         };
       case "cancelled":
         return {
@@ -201,7 +251,7 @@ export default function OrdersListClient({ initialOrders }: { initialOrders: Ord
         </div>
       </header>
 
-      <main className="max-w-[700px] mx-auto pt-2 px-4 flex flex-col gap-5">
+      <main className="max-w-4xl mx-auto pt-2 px-4 flex flex-col gap-5 pb-6">
         
         {/* Search Bar */}
         <div className="relative">
@@ -240,7 +290,7 @@ export default function OrdersListClient({ initialOrders }: { initialOrders: Ord
         </div>
 
         {/* Orders List */}
-        <div className="flex flex-col gap-4 mt-2 relative">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-2 relative">
           
           {/* Pull to refresh visualizer */ }
           {isRefreshing && (
@@ -276,7 +326,7 @@ export default function OrdersListClient({ initialOrders }: { initialOrders: Ord
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center justify-between mb-1">
                               <h3 className="text-lg font-black text-slate-900 tracking-tight truncate pr-2">
-                                #{order.orderNumber}
+                                #{order.orderNumber || order.id.slice(0, 8).toUpperCase()}
                               </h3>
                               <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-[#2563EB] transition-colors shrink-0" />
                             </div>
@@ -306,7 +356,7 @@ export default function OrdersListClient({ initialOrders }: { initialOrders: Ord
               <motion.div 
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
-                className="flex flex-col items-center justify-center py-20 text-center"
+                className="md:col-span-2 flex flex-col items-center justify-center py-20 text-center"
               >
                 <div className="w-24 h-24 bg-blue-50 rounded-full flex items-center justify-center mb-6">
                   <FileText className="w-10 h-10 text-[#2563EB]" />

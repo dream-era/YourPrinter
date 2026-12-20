@@ -5,11 +5,11 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
-import { requireShopAccess } from "@/lib/auth/require-shop-access";
+import { requireShopPermission } from "@/lib/auth/require-shop-access";
 
 export async function GET(req: NextRequest, props: { params: Promise<{ shopId: string }> }) {
   const params = await props.params;
-  const authResult = await requireShopAccess(req, params.shopId);
+  const authResult = await requireShopPermission(req, params.shopId, "disputes:view");
   if (!authResult.ok) {
     return NextResponse.json({ error: authResult.error }, { status: authResult.status });
   }

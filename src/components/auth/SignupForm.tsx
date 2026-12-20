@@ -265,7 +265,7 @@ export function SignupForm() {
             <div className="flex items-center gap-3 pt-2">
               <input required type="checkbox" name="terms" id="terms" className="w-5 h-5 rounded-md border-slate-300 text-blue-600 focus:ring-blue-500" />
               <label htmlFor="terms" className="text-sm font-medium text-slate-600">
-                I agree to the <Link href="/terms" className={textColor}>Terms of Service</Link> and <Link href="/privacy" className={textColor}>Privacy Policy</Link>
+                I agree to the <Link href="/about" className={textColor}>Terms of Service</Link> and <Link href="/about" className={textColor}>Privacy Policy</Link>
               </label>
             </div>
 

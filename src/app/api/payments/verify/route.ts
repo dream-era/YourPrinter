@@ -15,8 +15,7 @@ import { getShopPaymentCredentials } from "@/lib/razorpay/client";
 import { verifyHmacSignature } from "@/lib/security/encryption";
 import { verifyPaymentSchema } from "@/lib/validations/payment";
 import { getAuthenticatedUser } from "@/lib/auth/get-authenticated-user";
-import { notifyShopTeam } from "@/lib/notifications/create";
-import { maybeAutoAdvanceToPrinting } from "@/lib/orders/auto-advance";
+import { markOrderPaid } from "@/lib/orders/mark-paid";
 
 import { checkRateLimit, getStrictLimiter } from "@/lib/security/rate-limit";
 
@@ -70,37 +69,30 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid payment signature" }, { status: 400 });
   }
 
-  // Idempotent: if the webhook already marked this paid, this is a no-op.
-  if (order.status === "accepted" || order.status === "printing" || order.status === "ready" || order.status === "completed") {
-    return NextResponse.json({ status: order.status, alreadyProcessed: true });
+  if (order.status === "failed" || order.status === "cancelled") {
+    return NextResponse.json(
+      { error: `Order is already ${order.status} and cannot be paid`, status: order.status },
+      { status: 409 }
+    );
   }
 
-  const { error: updateError } = await supabase
-    .from("orders")
-    .update({
-      status: "accepted", // "Order Received" -> payment confirmed -> "Accepted" per PRD flow
-      razorpay_payment_id: razorpayPaymentId,
-      paid_at: new Date().toISOString(),
-    })
-    .eq("id", orderId);
+  try {
+    const result = await markOrderPaid({
+      orderId: order.id,
+      razorpayPaymentId,
+    });
 
-  if (updateError) {
-    return NextResponse.json({ error: "Failed to update order" }, { status: 500 });
+    return NextResponse.json({
+      status: result.status,
+      alreadyProcessed: !result.changed,
+      dailyOrderNumber: result.dailyOrderNumber ?? null,
+      dailyOrderDate: result.dailyOrderDate ?? null,
+      orderNumber: result.dailyOrderNumber || order.id.slice(0, 8).toUpperCase(),
+    });
+  } catch (err: any) {
+    return NextResponse.json(
+      { error: "Failed to update order", details: err?.message },
+      { status: 500 }
+    );
   }
-
-  await notifyShopTeam({
-    shopId: order.shop_id,
-    orderId: order.id,
-    type: "new_order",
-    title: "New print order received",
-  });
-
-  await maybeAutoAdvanceToPrinting({
-    orderId: order.id,
-    shopId: order.shop_id,
-    documentId: order.document_id,
-    studentId: order.student_id,
-  });
-
-  return NextResponse.json({ status: "accepted" });
 }

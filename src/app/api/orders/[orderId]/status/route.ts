@@ -15,15 +15,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
-import { requireShopAccess } from "@/lib/auth/require-shop-access";
+import { hasShopPermission, requireShopPermission } from "@/lib/auth/require-shop-access";
 import {
   assertTransition,
   InvalidTransitionError,
   timestampColumnFor,
   type OrderStatus,
 } from "@/lib/orders/state-machine";
-import { generatePickupCode } from "@/lib/orders/pickup-code";
-import { createNotification } from "@/lib/notifications/create";
+import { getDisplayOrderNumber } from "@/lib/orders/order-number";
+import { createNotification, notifyShopTeam } from "@/lib/notifications/create";
+import { issueRefund } from "@/lib/razorpay/refund";
 const bodySchema = z.object({
   status: z.enum(["printing", "ready", "completed", "cancelled"]),
   note: z.string().max(300).optional(),
@@ -32,7 +33,7 @@ const bodySchema = z.object({
 const NOTIFICATION_COPY: Record<string, { type: any; title: string }> = {
   printing: { type: "order_printing", title: "Your print job has started" },
   ready: { type: "order_ready", title: "Your order is ready for pickup!" },
-  completed: { type: "order_completed", title: "Order picked up — thanks!" },
+  completed: { type: "order_completed", title: "Order handed over — thanks!" },
   cancelled: { type: "order_cancelled", title: "Your order was cancelled" },
 };
 
@@ -52,7 +53,9 @@ export async function PATCH(req: NextRequest, props: { params: Promise<{ orderId
 
   const { data: order, error: fetchError } = await supabase
     .from("orders")
-    .select("id, shop_id, student_id, status, document_id")
+    .select(
+      "id, shop_id, student_id, status, document_id, amount_paise, refunded_amount_paise, razorpay_payment_id, paid_at"
+    )
     .eq("id", params.orderId)
     .single();
 
@@ -60,7 +63,13 @@ export async function PATCH(req: NextRequest, props: { params: Promise<{ orderId
     return NextResponse.json({ error: "Order not found" }, { status: 404 });
   }
 
-  const authResult = await requireShopAccess(req, order.shop_id);
+  const requiredPermission =
+    nextStatus === "cancelled"
+      ? "orders:cancel"
+      : nextStatus === "completed"
+        ? "orders:pickup_verify"
+        : "orders:print";
+  const authResult = await requireShopPermission(req, order.shop_id, requiredPermission);
   if (!authResult.ok) {
     return NextResponse.json({ error: authResult.error }, { status: authResult.status });
   }
@@ -76,10 +85,65 @@ export async function PATCH(req: NextRequest, props: { params: Promise<{ orderId
     throw err;
   }
 
+  if (nextStatus === "completed" && !order.paid_at && !order.razorpay_payment_id) {
+    return NextResponse.json(
+      { error: "Unpaid or unverified orders cannot be marked as handed over" },
+      { status: 409 }
+    );
+  }
+
   const update: Record<string, unknown> = { status: nextStatus };
   const timestampColumn = timestampColumnFor(nextStatus);
   if (timestampColumn) update[timestampColumn] = new Date().toISOString();
-  if (nextStatus === "ready") update.pickup_code = generatePickupCode();
+
+  // If cancelling a paid order that still has an unrefunded balance, refund at Razorpay
+  // before marking the order cancelled so customers are never left charged for a cancelled order.
+  if (nextStatus === "cancelled" && order.razorpay_payment_id) {
+    const refundedSoFar = order.refunded_amount_paise ?? 0;
+    const remaining = (order.amount_paise ?? 0) - refundedSoFar;
+    if (remaining > 0) {
+      if (!hasShopPermission(authResult.role, "orders:refund")) {
+        return NextResponse.json(
+          { error: `Role '${authResult.role}' is not permitted to cancel and refund paid orders` },
+          { status: 403 }
+        );
+      }
+
+      const { data: inFlightRefund } = await supabase
+        .from("refunds")
+        .select("id")
+        .eq("order_id", order.id)
+        .eq("status", "processing")
+        .maybeSingle();
+
+      if (inFlightRefund) {
+        return NextResponse.json(
+          { error: "A refund is already in progress for this order" },
+          { status: 409 }
+        );
+      }
+
+      try {
+        await issueRefund({
+          orderId: order.id,
+          shopId: order.shop_id,
+          paymentId: order.razorpay_payment_id,
+          amountPaise: remaining,
+          reason: parsed.data.note ?? "Order cancelled by shop",
+          initiatedBy: authResult.userId,
+        });
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : "Refund failed at Razorpay";
+        return NextResponse.json(
+          { error: `Cannot cancel paid order because refund failed: ${message}` },
+          { status: 502 }
+        );
+      }
+
+      update.refunded_amount_paise = order.amount_paise;
+      update.refund_status = "full";
+    }
+  }
 
   const { data: updatedOrder, error: updateError } = await supabase
     .from("orders")
@@ -97,7 +161,7 @@ export async function PATCH(req: NextRequest, props: { params: Promise<{ orderId
     from_status: currentStatus,
     to_status: nextStatus,
     changed_by: authResult.userId,
-    note: parsed.data.note ?? null,
+    note: parsed.data.note ?? (nextStatus === "completed" ? "Handed over at counter" : null),
   });
 
   // "Start Printing" also queues the actual print job for the shop's agent
@@ -115,6 +179,11 @@ export async function PATCH(req: NextRequest, props: { params: Promise<{ orderId
 
   const copy = NOTIFICATION_COPY[nextStatus];
   if (copy) {
+    const displayOrderNumber = getDisplayOrderNumber({
+      id: order.id,
+      daily_order_number: (updatedOrder as { daily_order_number?: string | null }).daily_order_number,
+    });
+
     await createNotification({
       userId: order.student_id,
       orderId: order.id,
@@ -122,8 +191,31 @@ export async function PATCH(req: NextRequest, props: { params: Promise<{ orderId
       title: copy.title,
       body:
         nextStatus === "ready"
-          ? `Show pickup code ${updatedOrder.pickup_code} at the counter.`
+          ? `Order #${displayOrderNumber} is ready. Show your order number or receipt at the counter.`
           : undefined,
+      data: {
+        orderId: order.id,
+        orderNumber: displayOrderNumber,
+        status: nextStatus,
+        url: `/customer/order/${order.id}`,
+      },
+    });
+
+    await notifyShopTeam({
+      shopId: order.shop_id,
+      orderId: order.id,
+      type: copy.type,
+      title: `Order #${displayOrderNumber} moved to ${nextStatus}`,
+      body: `Status updated from ${currentStatus} to ${nextStatus}.`,
+      excludeUserId: authResult.userId,
+      data: {
+        orderId: order.id,
+        orderNumber: displayOrderNumber,
+        shopId: order.shop_id,
+        status: nextStatus,
+        shopNotification: true,
+        url: `/shop/orders?orderId=${order.id}`,
+      },
     });
   }
 

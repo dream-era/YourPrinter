@@ -1,54 +1,149 @@
 "use client";
 
 import React, { useState, useEffect, useMemo } from "react";
+import dynamic from "next/dynamic";
 import Image from "next/image";
-import Map, { Marker, ViewStateChangeEvent } from "react-map-gl/maplibre";
-import { Search, Bell, MapPin, Printer, LocateFixed } from "lucide-react";
+import {
+  Search,
+  Bell,
+  MapPin,
+  Printer,
+  LocateFixed,
+  List,
+  Map as MapIcon,
+  Clock,
+  Star,
+  ArrowRight,
+  Store,
+  History,
+  Upload,
+} from "lucide-react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { motion } from "framer-motion";
+import { createClient } from "@/lib/supabase/client";
 import { useMapShops, MapShop } from "@/features/discovery/use-map-shops";
 import ShopInfoCard from "./ShopInfoCard";
-import 'maplibre-gl/dist/maplibre-gl.css';
+
+const ShopMapCanvas = dynamic(() => import("./ShopMapCanvas"), {
+  ssr: false,
+  loading: () => (
+    <div className="w-full h-full bg-slate-100 flex flex-col items-center justify-center gap-2">
+      <div className="w-8 h-8 rounded-full border-3 border-slate-200 border-t-[#2A5BE9] animate-spin" />
+      <p className="text-xs font-semibold text-slate-500">Loading interactive map…</p>
+    </div>
+  ),
+});
 
 const DEFAULT_CENTER = {
   latitude: 19.1334,
   longitude: 72.9133,
-  zoom: 14
+  zoom: 14,
 };
 
 const FILTERS = ["All", "Open Now", "24/7", "Quiet"];
 
+interface RecentShopItem {
+  id: string;
+  name: string;
+  address?: string | null;
+  logo_url?: string | null;
+  lastOrderStatus?: string;
+}
+
 export default function MapScreen() {
-  const router = useRouter();
   const [viewState, setViewState] = useState(DEFAULT_CENTER);
   const [activeFilter, setActiveFilter] = useState("All");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedShopId, setSelectedShopId] = useState<string | null>(null);
   const [userLocation, setUserLocation] = useState<{ latitude: number; longitude: number } | null>(null);
-  
+  const [mobileView, setMobileView] = useState<"list" | "map">("list");
+  const [isDesktopViewport, setIsDesktopViewport] = useState(false);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 1024px)");
+    setIsDesktopViewport(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setIsDesktopViewport(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
   // Location permission states: idle | requested | granted | denied | manual
   const [locationStatus, setLocationStatus] = useState<"idle" | "requested" | "granted" | "denied" | "manual">("idle");
   const [isGeocoding, setIsGeocoding] = useState(false);
 
-  // Realtime hook fetching shops near current location, filtered by backend
-  // We only fetch shops when we have a valid location
+  // Recent real shops & active order count from Supabase (RLS-scoped)
+  const [recentShops, setRecentShops] = useState<RecentShopItem[]>([]);
+  const [activeOrderCount, setActiveOrderCount] = useState<number>(0);
+
+  useEffect(() => {
+    let mounted = true;
+    const supabase = createClient();
+
+    async function loadRecent() {
+      try {
+        const { data: { user } } = await supabase.auth.getUser();
+        if (!user) return;
+
+        const { data: orders } = await supabase
+          .from("orders")
+          .select("id, status, created_at, shop:shops(id, name, address, logo_url)")
+          .eq("student_id", user.id)
+          .order("created_at", { ascending: false })
+          .limit(6);
+
+        if (!mounted || !orders) return;
+
+        const activeCount = orders.filter((o: any) =>
+          ["pending_payment", "accepted", "printing", "ready"].includes(o.status)
+        ).length;
+        setActiveOrderCount(activeCount);
+
+        const seen = new Set<string>();
+        const uniqueShops: RecentShopItem[] = [];
+        for (const o of orders as any[]) {
+          const shopObj = Array.isArray(o.shop) ? o.shop[0] : o.shop;
+          if (shopObj?.id && !seen.has(shopObj.id)) {
+            seen.add(shopObj.id);
+            uniqueShops.push({
+              id: shopObj.id,
+              name: shopObj.name,
+              address: shopObj.address,
+              logo_url: shopObj.logo_url,
+              lastOrderStatus: o.status,
+            });
+          }
+        }
+        setRecentShops(uniqueShops.slice(0, 4));
+      } catch {
+        // Non-critical convenience shortcut; fail quietly
+      }
+    }
+
+    loadRecent();
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
   const { shops, loading } = useMapShops(
-    userLocation?.latitude, 
-    userLocation?.longitude, 
-    searchQuery, 
+    userLocation?.latitude,
+    userLocation?.longitude,
+    searchQuery,
     activeFilter
   );
 
   const getDistance = (lat1: number, lon1: number, lat2: number, lon2: number) => {
-    const R = 6371; // km
-    const dLat = (lat2 - lat1) * Math.PI / 180;
-    const dLon = (lon2 - lon1) * Math.PI / 180;
-    const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
-      Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * 
-      Math.sin(dLon/2) * Math.sin(dLon/2); 
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a)); 
+    const R = 6371;
+    const dLat = ((lat2 - lat1) * Math.PI) / 180;
+    const dLon = ((lon2 - lon1) * Math.PI) / 180;
+    const a =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos((lat1 * Math.PI) / 180) *
+        Math.cos((lat2 * Math.PI) / 180) *
+        Math.sin(dLon / 2) *
+        Math.sin(dLon / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     return R * c;
   };
 
@@ -68,7 +163,7 @@ export default function MapScreen() {
         setLocationStatus("granted");
         toast.success("Location found!", { id: "geo" });
       },
-      (error) => {
+      () => {
         setLocationStatus("denied");
         toast.error("Location permission denied. Please enable it or search manually.", { id: "geo" });
       }
@@ -81,22 +176,23 @@ export default function MapScreen() {
 
     setLocationStatus("manual");
     setIsGeocoding(true);
-    
+
     try {
-      // Use Nominatim OSM for free geocoding
-      const res = await fetch(`https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(searchQuery)}&format=json&limit=1`);
+      const res = await fetch(
+        `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(searchQuery)}&format=json&limit=1`
+      );
       const data = await res.json();
-      
+
       if (data && data.length > 0) {
         const lat = parseFloat(data[0].lat);
         const lon = parseFloat(data[0].lon);
-        
+
         setViewState({ latitude: lat, longitude: lon, zoom: 14 });
         setUserLocation({ latitude: lat, longitude: lon });
       } else {
         toast.error("Could not find that location. Please try another area or city.");
       }
-    } catch (err) {
+    } catch {
       toast.error("Search failed. Please try again.");
     } finally {
       setIsGeocoding(false);
@@ -109,8 +205,8 @@ export default function MapScreen() {
       return;
     }
 
-    let closestShop = null;
-    let minDistance = 10; // 10 km radius limit
+    let closestShop: MapShop | null = null;
+    let minDistance = 10;
 
     for (const shop of shops) {
       const dist = getDistance(userLocation.latitude, userLocation.longitude, shop.latitude, shop.longitude);
@@ -123,9 +219,9 @@ export default function MapScreen() {
     if (closestShop) {
       setSelectedShopId(closestShop.id);
       setViewState({
-        latitude: userLocation.latitude,
-        longitude: userLocation.longitude,
-        zoom: 15
+        latitude: closestShop.latitude,
+        longitude: closestShop.longitude,
+        zoom: 15,
       });
       toast.success(`Found ${closestShop.name} nearby!`);
     } else {
@@ -135,207 +231,517 @@ export default function MapScreen() {
 
   const filteredShops = shops;
   const selectedShop = useMemo(() => {
-    return shops.find(s => s.id === selectedShopId) || null;
+    return shops.find((s) => s.id === selectedShopId) || null;
   }, [shops, selectedShopId]);
 
   const handleMarkerClick = (e: any, shop: MapShop) => {
     e.originalEvent.stopPropagation();
-    router.push(`/customer/shops/${shop.id}`);
+    setSelectedShopId(shop.id);
   };
 
   const getMarkerColor = (status: string) => {
     switch (status) {
-      case "Quiet": return "bg-emerald-500";
-      case "Moderate": return "bg-orange-500";
-      case "Busy": return "bg-red-500";
-      case "24/7": return "bg-[#2563EB]";
-      default: return "bg-slate-500";
+      case "Quiet":
+        return "bg-emerald-500";
+      case "Moderate":
+        return "bg-orange-500";
+      case "Busy":
+        return "bg-red-500";
+      case "24/7":
+        return "bg-[#2A5BE9]";
+      default:
+        return "bg-slate-500";
     }
   };
 
-  return (
-    <div className="relative w-full h-full bg-[#F8FAFC]">
-      {/* Header Overlay */}
-      <div className="absolute top-0 left-0 right-0 z-20 p-4 pb-0 pointer-events-none max-w-3xl mx-auto w-full">
-        
-        {/* Top Navigation */}
-        <div className="flex items-center justify-between mb-4 pointer-events-auto">
-          <div className="flex items-center gap-2">
-            <div className="relative w-8 h-8 rounded-lg overflow-hidden bg-white shadow-md">
-              <Image src="/logo.png" alt="YourPrinter" fill className="object-contain" />
-            </div>
-            <span className="font-extrabold text-xl text-slate-900 tracking-tight">YourPrinter</span>
-          </div>
-          
-          <div className="flex items-center gap-4">
-            <Link href="/customer/notifications" className="relative w-10 h-10 bg-white rounded-full flex items-center justify-center shadow-sm border border-slate-100">
-              <Bell className="w-5 h-5 text-slate-700" />
-              <span className="absolute top-2 right-2 w-2.5 h-2.5 bg-red-500 border-2 border-white rounded-full"></span>
-            </Link>
-            <Link href="/customer/profile" className="w-10 h-10 rounded-full overflow-hidden border-2 border-white shadow-sm">
-              <div className="w-full h-full bg-slate-100 flex items-center justify-center text-slate-400 font-bold">U</div>
-            </Link>
-          </div>
-        </div>
+  const getBadgeStyle = (status: string) => {
+    switch (status) {
+      case "Quiet":
+        return "bg-emerald-50 text-emerald-700 border-emerald-200";
+      case "Moderate":
+        return "bg-orange-50 text-orange-700 border-orange-200";
+      case "Busy":
+        return "bg-red-50 text-red-700 border-red-200";
+      case "24/7":
+        return "bg-[#E9F0FF] text-[#2A5BE9] border-[#A5B4DE]";
+      default:
+        return "bg-slate-100 text-slate-600 border-slate-200";
+    }
+  };
 
-        {/* Search Bar */}
-        <div className="relative mb-4 pointer-events-auto shadow-lg shadow-slate-200/50 rounded-2xl">
-          <form onSubmit={handleManualSearch} className="flex">
-            <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
-              <Search className="h-5 w-5 text-slate-400" />
+  const primaryQuickShopId = shops[0]?.id || recentShops[0]?.id || null;
+
+  return (
+    <div className="flex flex-col lg:flex-row w-full min-h-full lg:h-full bg-[#F8FAFC] overflow-x-hidden">
+      {/* Left / Main Discovery Panel */}
+      <section
+        aria-label="Shop discovery"
+        className={`flex flex-col w-full lg:w-[430px] xl:w-[470px] shrink-0 bg-[#F8FAFC] lg:bg-white lg:border-r lg:border-slate-200/80 lg:h-full lg:overflow-y-auto ${
+          mobileView === "map" ? "lg:flex" : "flex"
+        }`}
+      >
+        {/* Top Mobile/Tablet Compact Header + Controls */}
+        <div className="sticky top-0 z-20 bg-white/95 backdrop-blur-md border-b border-slate-100 px-4 pt-4 pb-3 space-y-3">
+          <div className="flex items-center justify-between gap-2 lg:hidden">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="relative w-8 h-8 rounded-xl overflow-hidden bg-[#E9F0FF] p-1 shrink-0 shadow-xs">
+                <Image src="/logo.png" alt="YourPrinter" fill className="object-contain" />
+              </div>
+              <div className="min-w-0">
+                <span className="font-black text-lg text-slate-900 tracking-tight truncate block">
+                  YourPrinter
+                </span>
+              </div>
             </div>
-            <input
-              type="text"
-              className="block w-full pl-11 pr-24 py-4 bg-white border border-slate-100 rounded-2xl text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-[#2563EB]/20 focus:border-[#2563EB] transition-all"
-              placeholder="Search city, area, or pincode..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-            <button 
-              type="submit"
-              className="absolute right-2 top-2 bottom-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-bold px-4 rounded-xl transition-colors disabled:opacity-50"
-              disabled={isGeocoding || !searchQuery.trim()}
+
+            <div className="flex items-center gap-2 shrink-0">
+              <Link
+                href="/customer/orders"
+                aria-label="My Orders"
+                className="relative min-w-[44px] min-h-[44px] bg-slate-50 hover:bg-slate-100 rounded-full flex items-center justify-center border border-slate-200/70 transition-colors"
+              >
+                <Bell className="w-5 h-5 text-slate-700" />
+                {activeOrderCount > 0 && (
+                  <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 rounded-full bg-[#2A5BE9] ring-2 ring-white" />
+                )}
+              </Link>
+              <Link
+                href="/customer/profile"
+                aria-label="Profile"
+                className="min-w-[44px] min-h-[44px] rounded-full bg-[#E9F0FF] text-[#2A5BE9] flex items-center justify-center font-bold text-sm border border-[#A5B4DE]/50"
+              >
+                ME
+              </Link>
+            </div>
+          </div>
+
+          <div className="hidden lg:flex items-center justify-between">
+            <div>
+              <h1 className="text-xl font-black text-slate-900 tracking-tight">Find Print Shops</h1>
+              <p className="text-xs font-medium text-slate-500">
+                Search nearby shops, live crowd, and upload PDFs
+              </p>
+            </div>
+            <Link
+              href="/customer/orders"
+              className="min-h-[44px] px-3 rounded-xl bg-[#E9F0FF] hover:bg-[#dce6ff] text-[#2A5BE9] font-bold text-xs flex items-center gap-1.5 transition-colors"
             >
-              Search
+              <History className="w-4 h-4" />
+              Orders {activeOrderCount > 0 ? `(${activeOrderCount})` : ""}
+            </Link>
+          </div>
+
+          {/* Search Form */}
+          <form onSubmit={handleManualSearch} className="relative flex items-center gap-2">
+            <div className="relative flex-1 min-w-0">
+              <Search className="h-4 w-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                aria-label="Search city, area, or pincode"
+                className="block w-full min-h-[44px] pl-10 pr-3 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-sm text-slate-900 placeholder-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#2A5BE9]/20 focus:border-[#2A5BE9] transition-all"
+                placeholder="Search city, campus, area, or pincode..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={isGeocoding || !searchQuery.trim()}
+              className="min-h-[44px] min-w-[44px] px-4 bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white text-sm font-bold rounded-2xl transition-colors disabled:opacity-45 shrink-0"
+            >
+              {isGeocoding ? "..." : "Go"}
             </button>
           </form>
-        </div>
 
-        {/* Filter Chips */}
-        {userLocation && (
-          <div className="flex gap-2 overflow-x-auto pb-2 scrollbar-hide pointer-events-auto">
-            {FILTERS.map(filter => (
+          {/* View Switcher (Mobile/Tablet) + Location Button */}
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={handleUseMyLocation}
+              className="min-h-[44px] px-3.5 rounded-xl bg-[#E9F0FF]/80 hover:bg-[#E9F0FF] text-[#2A5BE9] font-bold text-xs sm:text-sm flex items-center gap-1.5 transition-colors border border-[#A5B4DE]/50"
+            >
+              <LocateFixed className="w-4 h-4 shrink-0" />
+              <span className="truncate">
+                {locationStatus === "granted" ? "Location Active" : "Use My Location"}
+              </span>
+            </button>
+
+            <div className="flex lg:hidden bg-slate-100 p-1 rounded-xl shrink-0">
               <button
-                key={filter}
-                onClick={() => setActiveFilter(filter)}
-                className={`flex items-center gap-2 px-4 py-2.5 rounded-full text-sm font-bold whitespace-nowrap transition-all shadow-sm border ${
-                  activeFilter === filter 
-                    ? "bg-[#2563EB] text-white border-[#2563EB]" 
-                    : "bg-white text-slate-600 border-slate-100 hover:bg-slate-50"
+                type="button"
+                onClick={() => setMobileView("list")}
+                className={`min-h-[36px] px-3 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all ${
+                  mobileView === "list"
+                    ? "bg-white text-[#2A5BE9] shadow-xs"
+                    : "text-slate-600"
                 }`}
               >
-                {filter === "All" && <MapPin className="w-4 h-4" />}
-                {filter === "Open Now" && <span className={`w-2 h-2 rounded-full ${activeFilter === filter ? 'bg-white' : 'bg-emerald-500'}`}></span>}
-                {filter === "24/7" && <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>}
-                {filter === "Quiet" && <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>}
-                {filter}
+                <List className="w-4 h-4" />
+                Shops
               </button>
-            ))}
+              <button
+                type="button"
+                onClick={() => setMobileView("map")}
+                className={`min-h-[36px] px-3 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all ${
+                  mobileView === "map"
+                    ? "bg-white text-[#2A5BE9] shadow-xs"
+                    : "text-slate-600"
+                }`}
+              >
+                <MapIcon className="w-4 h-4" />
+                Map
+              </button>
+            </div>
+          </div>
+
+          {/* Filter Chips */}
+          {userLocation && (
+            <div className="flex gap-2 overflow-x-auto pb-1 no-scrollbar">
+              {FILTERS.map((filter) => (
+                <button
+                  key={filter}
+                  type="button"
+                  onClick={() => setActiveFilter(filter)}
+                  className={`min-h-[40px] flex items-center gap-1.5 px-3.5 rounded-full text-xs font-bold whitespace-nowrap transition-all border shrink-0 ${
+                    activeFilter === filter
+                      ? "bg-[#2A5BE9] text-white border-[#2A5BE9] shadow-xs"
+                      : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
+                  }`}
+                >
+                  {filter === "All" && <MapPin className="w-3.5 h-3.5" />}
+                  {filter === "Open Now" && (
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        activeFilter === filter ? "bg-white" : "bg-emerald-500"
+                      }`}
+                    />
+                  )}
+                  {filter}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Discovery Body (Hidden on mobile when Map tab is selected) */}
+        <div
+          id="directory"
+          className={`flex-1 p-4 space-y-5 ${mobileView === "map" ? "hidden lg:block" : "block"}`}
+        >
+          {/* Primary Order Prints Hero Card */}
+          <div
+            id="order-prints"
+            className="rounded-3xl bg-gradient-to-br from-[#2A5BE9] to-[#4B74E5] p-5 text-white shadow-lg shadow-[#2A5BE9]/20"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-wider text-white/80">
+                  Ready to print?
+                </p>
+                <h2 className="text-lg sm:text-xl font-black mt-0.5 leading-snug">
+                  Upload PDF &amp; skip the queue
+                </h2>
+                <p className="text-xs sm:text-sm text-white/85 mt-1">
+                  Pick a nearby shop, customize paper &amp; binding, and pay via UPI/Card.
+                </p>
+              </div>
+              <div className="w-11 h-11 rounded-2xl bg-white/15 flex items-center justify-center shrink-0">
+                <Upload className="w-5 h-5 text-white" />
+              </div>
+            </div>
+
+            <div className="mt-4 flex flex-wrap gap-2.5">
+              {primaryQuickShopId ? (
+                <Link
+                  href={`/customer/upload?shopId=${primaryQuickShopId}`}
+                  className="min-h-[44px] px-5 bg-white text-[#2A5BE9] hover:bg-[#E9F0FF] rounded-2xl font-bold text-sm inline-flex items-center gap-2 transition-colors shadow-sm"
+                >
+                  <Printer className="w-4 h-4" />
+                  Order Prints Now
+                  <ArrowRight className="w-4 h-4" />
+                </Link>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleUseMyLocation}
+                  className="min-h-[44px] px-5 bg-white text-[#2A5BE9] hover:bg-[#E9F0FF] rounded-2xl font-bold text-sm inline-flex items-center gap-2 transition-colors shadow-sm"
+                >
+                  <LocateFixed className="w-4 h-4" />
+                  Order Prints Near Me
+                </button>
+              )}
+              <Link
+                href="/customer/orders"
+                className="min-h-[44px] px-4 bg-white/15 hover:bg-white/25 text-white rounded-2xl font-bold text-sm inline-flex items-center gap-1.5 transition-colors"
+              >
+                <History className="w-4 h-4" />
+                My Orders
+              </Link>
+            </div>
+          </div>
+
+          {/* Recently Used Shops (if authenticated and has past orders) */}
+          {recentShops.length > 0 && (
+            <div>
+              <div className="flex items-center justify-between mb-2.5">
+                <h2 className="text-sm font-black text-slate-900 uppercase tracking-wider">
+                  Recently Used Shops
+                </h2>
+                <Link
+                  href="/customer/orders"
+                  className="text-xs font-bold text-[#2A5BE9] hover:underline"
+                >
+                  Order History
+                </Link>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-1 gap-2.5">
+                {recentShops.map((rShop) => (
+                  <div
+                    key={rShop.id}
+                    className="bg-white rounded-2xl p-3.5 border border-slate-200/80 shadow-xs flex items-center justify-between gap-3"
+                  >
+                    <Link
+                      href={`/customer/shops/${rShop.id}`}
+                      className="flex items-center gap-3 min-w-0 flex-1"
+                    >
+                      <div className="w-11 h-11 rounded-xl bg-[#E9F0FF] text-[#2A5BE9] flex items-center justify-center shrink-0 overflow-hidden relative">
+                        {rShop.logo_url ? (
+                          <Image src={rShop.logo_url} alt={rShop.name} fill className="object-cover" />
+                        ) : (
+                          <Store className="w-5 h-5" />
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <p className="font-bold text-sm text-slate-900 truncate">{rShop.name}</p>
+                        <p className="text-xs text-slate-500 truncate">
+                          {rShop.address || "Tap to view shop"}
+                        </p>
+                      </div>
+                    </Link>
+                    <Link
+                      href={`/customer/upload?shopId=${rShop.id}`}
+                      className="min-h-[44px] px-3.5 rounded-xl bg-[#E9F0FF] hover:bg-[#d7e3ff] text-[#2A5BE9] font-bold text-xs flex items-center shrink-0 transition-colors"
+                    >
+                      Print Again
+                    </Link>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Nearby Registered Shops Section */}
+          <div>
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="text-sm font-black text-slate-900 uppercase tracking-wider">
+                Nearby Print Shops {userLocation ? `(${filteredShops.length})` : ""}
+              </h2>
+              {userLocation && filteredShops.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleFindNearest}
+                  className="text-xs font-bold text-[#2A5BE9] hover:underline"
+                >
+                  Highlight Nearest
+                </button>
+              )}
+            </div>
+
+            {!userLocation ? (
+              <div className="bg-white rounded-3xl p-6 border border-slate-200/80 text-center space-y-4 shadow-xs">
+                <div className="w-14 h-14 bg-[#E9F0FF] rounded-2xl flex items-center justify-center mx-auto">
+                  <MapPin className="w-7 h-7 text-[#2A5BE9]" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Find printing shops near you</h3>
+                  <p className="text-xs sm:text-sm text-slate-500 mt-1 max-w-sm mx-auto leading-relaxed">
+                    Share your GPS location or search an area above to load verified nearby shops with live wait times.
+                  </p>
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2.5 justify-center">
+                  <button
+                    type="button"
+                    onClick={handleUseMyLocation}
+                    className="min-h-[44px] px-5 bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white font-bold text-sm rounded-2xl flex items-center justify-center gap-2 transition-colors shadow-md shadow-[#2A5BE9]/20"
+                  >
+                    <LocateFixed className="w-4 h-4" />
+                    Use My Location
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMobileView("map")}
+                    className="lg:hidden min-h-[44px] px-5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm rounded-2xl flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <MapIcon className="w-4 h-4" />
+                    Browse Map
+                  </button>
+                </div>
+              </div>
+            ) : loading ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-1 gap-3 animate-pulse">
+                {[1, 2, 3].map((i) => (
+                  <div key={i} className="h-36 bg-white rounded-3xl border border-slate-200/70" />
+                ))}
+              </div>
+            ) : filteredShops.length === 0 ? (
+              <div className="bg-white rounded-3xl p-6 border border-slate-200/80 text-center space-y-2">
+                <Store className="w-8 h-8 text-slate-300 mx-auto" />
+                <p className="text-sm font-bold text-slate-800">No print shops found in this area</p>
+                <p className="text-xs text-slate-500">
+                  Try clearing filters or searching another campus, neighborhood, or city.
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-1 gap-3.5">
+                {filteredShops.map((shop) => (
+                  <article
+                    key={shop.id}
+                    className={`bg-white rounded-3xl p-4 border transition-all shadow-xs ${
+                      selectedShopId === shop.id
+                        ? "border-[#2A5BE9] ring-2 ring-[#2A5BE9]/15"
+                        : "border-slate-200/80 hover:border-[#A5B4DE]"
+                    }`}
+                  >
+                    <div className="flex gap-3.5 items-start">
+                      <Link
+                        href={`/customer/shops/${shop.id}`}
+                        className="relative w-20 h-20 rounded-2xl overflow-hidden bg-[#E9F0FF] shrink-0"
+                      >
+                        {shop.image ? (
+                          <Image src={shop.image} alt={shop.name} fill className="object-cover" />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center text-[#2A5BE9]">
+                            <Printer className="w-7 h-7" />
+                          </div>
+                        )}
+                      </Link>
+
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-start justify-between gap-2">
+                          <Link
+                            href={`/customer/shops/${shop.id}`}
+                            className="font-bold text-base text-slate-900 hover:text-[#2A5BE9] truncate"
+                          >
+                            {shop.name}
+                          </Link>
+                          <span className="inline-flex items-center gap-1 bg-[#E9F0FF] px-2 py-0.5 rounded-lg shrink-0 text-xs font-bold text-slate-900">
+                            <Star className="w-3 h-3 text-[#2A5BE9] fill-[#2A5BE9]" />
+                            {shop.rating}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500 font-medium mt-1">
+                          <span className="inline-flex items-center gap-1">
+                            <MapPin className="w-3.5 h-3.5 text-[#4B74E5]" />
+                            {shop.distanceKm} km away
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <Clock className="w-3.5 h-3.5" />
+                            ~{shop.estimatedWaitMins} min
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 mt-2">
+                          <span
+                            className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${getBadgeStyle(
+                              shop.queueStatus
+                            )}`}
+                          >
+                            {shop.queueStatus}
+                          </span>
+                          <span className="text-[11px] font-medium text-slate-500">
+                            Open until {shop.openUntil}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="mt-3.5 grid grid-cols-2 gap-2.5">
+                      <Link
+                        href={`/customer/shops/${shop.id}`}
+                        className="min-h-[44px] px-3 rounded-2xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-bold text-xs sm:text-sm flex items-center justify-center transition-colors"
+                      >
+                        Shop Details
+                      </Link>
+                      {shop.acceptingOrders ? (
+                        <Link
+                          href={`/customer/upload?shopId=${shop.id}`}
+                          className="min-h-[44px] px-3 rounded-2xl bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition-colors shadow-sm shadow-[#2A5BE9]/20"
+                        >
+                          Order Prints
+                          <ArrowRight className="w-4 h-4" />
+                        </Link>
+                      ) : (
+                        <span
+                          title={shop.unavailableReason || "Payment setup incomplete"}
+                          className="min-h-[44px] px-3 rounded-2xl bg-slate-100 text-slate-500 font-bold text-xs flex items-center justify-center text-center cursor-not-allowed"
+                        >
+                          Setup Pending
+                        </span>
+                      )}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* Map Canvas Container */}
+      <div
+        className={`relative flex-1 min-h-[60dvh] lg:min-h-full lg:h-full ${
+          mobileView === "map" ? "block h-[calc(100dvh-230px)] min-h-[420px]" : "hidden lg:block"
+        }`}
+      >
+        {/* Desktop Floating Map Onboarding Prompt when no GPS yet */}
+        {locationStatus === "idle" && (
+          <div className="hidden lg:flex absolute top-5 left-1/2 -translate-x-1/2 z-20 bg-white/95 backdrop-blur-md rounded-2xl px-4 py-3 shadow-lg border border-slate-200 items-center gap-3 max-w-md">
+            <MapPin className="w-5 h-5 text-[#2A5BE9] shrink-0" />
+            <p className="text-xs font-semibold text-slate-700">
+              Enable location or search an area to view nearby shops on the map.
+            </p>
+            <button
+              type="button"
+              onClick={handleUseMyLocation}
+              className="min-h-[36px] px-3 bg-[#2A5BE9] text-white text-xs font-bold rounded-xl shrink-0 hover:bg-[#1f4cd9]"
+            >
+              Locate
+            </button>
           </div>
         )}
-      </div>
 
-      {/* Onboarding Overlay */}
-      {locationStatus === "idle" && (
-        <div className="absolute inset-0 z-30 flex items-center justify-center p-4 bg-slate-900/20 backdrop-blur-sm">
-          <motion.div 
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-            className="bg-white rounded-3xl p-8 w-full max-w-md shadow-2xl border border-slate-100 text-center"
-          >
-            <div className="w-16 h-16 bg-blue-50 rounded-2xl flex items-center justify-center mx-auto mb-6">
-              <MapPin className="w-8 h-8 text-blue-600" />
-            </div>
-            <h2 className="text-2xl font-black text-slate-900 mb-2">Find printing shops near you</h2>
-            <p className="text-slate-500 font-medium mb-8 leading-relaxed">
-              YourPrinter uses your location to show nearby registered print shops so you can print documents instantly.
-            </p>
-            
-            <div className="space-y-3">
-              <button 
-                onClick={handleUseMyLocation}
-                className="w-full bg-[#2563EB] text-white font-bold py-3.5 rounded-xl hover:bg-blue-700 transition-colors shadow-lg shadow-blue-500/25 flex items-center justify-center gap-2"
-              >
-                <LocateFixed className="w-5 h-5" />
-                Use My Location
-              </button>
-              
-              <button 
-                onClick={() => setLocationStatus("manual")}
-                className="w-full bg-slate-50 text-slate-600 font-bold py-3.5 rounded-xl hover:bg-slate-100 transition-colors"
-              >
-                Search by Area
-              </button>
-            </div>
-          </motion.div>
-        </div>
-      )}
-
-      {/* Mapbox Map */}
-      <Map
-        {...viewState}
-        onMove={(e: ViewStateChangeEvent) => setViewState(e.viewState)}
-        mapStyle="https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json"
-        style={{ width: '100%', height: '100%' }}
-        onClick={() => setSelectedShopId(null)}
-      >
-        {userLocation && filteredShops.map(shop => (
-          <Marker 
-            key={shop.id} 
-            latitude={shop.latitude} 
-            longitude={shop.longitude}
-            anchor="bottom"
-            onClick={(e) => handleMarkerClick(e, shop)}
-          >
-            <div className={`relative flex flex-col items-center cursor-pointer transition-transform hover:scale-110 ${selectedShopId === shop.id ? 'scale-110 z-20' : 'z-10'}`}>
-              
-              {/* Tooltip bubble */}
-              <div className="bg-white px-3 py-1.5 rounded-xl shadow-lg mb-1 flex flex-col items-center border border-slate-100">
-                <div className="flex items-center gap-1.5 font-bold text-slate-900 text-[11px]">
-                  <span className={`w-2 h-2 rounded-full ${getMarkerColor(shop.queueStatus)}`}></span>
-                  {shop.queueStatus}
-                </div>
-                {shop.queueStatus !== "24/7" && (
-                  <div className="text-[9px] text-slate-500 font-medium">
-                    {shop.estimatedWaitMins} min wait
-                  </div>
-                )}
-              </div>
-              
-              {/* Pin point */}
-              <div className={`w-10 h-10 rounded-full text-white flex items-center justify-center shadow-lg border-2 border-white ${getMarkerColor(shop.queueStatus)}`}>
-                {shop.queueStatus === "24/7" ? (
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-                ) : (
-                  <Printer className="w-5 h-5" />
-                )}
-              </div>
-              <div className={`w-3 h-3 rotate-45 -mt-2 border-b-2 border-r-2 border-white ${getMarkerColor(shop.queueStatus)}`}></div>
-            </div>
-          </Marker>
-        ))}
-
-        {/* User Location Marker (Pulse effect) */}
-        {userLocation && (
-          <Marker latitude={userLocation.latitude} longitude={userLocation.longitude} anchor="center">
-            <div className="relative flex items-center justify-center w-24 h-24">
-              <div className="absolute w-full h-full bg-blue-500/20 rounded-full animate-ping"></div>
-              <div className="absolute w-12 h-12 bg-blue-500/20 rounded-full"></div>
-              <div className="w-5 h-5 bg-[#2563EB] rounded-full border-2 border-white shadow-lg relative z-10"></div>
-            </div>
-          </Marker>
+        {(isDesktopViewport || mobileView === "map") && (
+          <ShopMapCanvas
+            viewState={viewState}
+            onMove={(e) => setViewState(e.viewState)}
+            onMapClick={() => setSelectedShopId(null)}
+            userLocation={userLocation}
+            shops={filteredShops}
+            selectedShopId={selectedShopId}
+            onMarkerClick={handleMarkerClick}
+            getMarkerColor={getMarkerColor}
+          />
         )}
-      </Map>
 
-      {/* Find YourPrinter Button */}
-      {userLocation && (
-        <div className="absolute bottom-[140px] left-1/2 -translate-x-1/2 z-10 pointer-events-auto">
-          <motion.button 
-            initial={{ opacity: 0, scale: 0.8 }}
-            animate={{ opacity: 1, scale: 1 }}
-            whileHover={{ scale: 1.05, y: -2 }}
-            whileTap={{ scale: 0.95 }}
-            onClick={handleFindNearest}
-            className="bg-[#2563EB] text-white rounded-full h-[56px] px-8 flex items-center gap-2 font-bold shadow-[0_12px_30px_rgba(37,99,235,0.25)] transition-colors hover:bg-[#1d4ed8]"
-          >
-            <LocateFixed className="w-5 h-5" />
-            Find My Printer
-          </motion.button>
-        </div>
-      )}
+        {userLocation && !selectedShop && (
+          <div className="absolute bottom-[92px] lg:bottom-6 left-1/2 -translate-x-1/2 z-10 pointer-events-auto">
+            <motion.button
+              type="button"
+              initial={{ opacity: 0, scale: 0.9 }}
+              animate={{ opacity: 1, scale: 1 }}
+              whileTap={{ scale: 0.96 }}
+              onClick={handleFindNearest}
+              className="min-h-[48px] bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white rounded-full px-6 flex items-center gap-2 font-bold text-sm shadow-xl shadow-[#2A5BE9]/30 transition-colors whitespace-nowrap"
+            >
+              <LocateFixed className="w-4 h-4" />
+              Find Nearest Shop
+            </motion.button>
+          </div>
+        )}
 
-      {/* Floating Shop Details Card */}
-      <ShopInfoCard shop={selectedShop} onClose={() => setSelectedShopId(null)} />
+        <ShopInfoCard shop={selectedShop} onClose={() => setSelectedShopId(null)} />
+      </div>
     </div>
   );
 }

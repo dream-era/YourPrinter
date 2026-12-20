@@ -1,0 +1,21 @@
+{
+  "name": "YourPrinter",
+  "short_name": "YourPrinter",
+  "description": "Real-time print shop order management and student printing platform.",
+  "start_url": "/shop/orders",
+  "display": "standalone",
+  "background_color": "#E9F0FF",
+  "theme_color": "#2A5BE9",
+  "icons": [
+    {
+      "src": "/logo.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/logo.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
