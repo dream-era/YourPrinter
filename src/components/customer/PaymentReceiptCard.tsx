@@ -147,19 +147,37 @@ export default function PaymentReceiptCard({ receipt, onViewOrder }: PaymentRece
             </div>
 
             <div className="border-t border-slate-200 pt-4 space-y-2">
-              <div className="flex justify-between gap-4">
-                <span className="text-slate-500 font-medium">Subtotal</span>
-                <span className="font-semibold text-slate-900">
-                  ₹{(receipt.subtotalPaise / 100).toFixed(2)}
-                </span>
-              </div>
-              {receipt.additionalChargesPaise > 0 && (
-                <div className="flex justify-between gap-4">
-                  <span className="text-slate-500 font-medium">Additional Charges</span>
-                  <span className="font-semibold text-slate-900">
-                    ₹{(receipt.additionalChargesPaise / 100).toFixed(2)}
-                  </span>
-                </div>
+              {Array.isArray(receipt.lineItems) && receipt.lineItems.length > 0 ? (
+                receipt.lineItems.map((item, idx) => (
+                  <div key={`${item.label}-${idx}`} className="flex justify-between gap-4">
+                    <div className="min-w-0">
+                      <span className="text-slate-600 font-medium block">{item.label}</span>
+                      {item.detail && (
+                        <span className="text-xs text-slate-400 block">{item.detail}</span>
+                      )}
+                    </div>
+                    <span className="font-semibold text-slate-900 shrink-0">
+                      ₹{(item.amountPaise / 100).toFixed(2)}
+                    </span>
+                  </div>
+                ))
+              ) : (
+                <>
+                  <div className="flex justify-between gap-4">
+                    <span className="text-slate-500 font-medium">Subtotal</span>
+                    <span className="font-semibold text-slate-900">
+                      ₹{(receipt.subtotalPaise / 100).toFixed(2)}
+                    </span>
+                  </div>
+                  {receipt.additionalChargesPaise > 0 && (
+                    <div className="flex justify-between gap-4">
+                      <span className="text-slate-500 font-medium">Additional Charges</span>
+                      <span className="font-semibold text-slate-900">
+                        ₹{(receipt.additionalChargesPaise / 100).toFixed(2)}
+                      </span>
+                    </div>
+                  )}
+                </>
               )}
               <div className="flex justify-between items-baseline pt-2 border-t border-slate-100">
                 <span className="text-base font-extrabold text-slate-900">Grand Total</span>

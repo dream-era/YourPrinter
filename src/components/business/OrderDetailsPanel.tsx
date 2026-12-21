@@ -12,6 +12,7 @@ import { toast } from "sonner";
 import OrderChat from "@/components/chat/OrderChat";
 import { formatBindingLabel, normalizeBinding } from "@/lib/validations/payment";
 import { getDisplayOrderNumber } from "@/lib/orders/order-number";
+import { getSpiralSwatch } from "@/lib/orders/spiral-swatches";
 
 export default function OrderDetailsPanel({ 
   orderId, 
@@ -313,59 +314,214 @@ export default function OrderDetailsPanel({
 
         <div className="p-6 flex flex-col gap-8">
           
-          {/* 4. PRINT SETTINGS (Most Visual Section) */}
-          <section>
-            <h3 className="text-[12px] font-bold text-slate-400 mb-4 uppercase tracking-widest">Print Settings</h3>
-            <div className="grid grid-cols-2 gap-x-4 gap-y-5 bg-slate-50 p-5 rounded-xl border border-slate-100 shadow-sm">
-              <div>
-                <p className="text-[12px] text-slate-500 mb-0.5">Paper Size</p>
-                <p className="font-bold text-[14px] text-slate-900 uppercase">{pOpts.paperSize || 'A4'}</p>
-              </div>
-              <div>
-                <p className="text-[12px] text-slate-500 mb-0.5">Color</p>
-                <p className="font-bold text-[14px] text-slate-900 capitalize">{pOpts.color === 'color' ? 'Color' : 'Black & White'}</p>
-              </div>
-              <div>
-                <p className="text-[12px] text-slate-500 mb-0.5">Copies</p>
-                <p className="font-bold text-[14px] text-slate-900">{pOpts.copies || 1}</p>
-              </div>
-              <div>
-                <p className="text-[12px] text-slate-500 mb-0.5">Sides</p>
-                <p className="font-bold text-[14px] text-slate-900">{pOpts.sides === 'double' ? 'Double Sided' : 'Single Sided'}</p>
-              </div>
-              <div>
-                <p className="text-[12px] text-slate-500 mb-0.5">Binding</p>
-                <p className="font-bold text-[14px] text-slate-900">{formatBindingLabel(normalizeBinding(pOpts.binding))}</p>
-              </div>
-              <div>
-                <p className="text-[12px] text-slate-500 mb-0.5">Lamination</p>
-                <p className="font-bold text-[14px] text-slate-900">{pOpts.lamination ? 'Yes' : 'No'}</p>
-              </div>
-              {pOpts.paperQuality && (
-                <div>
-                  <p className="text-[12px] text-slate-500 mb-0.5">Paper Quality</p>
-                  <p className="font-bold text-[14px] text-slate-900">{pOpts.paperQuality}</p>
+          {/* 4. PRINT SETTINGS (Grouped Sections) */}
+          <section className="space-y-3">
+            <h3 className="text-[12px] font-bold text-slate-400 uppercase tracking-widest">Print Settings</h3>
+
+            {/* Basic Printing */}
+            {!pOpts.passportPhotoOnly && (
+              <div className="bg-slate-50 p-4 rounded-xl border border-slate-100 shadow-xs space-y-3">
+                <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#2A5BE9]">
+                  Basic Printing
+                </p>
+                <div className="grid grid-cols-2 gap-x-4 gap-y-3">
+                  <div>
+                    <p className="text-[11px] text-slate-500">Paper Size</p>
+                    <p className="font-bold text-[13px] text-slate-900 uppercase">{pOpts.paperSize || 'A4'}</p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] text-slate-500">Paper Thickness</p>
+                    <p className="font-bold text-[13px] text-slate-900">{pOpts.paperThickness || '80 GSM'}</p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] text-slate-500">Spiral Binding</p>
+                    <p className="font-bold text-[13px] text-slate-900">
+                      {normalizeBinding(pOpts.binding) === 'spiral' || pOpts.spiralBinding ? 'Yes' : 'No'}
+                    </p>
+                  </div>
+                  {(normalizeBinding(pOpts.binding) === 'spiral' || pOpts.spiralBinding) && (
+                    <div>
+                      <p className="text-[11px] text-slate-500">Spiral Colour</p>
+                      <div className="flex items-center gap-1.5 mt-0.5">
+                        <span
+                          className={`inline-block w-3.5 h-3.5 rounded-full border ${
+                            getSpiralSwatch(pOpts.spiralColor)?.swatchClass || 'bg-slate-900 border-slate-900'
+                          }`}
+                          style={getSpiralSwatch(pOpts.spiralColor)?.style}
+                        />
+                        <p className="font-bold text-[13px] text-slate-900">
+                          {pOpts.spiralColor || 'Black'}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                  <div>
+                    <p className="text-[11px] text-slate-500">Color</p>
+                    <p className="font-bold text-[13px] text-slate-900 capitalize">{pOpts.color === 'color' ? 'Color' : 'Black & White'}</p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] text-slate-500">Copies</p>
+                    <p className="font-bold text-[13px] text-slate-900">{pOpts.copies || 1}</p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] text-slate-500">Sides</p>
+                    <p className="font-bold text-[13px] text-slate-900">{pOpts.sides === 'double' ? 'Double Sided' : 'Single Sided'}</p>
+                  </div>
+                  {pOpts.pageRangeText && (
+                    <div>
+                      <p className="text-[11px] text-slate-500">Page Range</p>
+                      <p className="font-bold text-[13px] text-slate-900">{pOpts.pageRangeText}</p>
+                    </div>
+                  )}
+                  {pOpts.orientation && (
+                    <div>
+                      <p className="text-[11px] text-slate-500">Orientation</p>
+                      <p className="font-bold text-[13px] text-slate-900 capitalize">{pOpts.orientation}</p>
+                    </div>
+                  )}
                 </div>
-              )}
-              {pOpts.orientation && (
-                <div>
-                  <p className="text-[12px] text-slate-500 mb-0.5">Orientation</p>
-                  <p className="font-bold text-[14px] text-slate-900 capitalize">{pOpts.orientation}</p>
-                </div>
-              )}
-              {(pOpts.highQuality || pOpts.pageNumbering || pOpts.autoBothSides) && (
-                <div className="col-span-2">
-                  <p className="text-[12px] text-slate-500 mb-0.5">Extras</p>
-                  <p className="font-bold text-[13px] text-slate-900">
-                    {[
-                      pOpts.highQuality ? 'High Quality' : null,
-                      pOpts.pageNumbering ? 'Page Numbering' : null,
-                      pOpts.autoBothSides ? 'Auto Both Sides' : null,
-                    ].filter(Boolean).join(' • ')}
+              </div>
+            )}
+
+            {/* Dedicated PASSPORT PHOTO ORDER block */}
+            {pOpts.passportPhoto && (
+              <div className="bg-[#E9F0FF]/55 p-4 rounded-xl border border-[#A5B4DE]/60 shadow-xs space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[11px] font-black uppercase tracking-wider text-[#2A5BE9]">
+                    PASSPORT PHOTO ORDER
                   </p>
+                  {typeof pOpts.priceSnapshot?.passportPhotoAmountPaise === "number" && (
+                    <span className="text-[13px] font-black text-[#111827]">
+                      ₹{(pOpts.priceSnapshot.passportPhotoAmountPaise / 100).toFixed(2)}
+                    </span>
+                  )}
                 </div>
-              )}
-            </div>
+                <div className="grid grid-cols-2 gap-3 text-[13px]">
+                  <div>
+                    <p className="text-[11px] text-slate-500">Photo Size</p>
+                    <p className="font-bold text-slate-900">{pOpts.passportPhotoSize || "35 × 45 mm"}</p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] text-slate-500">Finish</p>
+                    <p className="font-bold text-slate-900">{pOpts.passportPhotoFinish || "Glossy"}</p>
+                  </div>
+                  <div className="col-span-2">
+                    <p className="text-[11px] text-slate-500">Package</p>
+                    <p className="font-bold text-slate-900">
+                      {pOpts.passportPhotoPackageLabel || "Passport Pack"}
+                      {Number(pOpts.passportPhotoQuantity || 1) > 1
+                        ? ` × ${pOpts.passportPhotoQuantity}`
+                        : ""}
+                    </p>
+                  </div>
+                </div>
+                {pOpts.passportPhotoDocumentId && (
+                  <div className="flex items-center justify-between gap-2 bg-white p-2.5 rounded-lg border border-slate-200">
+                    <span className="text-[12px] font-semibold text-slate-700 truncate">
+                      Original Photo: {pOpts.passportPhotoFileName || "passport-photo"}
+                    </span>
+                    <div className="flex gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleDocumentAction(pOpts.passportPhotoDocumentId, "preview")}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-[11px] font-bold text-slate-700 hover:bg-slate-50"
+                      >
+                        View
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDocumentAction(pOpts.passportPhotoDocumentId, "download")}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#2A5BE9] text-white text-[11px] font-bold hover:bg-[#1E4AD1]"
+                      >
+                        Download
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Binding & Finishing */}
+            {normalizeBinding(pOpts.binding) !== 'none' && (
+              <div className="bg-slate-50 p-4 rounded-xl border border-slate-100 shadow-xs space-y-2">
+                <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#2A5BE9]">
+                  Binding &amp; Finishing
+                </p>
+                <div className="grid grid-cols-2 gap-3 text-[13px]">
+                  <div>
+                    <p className="text-[11px] text-slate-500">Type</p>
+                    <p className="font-bold text-slate-900">
+                      {formatBindingLabel(normalizeBinding(pOpts.binding))}
+                      {pOpts.bindingSubtype ? ` (${pOpts.bindingSubtype})` : ''}
+                    </p>
+                  </div>
+                  {normalizeBinding(pOpts.binding) === 'spiral' && (
+                    <div>
+                      <p className="text-[11px] text-slate-500">Spiral Sheet Colour</p>
+                      <div className="flex items-center gap-1.5 mt-0.5">
+                        <span
+                          className={`inline-block w-3.5 h-3.5 rounded-full border ${
+                            getSpiralSwatch(pOpts.spiralColor)?.swatchClass || 'bg-slate-900 border-slate-900'
+                          }`}
+                          style={getSpiralSwatch(pOpts.spiralColor)?.style}
+                        />
+                        <p className="font-bold text-slate-900">
+                          {pOpts.spiralColor || 'Black'}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                  <div>
+                    <p className="text-[11px] text-slate-500">Quantity</p>
+                    <p className="font-bold text-slate-900">{pOpts.bindingQuantity || 1}</p>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Additional Services */}
+            {(pOpts.lamination || pOpts.transparentCover || pOpts.pageNumbering) && (
+              <div className="bg-slate-50 p-4 rounded-xl border border-slate-100 shadow-xs space-y-2.5">
+                <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#2A5BE9]">
+                  Additional Services
+                </p>
+                <div className="space-y-2 text-[13px]">
+                  {pOpts.lamination && (
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Lamination ({String(pOpts.laminationSize || 'A4').toUpperCase()})</span>
+                      <span className="font-bold text-slate-900">&times; {pOpts.laminationQuantity || 1} sheets</span>
+                    </div>
+                  )}
+                  {pOpts.transparentCover && (
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Transparent Cover</span>
+                      <span className="font-bold text-slate-900">&times; {pOpts.transparentCoverQuantity || 1}</span>
+                    </div>
+                  )}
+                  {pOpts.pageNumbering && (
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Page Numbering</span>
+                      <span className="font-bold text-slate-900">Enabled</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Extras */}
+            {(pOpts.highQuality || pOpts.autoBothSides) && (
+              <div className="bg-slate-50 p-4 rounded-xl border border-slate-100 shadow-xs space-y-1.5">
+                <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#2A5BE9]">
+                  Extras
+                </p>
+                <p className="font-bold text-[13px] text-slate-900">
+                  {[
+                    pOpts.highQuality ? 'High Quality Printing' : null,
+                    pOpts.autoBothSides ? 'Auto Both Sides' : null,
+                  ].filter(Boolean).join(' • ')}
+                </p>
+              </div>
+            )}
           </section>
 
           {/* 6. CUSTOMER NOTES */}
@@ -432,6 +588,21 @@ export default function OrderDetailsPanel({
                 <span>Payment Status</span>
                 <span className="font-semibold text-slate-900">{order.paid_at ? 'Paid via Razorpay' : 'Pending'}</span>
               </div>
+              {Array.isArray(pOpts.priceSnapshot?.lineItems) && pOpts.priceSnapshot.lineItems.length > 0 && (
+                <div className="pt-2 border-t border-slate-100 space-y-2">
+                  {pOpts.priceSnapshot.lineItems.map((item: any, idx: number) => (
+                    <div key={`${item.key || item.label}-${idx}`} className="flex justify-between gap-2 text-[12px]">
+                      <span className="text-slate-600">
+                        {item.label}
+                        {item.detail ? ` (${item.detail})` : ''}
+                      </span>
+                      <span className="font-semibold text-slate-900 shrink-0">
+                        ₹{(Number(item.amountPaise || 0) / 100).toFixed(2)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
               {order.refunded_amount_paise > 0 && (
                 <div className="flex justify-between text-rose-600">
                   <span>Refunded</span>

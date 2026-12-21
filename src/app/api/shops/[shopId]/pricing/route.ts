@@ -4,6 +4,7 @@ import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { requireShopAccess } from "@/lib/auth/require-shop-access";
 import { requireShopOwner } from "@/lib/auth/require-shop-owner";
 import {
+  hydrateShopServices,
   mapConfigToScalarColumns,
   pricingConfigSchema,
   sanitizePublicPricingRow,
@@ -69,7 +70,7 @@ export async function GET(req: NextRequest, props: { params: Promise<{ shopId: s
   // Only authorized shop owners or active shop staff receive internal notes (e.g. urgent.note).
   if (access.ok) {
     return NextResponse.json(
-      { pricing: data },
+      { pricing: { ...data, services: hydrateShopServices(data as PricingDbRow) } },
       { headers: { "Cache-Control": "private, no-store" } }
     );
   }
@@ -150,8 +151,11 @@ export async function PUT(req: NextRequest, props: { params: Promise<{ shopId: s
 
   if (parsed.data.config !== undefined) {
     update.config = parsed.data.config;
+    const urgentEnabled = parsed.data.config.services
+      ? parsed.data.config.services.extras.urgent.enabled
+      : parsed.data.config.urgent.enabled;
     // If urgent printing is explicitly disabled in config, ensure urgent_fee_percent is 0.
-    if (!parsed.data.config.urgent.enabled) {
+    if (!urgentEnabled) {
       update.urgent_fee_percent = 0;
     }
   }
@@ -175,5 +179,10 @@ export async function PUT(req: NextRequest, props: { params: Promise<{ shopId: s
 
   publicPricingCache.delete(parsedShopId.data);
 
-  return NextResponse.json({ pricing: data });
+  return NextResponse.json({
+    pricing: {
+      ...data,
+      services: hydrateShopServices(data as PricingDbRow),
+    },
+  });
 }

@@ -1,5 +1,11 @@
 import { getDisplayOrderNumber } from "@/lib/orders/order-number";
 
+export interface ReceiptLineItem {
+  label: string;
+  detail?: string;
+  amountPaise: number;
+}
+
 export interface ReceiptData {
   orderId: string;
   dailyOrderNumber: string;
@@ -18,6 +24,7 @@ export interface ReceiptData {
   subtotalPaise: number;
   additionalChargesPaise: number;
   grandTotalPaise: number;
+  lineItems?: ReceiptLineItem[];
   statusLabel?: string;
 }
 
@@ -251,9 +258,16 @@ export async function buildReceiptPdfBytes(data: ReceiptData): Promise<Uint8Arra
   });
   y -= 18;
 
-  drawRow("Subtotal:", formatInrForPdf(data.subtotalPaise));
-  if (data.additionalChargesPaise > 0) {
-    drawRow("Additional Charges:", formatInrForPdf(data.additionalChargesPaise));
+  if (Array.isArray(data.lineItems) && data.lineItems.length > 0) {
+    for (const item of data.lineItems) {
+      const labelText = item.detail ? `${item.label} (${item.detail})` : item.label;
+      drawRow(labelText, formatInrForPdf(item.amountPaise));
+    }
+  } else {
+    drawRow("Subtotal:", formatInrForPdf(data.subtotalPaise));
+    if (data.additionalChargesPaise > 0) {
+      drawRow("Additional Charges:", formatInrForPdf(data.additionalChargesPaise));
+    }
   }
 
   y -= 6;
@@ -314,17 +328,66 @@ export function buildReceiptDataFromOrder(
   const sidesLabel = opts.sides === "double" ? "Double-Sided" : "Single-Sided";
   const sizeLabel = String(opts.paper_size || opts.paperSize || "A4").toUpperCase();
   const bindingRaw = String(opts.binding || "none");
+  const bindingQty = Number(opts.bindingQuantity || 1);
   const bindingLabel =
     bindingRaw && bindingRaw !== "none"
-      ? `${bindingRaw.charAt(0).toUpperCase()}${bindingRaw.slice(1)} Binding`
+      ? `${bindingRaw.charAt(0).toUpperCase()}${bindingRaw.slice(1)} Binding${
+          bindingRaw === "spiral" && opts.spiralColor ? ` (${opts.spiralColor})` : ""
+        }${opts.bindingSubtype ? ` (${opts.bindingSubtype})` : ""}${
+          bindingQty > 1 ? ` x${bindingQty}` : ""
+        }`
       : null;
 
-  const optionParts = [colorLabel, sidesLabel, sizeLabel];
-  if (bindingLabel) optionParts.push(bindingLabel);
-  if (opts.lamination) optionParts.push("Lamination");
-  if (opts.urgent) optionParts.push("Urgent");
+  const thicknessLabel = String(opts.paperThickness || "80 GSM");
+  const optionParts = opts.passportPhotoOnly
+    ? []
+    : [colorLabel, sidesLabel, `${sizeLabel} (${thicknessLabel})`];
+  if (!opts.passportPhotoOnly && opts.pageRangeText) {
+    optionParts.push(`Pages: ${opts.pageRangeText}`);
+  }
+  if (!opts.passportPhotoOnly && bindingLabel) optionParts.push(bindingLabel);
+  if (!opts.passportPhotoOnly && opts.lamination) {
+    optionParts.push(
+      `Lamination (${String(opts.laminationSize || "A4").toUpperCase()} x${Number(
+        opts.laminationQuantity || 1
+      )})`
+    );
+  }
+  if (opts.passportPhoto) {
+    const ppMeta = [
+      opts.passportPhotoSize || "35 x 45 mm",
+      opts.passportPhotoFinish || "Glossy",
+      opts.passportPhotoPackageLabel || "Pack",
+    ].join(", ");
+    optionParts.push(
+      `Passport Photo (${ppMeta}${
+        Number(opts.passportPhotoQuantity || 1) > 1
+          ? ` x${Number(opts.passportPhotoQuantity || 1)}`
+          : ""
+      })`
+    );
+  }
+  if (!opts.passportPhotoOnly && opts.transparentCover) {
+    optionParts.push(`Transparent Cover x${Number(opts.transparentCoverQuantity || 1)}`);
+  }
+  if (!opts.passportPhotoOnly && opts.pageNumbering) optionParts.push("Page Numbering");
+  if (opts.highQuality) optionParts.push("High Quality");
 
   const grandTotalPaise = Number(order?.amount_paise || 0);
+  const snapshot = opts?.priceSnapshot;
+  const lineItems: ReceiptLineItem[] | undefined = Array.isArray(snapshot?.lineItems)
+    ? snapshot.lineItems.map((item: any) => ({
+        label: String(item.label || "Print Item"),
+        detail: item.detail ? String(item.detail) : undefined,
+        amountPaise: Number(item.amountPaise || 0),
+      }))
+    : undefined;
+  const baseSubtotalPaise =
+    typeof snapshot?.baseAmountPaise === "number" ? Number(snapshot.baseAmountPaise) : grandTotalPaise;
+  const additionalChargesPaise =
+    typeof snapshot?.baseAmountPaise === "number"
+      ? Math.max(0, grandTotalPaise - baseSubtotalPaise)
+      : 0;
   const isPaid =
     Boolean(order?.paid_at || order?.razorpay_payment_id) ||
     ["accepted", "printing", "ready", "completed"].includes(order?.status);
@@ -358,12 +421,13 @@ export function buildReceiptDataFromOrder(
       (order?.razorpay_payment_id ? "Razorpay (Online)" : "Online Payment"),
     documentName:
       order?.document?.original_filename || order?.document?.fileName || "Print Document",
-    pages: Number(order?.document?.page_count || opts.pages || order?.totalPages || 1),
+    pages: Number(snapshot?.effectivePages || order?.document?.page_count || opts.pages || order?.totalPages || 1),
     copies: Number(opts.copies || order?.copies || 1),
     printingOptionsSummary: optionParts.join(" · "),
-    subtotalPaise: grandTotalPaise,
-    additionalChargesPaise: 0,
+    subtotalPaise: baseSubtotalPaise,
+    additionalChargesPaise,
     grandTotalPaise,
+    ...(lineItems && lineItems.length > 0 ? { lineItems } : {}),
     statusLabel: statusMap[String(order?.status || "")] || "Confirmed",
   };
 }

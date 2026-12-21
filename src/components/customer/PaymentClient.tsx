@@ -1,16 +1,16 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
 import { ArrowLeft, Loader2, X, Check, CreditCard, Building, AlertCircle } from "lucide-react";
 import { toast } from "sonner";
 import { createClient } from "@/lib/supabase/client";
+import { formatBindingLabel } from "@/lib/validations/payment";
 import {
-  formatBindingLabel,
-  normalizeBinding,
-  normalizePaperSize,
-} from "@/lib/validations/payment";
+  buildPrintOptionsPayload,
+  parsePrintFlowParams,
+} from "@/lib/orders/print-options-params";
 import PaymentReceiptCard from "@/components/customer/PaymentReceiptCard";
 import {
   buildReceiptDataFromOrder,
@@ -26,33 +26,22 @@ declare global {
 export default function PaymentClient() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  
-  // Extract all params
-  const shopId = searchParams.get("shopId") || "";
-  const documentId = searchParams.get("documentId") || "";
-  const fileName = searchParams.get("file") || "Document.pdf";
-  const pages = parseInt(searchParams.get("pages") || "1", 10);
-  const copies = parseInt(searchParams.get("copies") || "1", 10);
-  const colorMode = (searchParams.get("colorMode") === "color" ? "color" : "bw") as "bw" | "color";
-  const duplex = searchParams.get("duplex") === "true";
-  const binding = normalizeBinding(searchParams.get("binding"));
-  const paperSize = normalizePaperSize(searchParams.get("paperSize"));
-  const paperQuality = (searchParams.get("paperQuality") === "Premium" || searchParams.get("paperQuality") === "Glossy"
-    ? searchParams.get("paperQuality")
-    : "Standard") as "Standard" | "Premium" | "Glossy";
-  const orientation = (searchParams.get("orientation") === "landscape" ? "landscape" : "portrait") as "portrait" | "landscape";
-  const lamination = searchParams.get("lamination") === "true";
-  const urgent = searchParams.get("urgent") === "true";
-  const highQuality = searchParams.get("highQuality") === "true";
-  const autoBothSides = searchParams.get("autoBothSides") === "true";
-  const pageNumbering = searchParams.get("pageNumbering") === "true";
-  const specialInstructions = searchParams.get("specialInstructions") || "";
-  const pageRangeStart = searchParams.get("pageRangeStart")
-    ? parseInt(searchParams.get("pageRangeStart")!, 10)
-    : undefined;
-  const pageRangeEnd = searchParams.get("pageRangeEnd")
-    ? parseInt(searchParams.get("pageRangeEnd")!, 10)
-    : undefined;
+
+  const flow = useMemo(
+    () => parsePrintFlowParams(new URLSearchParams(searchParams.toString())),
+    [searchParams]
+  );
+
+  const shopId = flow.shopId;
+  const documentId = flow.documentId;
+  const fileName = flow.fileName;
+  const pages = flow.pages;
+  const copies = flow.copies;
+  const colorMode = flow.colorMode;
+  const duplex = flow.duplex;
+  const binding = flow.binding;
+  const paperSize = flow.paperSize;
+  const lamination = flow.lamination;
   
   const [selectedMethod, setSelectedMethod] = useState<string>("gpay");
   const [isProcessing, setIsProcessing] = useState(false);
@@ -97,23 +86,7 @@ export default function PaymentClient() {
             body: JSON.stringify({
               shopId,
               documentId,
-              printOptions: {
-                color: colorMode,
-                sides: duplex ? "double" : "single",
-                copies,
-                paperSize,
-                paperQuality,
-                orientation,
-                binding,
-                lamination,
-                urgent,
-                highQuality,
-                autoBothSides,
-                pageNumbering,
-                ...(specialInstructions.trim() ? { specialInstructions: specialInstructions.trim() } : {}),
-                ...(pageRangeStart ? { pageRangeStart } : {}),
-                ...(pageRangeEnd ? { pageRangeEnd } : {}),
-              },
+              printOptions: buildPrintOptionsPayload(flow),
             }),
           }),
           supabase.auth.getUser(),
@@ -148,26 +121,7 @@ export default function PaymentClient() {
     return () => {
       active = false;
     };
-  }, [
-    shopId,
-    documentId,
-    colorMode,
-    duplex,
-    copies,
-    paperSize,
-    paperQuality,
-    orientation,
-    binding,
-    lamination,
-    urgent,
-    highQuality,
-    autoBothSides,
-    pageNumbering,
-    specialInstructions,
-    pageRangeStart,
-    pageRangeEnd,
-    router,
-  ]);
+  }, [shopId, documentId, flow, router]);
 
   const pollForConfirmation = async (orderId: string): Promise<boolean> => {
     const maxDurationMs = 30000;
@@ -240,9 +194,10 @@ export default function PaymentClient() {
             color: colorMode,
             sides: duplex ? "double" : "single",
             paper_size: paperSize,
+            paperThickness: flow.paperThickness,
             binding,
+            ...(binding === "spiral" ? { spiralColor: flow.spiralColor } : {}),
             lamination,
-            urgent,
             copies,
             pages: serverPages,
           },
@@ -342,23 +297,7 @@ export default function PaymentClient() {
           shopId,
           documentId,
           clientRequestId: activeRequestId,
-          printOptions: {
-            color: colorMode,
-            sides: duplex ? "double" : "single",
-            copies,
-            paperSize,
-            paperQuality,
-            orientation,
-            binding,
-            lamination,
-            urgent,
-            highQuality,
-            autoBothSides,
-            pageNumbering,
-            ...(specialInstructions.trim() ? { specialInstructions: specialInstructions.trim() } : {}),
-            ...(pageRangeStart ? { pageRangeStart } : {}),
-            ...(pageRangeEnd ? { pageRangeEnd } : {}),
-          }
+          printOptions: buildPrintOptionsPayload(flow),
         }),
       });
 
@@ -753,9 +692,49 @@ export default function PaymentClient() {
                   <span className="font-semibold text-slate-900 uppercase">{paperSize}</span>
                 </div>
                 <div className="flex justify-between border-b border-slate-100 pb-3">
-                  <span className="text-slate-500">Binding</span>
-                  <span className="font-semibold text-slate-900">{formatBindingLabel(binding)}</span>
+                  <span className="text-slate-500">Paper Thickness</span>
+                  <span className="font-semibold text-slate-900">{flow.paperThickness}</span>
                 </div>
+                <div className="flex justify-between border-b border-slate-100 pb-3">
+                  <span className="text-slate-500">Spiral Binding</span>
+                  <span className="font-semibold text-slate-900">
+                    {binding === "spiral"
+                      ? `Yes (${flow.spiralColor || "Black"})`
+                      : binding !== "none"
+                      ? formatBindingLabel(binding)
+                      : "No"}
+                  </span>
+                </div>
+                {lamination && (
+                  <div className="flex justify-between border-b border-slate-100 pb-3">
+                    <span className="text-slate-500">Lamination</span>
+                    <span className="font-semibold text-slate-900">
+                      {flow.laminationSize} &times; {flow.laminationQuantity}
+                    </span>
+                  </div>
+                )}
+                {flow.passportPhoto && (
+                  <div className="flex justify-between border-b border-slate-100 pb-3">
+                    <span className="text-slate-500">Passport Photo</span>
+                    <span className="font-semibold text-slate-900">
+                      {flow.passportPhotoPackageLabel || "Pack"} &times; {flow.passportPhotoQuantity}
+                    </span>
+                  </div>
+                )}
+                {flow.transparentCover && (
+                  <div className="flex justify-between border-b border-slate-100 pb-3">
+                    <span className="text-slate-500">Transparent Cover</span>
+                    <span className="font-semibold text-slate-900">
+                      &times; {flow.transparentCoverQuantity}
+                    </span>
+                  </div>
+                )}
+                {flow.pageNumbering && (
+                  <div className="flex justify-between border-b border-slate-100 pb-3">
+                    <span className="text-slate-500">Page Numbering</span>
+                    <span className="font-semibold text-slate-900">Enabled</span>
+                  </div>
+                )}
                 <div className="flex justify-between pt-2">
                   <span className="font-bold text-slate-900 text-lg">Total</span>
                   <span className="font-bold text-blue-600 text-lg">₹{totalAmount.toFixed(2)}</span>

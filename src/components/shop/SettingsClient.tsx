@@ -217,10 +217,27 @@ export default function SettingsClient({ shopId, isOwner = true }: { shopId: str
       {/* Main Content */}
       <main className="p-4 md:p-8 max-w-4xl mx-auto w-full">
         
+        {/* Printing Services Link Card */}
+        <div className="bg-white border border-[#E5EAF5] rounded-[16px] shadow-sm overflow-hidden mb-6 md:mb-8 p-4 md:p-6 flex flex-col md:flex-row gap-4 items-start md:items-center justify-between">
+          <div>
+            <h2 className="text-[18px] font-bold text-[#111827]">Printing Services</h2>
+            <p className="text-[14px] text-[#6B7280] mt-1">
+              Enable supported print modes, binding options, additional services, and custom prices.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => router.push("/shop/settings/services")}
+            className="w-full md:w-auto min-h-[44px] px-6 py-2.5 bg-[#2A5BE9] hover:bg-[#1E4AD1] text-white font-bold text-[14px] rounded-[12px] transition-colors shadow-xs"
+          >
+            Configure Services
+          </button>
+        </div>
+
         {/* Pricing Link Card */}
         <div className="bg-white border border-[#E5EAF5] rounded-[16px] shadow-sm overflow-hidden mb-6 md:mb-8 p-4 md:p-6 flex flex-col md:flex-row gap-4 items-start md:items-center justify-between">
           <div>
-            <h2 className="text-[18px] font-bold text-[#111827]">Pricing & Services</h2>
+            <h2 className="text-[18px] font-bold text-[#111827]">Pricing &amp; Matrix</h2>
             <p className="text-[14px] text-[#6B7280] mt-1">Configure pricing for print, xerox, binding, and other services.</p>
           </div>
           <button 

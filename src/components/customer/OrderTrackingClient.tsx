@@ -710,7 +710,15 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
                 </div>
                 <div className="flex justify-between text-sm">
                   <span className="text-slate-500 font-medium">Pages</span>
-                  <span className="font-bold">{order.document?.page_count || order.totalPages || 1}</span>
+                  <span className="font-bold">
+                    {order.print_options?.priceSnapshot?.effectivePages ||
+                      order.document?.page_count ||
+                      order.totalPages ||
+                      1}
+                    {order.print_options?.pageRangeText
+                      ? ` (${order.print_options.pageRangeText})`
+                      : ""}
+                  </span>
                 </div>
                 <div className="flex justify-between text-sm">
                   <span className="text-slate-500 font-medium">Copies</span>
@@ -720,11 +728,85 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
                   <span className="text-slate-500 font-medium">Color Mode</span>
                   <span className="font-bold">{(order.print_options?.color || order.colorMode) === 'bw' ? 'Black & White' : 'Color'}</span>
                 </div>
-                <div className="flex justify-between text-sm pb-2 border-b border-gray-100">
-                  <span className="text-slate-500 font-medium">Sides</span>
-                  <span className="font-bold">{(order.print_options?.sides === 'double' || order.duplex) ? 'Double Sided' : 'Single Sided'}</span>
+                <div className="flex justify-between text-sm">
+                  <span className="text-slate-500 font-medium">Sides &amp; Paper</span>
+                  <span className="font-bold">
+                    {(order.print_options?.sides === 'double' || order.duplex) ? 'Double Sided' : 'Single Sided'}
+                    {order.print_options?.paperSize ? ` · ${String(order.print_options.paperSize).toUpperCase()}` : ''}
+                    {order.print_options?.paperThickness ? ` · ${order.print_options.paperThickness}` : ' · 80 GSM'}
+                  </span>
                 </div>
-                <div className="flex justify-between text-sm font-bold text-[#2563EB] pt-1">
+                <div className="flex justify-between text-sm">
+                  <span className="text-slate-500 font-medium">Spiral Binding</span>
+                  <span className="font-bold">
+                    {order.print_options?.binding === 'spiral' || order.print_options?.spiralBinding
+                      ? `Yes (${order.print_options.spiralColor || 'Black'})`
+                      : 'No'}
+                  </span>
+                </div>
+                {order.print_options?.binding && order.print_options.binding !== 'none' && order.print_options.binding !== 'spiral' && (
+                  <div className="flex justify-between text-sm">
+                    <span className="text-slate-500 font-medium">Binding</span>
+                    <span className="font-bold capitalize">
+                      {order.print_options.binding}
+                      {order.print_options.bindingSubtype ? ` (${order.print_options.bindingSubtype})` : ''}
+                      {order.print_options.bindingQuantity > 1 ? ` × ${order.print_options.bindingQuantity}` : ''}
+                    </span>
+                  </div>
+                )}
+                {order.print_options?.lamination && (
+                  <div className="flex justify-between text-sm">
+                    <span className="text-slate-500 font-medium">Lamination</span>
+                    <span className="font-bold">
+                      {String(order.print_options.laminationSize || 'A4').toUpperCase()} ×{' '}
+                      {order.print_options.laminationQuantity || 1}
+                    </span>
+                  </div>
+                )}
+                {order.print_options?.passportPhoto && (
+                  <div className="flex justify-between text-sm">
+                    <span className="text-slate-500 font-medium">Passport Photo</span>
+                    <span className="font-bold text-right">
+                      {[
+                        order.print_options.passportPhotoSize || '35 × 45 mm',
+                        order.print_options.passportPhotoFinish || 'Glossy',
+                        order.print_options.passportPhotoPackageLabel || 'Pack',
+                      ].join(' · ')}{' '}
+                      × {order.print_options.passportPhotoQuantity || 1}
+                    </span>
+                  </div>
+                )}
+                {order.print_options?.transparentCover && (
+                  <div className="flex justify-between text-sm">
+                    <span className="text-slate-500 font-medium">Transparent Cover</span>
+                    <span className="font-bold">
+                      × {order.print_options.transparentCoverQuantity || 1}
+                    </span>
+                  </div>
+                )}
+                {order.print_options?.pageNumbering && (
+                  <div className="flex justify-between text-sm">
+                    <span className="text-slate-500 font-medium">Page Numbering</span>
+                    <span className="font-bold">Enabled</span>
+                  </div>
+                )}
+                {Array.isArray(order.print_options?.priceSnapshot?.lineItems) &&
+                  order.print_options.priceSnapshot.lineItems.length > 0 && (
+                    <div className="pt-2 border-t border-gray-100 space-y-1.5">
+                      {order.print_options.priceSnapshot.lineItems.map((item: any, idx: number) => (
+                        <div key={`${item.key || item.label}-${idx}`} className="flex justify-between text-xs text-slate-600">
+                          <span>
+                            {item.label}
+                            {item.detail ? ` (${item.detail})` : ''}
+                          </span>
+                          <span className="font-semibold text-slate-800">
+                            ₹{(Number(item.amountPaise || 0) / 100).toFixed(2)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                <div className="flex justify-between text-sm font-bold text-[#2563EB] pt-2 border-t border-gray-100">
                   <span>Total Paid</span>
                   <span>₹{order.amount_paise ? (order.amount_paise / 100).toFixed(2) : order.totalAmount}</span>
                 </div>

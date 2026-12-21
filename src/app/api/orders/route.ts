@@ -50,9 +50,16 @@ export async function POST(req: NextRequest) {
   };
 
   // Run independent pre-flight reads concurrently instead of 4 serial DB round trips.
-  const [shopResult, docResult, priceResult, razorpayResult, existingResult] = await Promise.all([
+  const [shopResult, docResult, photoDocResult, priceResult, razorpayResult, existingResult] = await Promise.all([
     supabase.from("shops").select("id, status").eq("id", shopId).single(),
     supabase.from("documents").select("id, uploaded_by, shop_id, status").eq("id", documentId).single(),
+    printOptions.passportPhoto && printOptions.passportPhotoDocumentId
+      ? supabase
+          .from("documents")
+          .select("id, uploaded_by, shop_id, status, mime_type")
+          .eq("id", printOptions.passportPhotoDocumentId)
+          .single()
+      : Promise.resolve({ data: null, error: null }),
     calculateOrderPrice(shopId, documentId, printOptions).then(
       (value) => ({ ok: true as const, value }),
       (error: any) => ({ ok: false as const, error })
@@ -90,6 +97,34 @@ export async function POST(req: NextRequest) {
       { error: "Document upload is not complete yet. Please re-upload or wait." },
       { status: 422 }
     );
+  }
+
+  if (printOptions.passportPhoto) {
+    if (!printOptions.passportPhotoDocumentId) {
+      return NextResponse.json(
+        { error: "Please upload a photo for the passport-size photo service." },
+        { status: 400 }
+      );
+    }
+    const { data: photoDoc, error: photoDocError } = photoDocResult;
+    if (photoDocError || !photoDoc) {
+      return NextResponse.json({ error: "Uploaded passport photo not found" }, { status: 404 });
+    }
+    if (photoDoc.uploaded_by !== user.id || photoDoc.shop_id !== shopId) {
+      return NextResponse.json({ error: "Passport photo does not belong to this order" }, { status: 403 });
+    }
+    if (
+      photoDoc.mime_type &&
+      !["image/jpeg", "image/jpg", "image/png"].includes(photoDoc.mime_type.toLowerCase())
+    ) {
+      return NextResponse.json(
+        { error: "Passport photo must be a JPG or PNG image." },
+        { status: 400 }
+      );
+    }
+    if (photoDoc.status !== "ready") {
+      return NextResponse.json({ error: "Passport photo upload is not complete yet." }, { status: 422 });
+    }
   }
 
   if (!priceResult.ok) {
@@ -166,7 +201,24 @@ export async function POST(req: NextRequest) {
       shop_id: shopId,
       student_id: user.id,
       document_id: documentId,
-      print_options: printOptions,
+      print_options: {
+        ...printOptions,
+        priceSnapshot: {
+          baseAmountPaise: price.baseAmountPaise,
+          paperThicknessAmountPaise: price.paperThicknessAmountPaise,
+          bindingAmountPaise: price.bindingAmountPaise,
+          laminationAmountPaise: price.laminationAmountPaise,
+          passportPhotoAmountPaise: price.passportPhotoAmountPaise,
+          transparentCoverAmountPaise: price.transparentCoverAmountPaise,
+          pageNumberingAmountPaise: price.pageNumberingAmountPaise,
+          highQualityAmountPaise: price.highQualityAmountPaise,
+          urgentFeeAmountPaise: price.urgentFeeAmountPaise,
+          totalAmountPaise: price.totalAmountPaise,
+          pageCount: price.pageCount,
+          effectivePages: price.effectivePages,
+          lineItems: price.lineItems,
+        },
+      },
       amount_paise: price.totalAmountPaise,
       status: "pending_payment",
       client_request_id: clientRequestId ?? null,

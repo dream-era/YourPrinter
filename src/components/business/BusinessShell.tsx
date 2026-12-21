@@ -12,6 +12,7 @@ import {
   IndianRupee,
   BarChart3,
   Settings,
+  SlidersHorizontal,
   CreditCard,
   HelpCircle,
   Menu,
@@ -169,6 +170,12 @@ export default function BusinessShell({
       href: "/shop/pricing",
       icon: IndianRupee,
       roles: ["owner", "manager", "cashier"] as EffectiveRole[],
+    },
+    {
+      name: "Printing Services",
+      href: "/shop/settings/services",
+      icon: SlidersHorizontal,
+      roles: ["owner", "manager"] as EffectiveRole[],
     },
     {
       name: "Reports",

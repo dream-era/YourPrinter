@@ -253,7 +253,7 @@ test("hydratePricingConfig reflects DB scalar columns when pricing.config is emp
   assert.equal(hydrated.urgent.charge, "25");
 });
 
-test("calculateOrderPrice matches mapped shop config rates including stapling and urgent percentage", async () => {
+test("calculateOrderPrice matches mapped shop config rates including stapling and excludes removed urgent fee", async () => {
   const { DEFAULT_PRICING_CONFIG, mapConfigToScalarColumns } = loadTsModule(
     "src/lib/validations/pricing.ts"
   );
@@ -303,11 +303,11 @@ test("calculateOrderPrice matches mapped shop config rates including stapling an
     urgent: true,
   });
 
-  // 10 pages * 2 copies * ₹2.00 (200p) = 4000p; staple = 500p * 2 = 1000p; urgent 25% of 5000p = 1250p
+  // 10 pages * 2 copies * ₹2.00 (200p) = 4000p; staple = 500p * 2 = 1000p; priority/urgent fee removed => 0p
   assert.equal(result.baseAmountPaise, 4000);
   assert.equal(result.bindingAmountPaise, 1000);
-  assert.equal(result.urgentFeeAmountPaise, 1250);
-  assert.equal(result.totalAmountPaise, 6250);
+  assert.equal(result.urgentFeeAmountPaise, 0);
+  assert.equal(result.totalAmountPaise, 5000);
 });
 
 test("GET /api/shops/[shopId] returns SettingsClient fields alongside public shop details", async () => {

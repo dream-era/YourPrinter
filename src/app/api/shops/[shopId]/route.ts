@@ -9,6 +9,7 @@ import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { requireShopOwner } from "@/lib/auth/require-shop-owner";
 import { evaluateShopEligibility } from "@/lib/shops/eligibility";
+import { hydrateShopServices, type PricingDbRow } from "@/lib/validations/pricing";
 
 export async function GET(_req: NextRequest, props: { params: Promise<{ shopId: string }> }) {
   const params = await props.params;
@@ -23,7 +24,7 @@ export async function GET(_req: NextRequest, props: { params: Promise<{ shopId: 
     supabase
       .from("shops")
       .select(
-        "id, name, slug, description, address, contact_email, contact_phone, latitude, longitude, logo_url, business_hours, status, created_at, crowd_threshold_medium, crowd_threshold_high, shop_payment_settings(status, razorpay_key_id), pricing(bw_rate_paise, color_rate_paise, spiral_binding_rate_paise, hardbound_rate_paise, lamination_rate_paise)"
+        "id, name, slug, description, address, contact_email, contact_phone, latitude, longitude, logo_url, business_hours, status, created_at, crowd_threshold_medium, crowd_threshold_high, shop_payment_settings(status, razorpay_key_id), pricing(bw_rate_paise, color_rate_paise, staple_rate_paise, spiral_binding_rate_paise, hardbound_rate_paise, lamination_rate_paise, urgent_fee_percent, config)"
       )
       .eq("id", params.shopId)
       .single(),
@@ -66,7 +67,7 @@ export async function GET(_req: NextRequest, props: { params: Promise<{ shopId: 
         .single(),
       supabase
         .from("pricing")
-        .select("bw_rate_paise, color_rate_paise, spiral_binding_rate_paise, hardbound_rate_paise, lamination_rate_paise")
+        .select("bw_rate_paise, color_rate_paise, staple_rate_paise, spiral_binding_rate_paise, hardbound_rate_paise, lamination_rate_paise, urgent_fee_percent, config")
         .eq("shop_id", params.shopId)
         .single(),
     ]);
@@ -92,14 +93,22 @@ export async function GET(_req: NextRequest, props: { params: Promise<{ shopId: 
     pricingConfigured: Boolean(pricing),
   });
 
+  const serviceConfig = pricing ? hydrateShopServices(pricing as PricingDbRow) : null;
   const services = [];
-  if (pricing) {
-    if (pricing.bw_rate_paise > 0) services.push("B&W");
-    if (pricing.color_rate_paise > 0) services.push("Color");
-    if (pricing.spiral_binding_rate_paise > 0 || pricing.hardbound_rate_paise > 0) services.push("Binding");
-    if (pricing.lamination_rate_paise > 0) services.push("Lamination");
+  if (serviceConfig) {
+    if (serviceConfig.standard.bw) services.push("B&W");
+    if (serviceConfig.standard.color) services.push("Color");
+    if (serviceConfig.standard.a3) services.push("A3");
+    if (
+      serviceConfig.binding.spiral.enabled ||
+      serviceConfig.binding.soft.enabled ||
+      serviceConfig.binding.hard.enabled
+    ) {
+      services.push("Binding");
+    }
+    if (serviceConfig.additional.lamination.enabled) services.push("Lamination");
+    if (serviceConfig.additional.passportPhoto.enabled) services.push("Passport Photo");
   } else {
-    // Default fallback services if pricing not set
     services.push("B&W", "Color");
   }
 
@@ -126,6 +135,7 @@ export async function GET(_req: NextRequest, props: { params: Promise<{ shopId: 
       business_hours: shop.business_hours || {},
       coverImages: shop.logo_url ? [shop.logo_url] : [],
       services,
+      serviceConfig,
       autoPrintEnabled: false,
       paymentReady: eligibility.paymentReady,
       paymentStatus: eligibility.paymentStatus,

@@ -1,463 +1,463 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { motion } from "framer-motion";
-import { 
-  ArrowLeft, FileText, CheckCircle2, Clock, 
-  CreditCard, Smartphone, ShieldCheck, Loader2, AlertCircle
+import {
+  ArrowLeft,
+  ArrowRight,
+  BookOpen,
+  Check,
+  FileText,
+  Layers,
+  Loader2,
+  Printer,
+  ShieldCheck,
+  Sparkles,
+  Store,
 } from "lucide-react";
 import { toast } from "sonner";
+import { formatBindingLabel } from "@/lib/validations/payment";
+import { getSpiralSwatch } from "@/lib/orders/spiral-swatches";
 import {
-  formatBindingLabel,
-  normalizeBinding,
-  normalizePaperSize,
-} from "@/lib/validations/payment";
+  buildPrintOptionsPayload,
+  parsePrintFlowParams,
+  serializePrintFlowParams,
+} from "@/lib/orders/print-options-params";
 
-interface ShopDetails {
-  id: string;
-  name: string;
-  queueStatus: string;
-  estimatedWaitMins: number;
-  paymentReady?: boolean;
-  paymentUnavailableReason?: string | null;
-}
-
-interface ServerPriceBreakdown {
-  baseAmountPaise: number;
-  bindingAmountPaise: number;
-  laminationAmountPaise: number;
-  urgentFeeAmountPaise: number;
-  totalAmountPaise: number;
-  pageCount: number;
-  effectivePages: number;
+interface PriceLineItem {
+  key: string;
+  label: string;
+  detail?: string;
+  quantity?: number;
+  amountPaise: number;
 }
 
 export default function ReviewClient() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  
-  // Extract query params for state
-  const shopId = searchParams.get("shopId") || "";
-  const documentId = searchParams.get("documentId") || "";
-  const file = searchParams.get("file") || "document.pdf";
-  const pages = parseInt(searchParams.get("pages") || "1", 10);
-  const copies = parseInt(searchParams.get("copies") || "1", 10);
-  const colorMode = (searchParams.get("colorMode") === "color" ? "color" : "bw") as "bw" | "color";
-  const duplex = searchParams.get("duplex") === "true";
-  const paperSize = normalizePaperSize(searchParams.get("paperSize"));
-  const paperQuality = (searchParams.get("paperQuality") === "Premium" || searchParams.get("paperQuality") === "Glossy"
-    ? searchParams.get("paperQuality")
-    : "Standard") as "Standard" | "Premium" | "Glossy";
-  const orientation = (searchParams.get("orientation") === "landscape" ? "landscape" : "portrait") as "portrait" | "landscape";
-  const binding = normalizeBinding(searchParams.get("binding"));
-  const lamination = searchParams.get("lamination") === "true";
-  const urgent = searchParams.get("urgent") === "true";
-  const highQuality = searchParams.get("highQuality") === "true";
-  const autoBothSides = searchParams.get("autoBothSides") === "true";
-  const pageNumbering = searchParams.get("pageNumbering") === "true";
-  const specialInstructions = searchParams.get("specialInstructions") || "";
-  const pageRangeStart = searchParams.get("pageRangeStart")
-    ? parseInt(searchParams.get("pageRangeStart")!, 10)
-    : undefined;
-  const pageRangeEnd = searchParams.get("pageRangeEnd")
-    ? parseInt(searchParams.get("pageRangeEnd")!, 10)
-    : undefined;
 
-  const [shop, setShop] = useState<ShopDetails | null>(null);
-  const [loadingShop, setLoadingShop] = useState(true);
-  const [priceBreakdown, setPriceBreakdown] = useState<ServerPriceBreakdown | null>(null);
-  const [loadingPrice, setLoadingPrice] = useState(true);
+  const flow = useMemo(
+    () => parsePrintFlowParams(new URLSearchParams(searchParams.toString())),
+    [searchParams]
+  );
+
+  const [isLoadingPrice, setIsLoadingPrice] = useState(true);
   const [priceError, setPriceError] = useState<string | null>(null);
-  const [paymentMethod, setPaymentMethod] = useState<"upi" | "card">("upi");
-  const [processing, setProcessing] = useState(false);
+  const [serverPages, setServerPages] = useState<number>(flow.pages);
+  const [effectivePages, setEffectivePages] = useState<number>(flow.pages);
+  const [totalAmountPaise, setTotalAmountPaise] = useState<number | null>(null);
+  const [lineItems, setLineItems] = useState<PriceLineItem[]>([]);
+  const [shopBlockReason, setShopBlockReason] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!shopId || !documentId) {
-      toast.error("Missing shop or document selection. Redirecting...");
-      router.push(shopId ? `/customer/upload?shopId=${shopId}` : "/customer/shops");
+    if (!flow.shopId || !flow.documentId) {
+      toast.error("Missing shop or document. Please upload your file again.");
+      router.replace(flow.shopId ? `/customer/upload?shopId=${flow.shopId}` : "/customer/shops");
       return;
     }
 
     let active = true;
-
-    const fetchShopAndPrice = async () => {
-      setLoadingShop(true);
-      setLoadingPrice(true);
+    const loadSummary = async () => {
+      setIsLoadingPrice(true);
       setPriceError(null);
       try {
-        const [shopRes, priceRes] = await Promise.all([
-          fetch(`/api/shops/${shopId}`),
+        const [priceRes, shopRes] = await Promise.all([
           fetch("/api/pricing/calculate", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              shopId,
-              documentId,
-              printOptions: {
-                color: colorMode,
-                sides: duplex ? "double" : "single",
-                copies,
-                paperSize,
-                paperQuality,
-                orientation,
-                binding,
-                lamination,
-                urgent,
-                highQuality,
-                autoBothSides,
-                pageNumbering,
-                ...(specialInstructions.trim() ? { specialInstructions: specialInstructions.trim() } : {}),
-                ...(pageRangeStart ? { pageRangeStart } : {}),
-                ...(pageRangeEnd ? { pageRangeEnd } : {}),
-              },
+              shopId: flow.shopId,
+              documentId: flow.documentId,
+              printOptions: buildPrintOptionsPayload(flow),
             }),
           }),
+          fetch(`/api/shops/${flow.shopId}`, { cache: "no-store" }),
         ]);
 
-        if (!shopRes.ok) throw new Error("Shop not found");
-        const shopData = await shopRes.json();
-        if (active) setShop(shopData);
-
         const priceData = await priceRes.json().catch(() => ({}));
+        const shopData = shopRes.ok ? await shopRes.json().catch(() => ({})) : null;
+        if (!active) return;
+
+        if (shopData && shopData.orderReady === false) {
+          setShopBlockReason(
+            shopData.paymentUnavailableReason ||
+              "This shop is not currently accepting online orders."
+          );
+        } else {
+          setShopBlockReason(null);
+        }
+
         if (!priceRes.ok) {
-          if (active) setPriceError(priceData.error || "Failed to calculate price");
-        } else if (active) {
-          setPriceBreakdown(priceData);
+          setPriceError(priceData.error || "Unable to verify order price from server.");
+          setTotalAmountPaise(null);
+        } else {
+          setTotalAmountPaise(priceData.totalAmountPaise ?? 0);
+          setServerPages(priceData.pageCount ?? flow.pages);
+          setEffectivePages(priceData.effectivePages ?? priceData.pageCount ?? flow.pages);
+          setLineItems(Array.isArray(priceData.lineItems) ? priceData.lineItems : []);
         }
       } catch {
-        if (active) {
-          toast.error("Failed to load order review details.");
-          setPriceError("Could not verify shop or price.");
-        }
+        if (active) setPriceError("Failed to verify order breakdown.");
       } finally {
-        if (active) {
-          setLoadingShop(false);
-          setLoadingPrice(false);
-        }
+        if (active) setIsLoadingPrice(false);
       }
     };
 
-    fetchShopAndPrice();
+    loadSummary();
     return () => {
       active = false;
     };
-  }, [
-    shopId,
-    documentId,
-    colorMode,
-    duplex,
-    copies,
-    paperSize,
-    paperQuality,
-    orientation,
-    binding,
-    lamination,
-    urgent,
-    highQuality,
-    autoBothSides,
-    pageNumbering,
-    specialInstructions,
-    pageRangeStart,
-    pageRangeEnd,
-    router,
-  ]);
+  }, [flow, router]);
 
-  const totalRupees = priceBreakdown ? priceBreakdown.totalAmountPaise / 100 : 0;
-  const baseRupees = priceBreakdown ? priceBreakdown.baseAmountPaise / 100 : 0;
-  const bindingRupees = priceBreakdown ? priceBreakdown.bindingAmountPaise / 100 : 0;
-  const laminationRupees = priceBreakdown ? priceBreakdown.laminationAmountPaise / 100 : 0;
-  const urgentRupees = priceBreakdown ? priceBreakdown.urgentFeeAmountPaise / 100 : 0;
-  const displayPages = priceBreakdown?.pageCount ?? pages;
+  const handleEditOptions = () => {
+    const params = new URLSearchParams({
+      shopId: flow.shopId,
+      shopName: flow.shopName,
+      documentId: flow.documentId,
+      file: flow.fileName,
+      pages: String(serverPages),
+    });
+    if (flow.passportPhotoOnly) {
+      params.set("mode", "passport_only");
+    }
+    router.push(`/customer/options?${params.toString()}`);
+  };
 
-  const handleProceedToPay = async () => {
-    if (!shopId || !documentId || !priceBreakdown) return;
-    if (shop && !shop.paymentReady) {
-      toast.error("This shop cannot accept payments yet.");
+  const handleProceedToPayment = () => {
+    if (shopBlockReason) {
+      toast.error(shopBlockReason);
       return;
     }
-    setProcessing(true);
-    try {
-      const url = new URLSearchParams({
-        shopId,
-        documentId,
-        file,
-        pages: displayPages.toString(),
-        colorMode,
-        copies: copies.toString(),
-        duplex: duplex.toString(),
-        paperSize,
-        paperQuality,
-        orientation,
-        binding,
-        lamination: lamination.toString(),
-        urgent: urgent.toString(),
-        highQuality: highQuality.toString(),
-        autoBothSides: autoBothSides.toString(),
-        pageNumbering: pageNumbering.toString(),
-      });
-      if (specialInstructions.trim()) url.set("specialInstructions", specialInstructions.trim());
-      if (pageRangeStart) url.set("pageRangeStart", pageRangeStart.toString());
-      if (pageRangeEnd) url.set("pageRangeEnd", pageRangeEnd.toString());
-
-      router.push(`/customer/payment?${url.toString()}`);
-    } catch (e: any) {
-      toast.error(e.message || "An error occurred during checkout.");
-      setProcessing(false);
+    if (priceError || totalAmountPaise === null) {
+      toast.error(priceError || "Price verification is still loading.");
+      return;
     }
+    const params = serializePrintFlowParams({
+      ...flow,
+      pages: serverPages,
+    });
+    router.push(`/customer/payment?${params.toString()}`);
   };
 
-  const getQueueColor = (status: string) => {
-    if (status?.toLowerCase() === "busy") return "bg-rose-100 text-rose-600";
-    if (status?.toLowerCase() === "moderate") return "bg-orange-100 text-orange-600";
-    return "bg-emerald-100 text-emerald-600";
-  };
+  const totalRupees = totalAmountPaise !== null ? (totalAmountPaise / 100).toFixed(2) : "0.00";
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] pb-[120px] font-sans">
-      
-      {/* Header */}
-      <header className="bg-white px-4 pt-6 pb-4 flex items-center shadow-sm sticky top-0 z-40 max-w-3xl mx-auto w-full">
-        <button 
-          onClick={() => router.back()} 
-          className="w-10 h-10 flex items-center justify-center rounded-full hover:bg-slate-100 transition -ml-2"
-        >
-          <ArrowLeft className="w-6 h-6 text-slate-800" />
-        </button>
-        <h1 className="text-xl font-bold text-slate-900 ml-2">Review & Pay</h1>
+    <div className="min-h-screen bg-[#E9F0FF]/45 pb-36 font-sans text-[#111827]">
+      {/* Top Bar */}
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-[#E5EAF5] px-4 py-3">
+        <div className="max-w-2xl mx-auto">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={handleEditOptions}
+                className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center transition-colors shrink-0"
+                aria-label="Back to options"
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+              <div className="min-w-0">
+                <h1 className="text-[18px] font-black tracking-tight text-[#111827]">
+                  Review &amp; Pay
+                </h1>
+                <p className="text-[12px] text-slate-500 font-semibold truncate">
+                  Verify options and itemized price
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleEditOptions}
+              className="text-[13px] font-bold text-[#2A5BE9] hover:underline shrink-0"
+            >
+              Edit Options
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 mt-3 px-2 py-2 bg-[#E9F0FF]/55 rounded-xl text-[12px] font-bold">
+            <span className="flex items-center gap-1.5 text-emerald-700">
+              <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-[11px] flex items-center justify-center">
+                <Check className="w-3 h-3" />
+              </span>
+              Upload
+            </span>
+            <span className="h-[2px] flex-1 bg-emerald-500/40 rounded-full" />
+            <span className="flex items-center gap-1.5 text-emerald-700">
+              <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-[11px] flex items-center justify-center">
+                <Check className="w-3 h-3" />
+              </span>
+              Options
+            </span>
+            <span className="h-[2px] flex-1 bg-[#2A5BE9]/40 rounded-full" />
+            <span className="flex items-center gap-1.5 text-[#2A5BE9]">
+              <span className="w-5 h-5 rounded-full bg-[#2A5BE9] text-white text-[11px] flex items-center justify-center">
+                3
+              </span>
+              Review
+            </span>
+          </div>
+        </div>
       </header>
 
-      <div className="max-w-3xl mx-auto w-full">
-      {/* Stepper */}
-      <div className="bg-white px-6 pb-6 pt-2 rounded-b-3xl shadow-sm mb-6 flex justify-between items-center relative">
-        <div className="absolute top-1/2 left-10 right-10 h-[2px] bg-slate-100 -z-10 -translate-y-1/2"></div>
-        
-        <div className="flex flex-col items-center gap-2 bg-white px-2">
-          <div className="w-8 h-8 rounded-full bg-blue-50 text-blue-600 font-bold flex items-center justify-center border-2 border-white shadow-sm text-sm">
-            <CheckCircle2 className="w-5 h-5" />
+      <main className="max-w-2xl mx-auto px-4 pt-4 space-y-4">
+        {shopBlockReason && (
+          <div className="bg-red-50 border border-red-200 rounded-2xl p-4 text-[13px] font-semibold text-red-700">
+            {shopBlockReason}
           </div>
-          <span className="text-xs font-semibold text-slate-500">Upload</span>
-        </div>
-        
-        <div className="flex flex-col items-center gap-2 bg-white px-2">
-          <div className="w-8 h-8 rounded-full bg-blue-50 text-blue-600 font-bold flex items-center justify-center border-2 border-white shadow-sm text-sm">
-            <CheckCircle2 className="w-5 h-5" />
-          </div>
-          <span className="text-xs font-semibold text-slate-500">Options</span>
-        </div>
-        
-        <div className="flex flex-col items-center gap-2 bg-white px-2">
-          <div className="w-8 h-8 rounded-full bg-blue-600 text-white font-bold flex items-center justify-center border-2 border-white shadow-sm text-sm">
-            3
-          </div>
-          <span className="text-xs font-bold text-blue-600">Review</span>
-        </div>
-      </div>
-
-      <div className="px-5 space-y-6">
-        
-        {/* Order Summary */}
-        <section>
-          <h2 className="text-[15px] font-bold text-slate-900 mb-3 ml-1">Order Summary</h2>
-          <div className="bg-white rounded-2xl p-4 shadow-sm border border-slate-100">
-            <div className="flex gap-4 items-center pb-4 border-b border-slate-100">
-              <div className="w-12 h-12 rounded-xl bg-blue-50 flex items-center justify-center shrink-0">
-                <FileText className="w-6 h-6 text-blue-600" />
-              </div>
-              <div className="overflow-hidden">
-                <h3 className="font-bold text-slate-900 truncate text-[15px]">{file}</h3>
-                <p className="text-sm text-slate-500 mt-0.5">{shop?.name || "Loading shop..."}</p>
-              </div>
-            </div>
-            
-            <div className="pt-4 grid grid-cols-2 gap-y-4 gap-x-2">
-              <div>
-                <span className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Pages</span>
-                <span className="font-semibold text-slate-800">{displayPages} <span className="text-slate-400 text-sm font-normal">× {copies}</span></span>
-              </div>
-              <div>
-                <span className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Color Mode</span>
-                <span className="font-semibold text-slate-800">{colorMode === "bw" ? "B&W" : "Color"}</span>
-              </div>
-              <div>
-                <span className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Sides</span>
-                <span className="font-semibold text-slate-800">{duplex ? "Double-sided" : "Single-sided"}</span>
-              </div>
-              <div>
-                <span className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Paper</span>
-                <span className="font-semibold text-slate-800 uppercase">{paperSize} • {paperQuality}</span>
-              </div>
-              <div>
-                <span className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Orientation</span>
-                <span className="font-semibold text-slate-800 capitalize">{orientation}</span>
-              </div>
-              <div>
-                <span className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Binding</span>
-                <span className="font-semibold text-slate-800">{formatBindingLabel(binding)}</span>
-              </div>
-              {lamination && (
-                <div>
-                  <span className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">Cover / Lamination</span>
-                  <span className="font-semibold text-slate-800">Included</span>
-                </div>
-              )}
-            </div>
-          </div>
-        </section>
-
-        {/* Estimated Ready Time */}
-        {!loadingShop && shop && (
-          <motion.div 
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            className="bg-blue-50/50 rounded-2xl p-4 border border-blue-100 flex items-start gap-3"
-          >
-            <div className="mt-0.5 shrink-0">
-              <Clock className="w-5 h-5 text-blue-600" />
-            </div>
-            <div>
-              <h3 className="font-bold text-slate-900 text-[15px]">Estimated Ready Time</h3>
-              <p className="text-sm text-slate-600 mt-1 leading-snug">
-                Ready in approximately <strong className="text-slate-800">{shop.estimatedWaitMins + Math.ceil(pages/10)} mins</strong> after payment based on current queue.
-              </p>
-              <div className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold bg-white shadow-sm">
-                <span className={`w-1.5 h-1.5 rounded-full ${getQueueColor(shop.queueStatus).split(' ')[0]}`}></span>
-                <span className="text-slate-700">{shop.queueStatus} Queue</span>
-              </div>
-            </div>
-          </motion.div>
         )}
 
-        {/* Payment Methods */}
-        <section>
-          <h2 className="text-[15px] font-bold text-slate-900 mb-3 ml-1">Payment Method</h2>
-          <div className="grid grid-cols-2 gap-3">
-            <button 
-              onClick={() => setPaymentMethod("upi")}
-              className={`p-4 rounded-2xl border-2 transition-all flex flex-col items-center gap-2 ${
-                paymentMethod === "upi" 
-                  ? "border-blue-600 bg-blue-50/50 shadow-sm" 
-                  : "border-slate-100 bg-white hover:border-slate-200"
-              }`}
-            >
-              <div className={`w-10 h-10 rounded-full flex items-center justify-center ${paymentMethod === "upi" ? "bg-blue-100 text-blue-600" : "bg-slate-50 text-slate-500"}`}>
-                <Smartphone className="w-5 h-5" />
-              </div>
-              <span className={`font-semibold text-sm ${paymentMethod === "upi" ? "text-blue-900" : "text-slate-600"}`}>UPI (GPay, PhonePe)</span>
-              {paymentMethod === "upi" && (
-                <div className="absolute top-3 right-3">
-                  <CheckCircle2 className="w-4 h-4 text-blue-600" />
-                </div>
-              )}
-            </button>
-
-            <button 
-              onClick={() => setPaymentMethod("card")}
-              className={`p-4 rounded-2xl border-2 transition-all flex flex-col items-center gap-2 relative ${
-                paymentMethod === "card" 
-                  ? "border-blue-600 bg-blue-50/50 shadow-sm" 
-                  : "border-slate-100 bg-white hover:border-slate-200"
-              }`}
-            >
-              <div className={`w-10 h-10 rounded-full flex items-center justify-center ${paymentMethod === "card" ? "bg-blue-100 text-blue-600" : "bg-slate-50 text-slate-500"}`}>
-                <CreditCard className="w-5 h-5" />
-              </div>
-              <span className={`font-semibold text-sm ${paymentMethod === "card" ? "text-blue-900" : "text-slate-600"}`}>Debit / Credit Card</span>
-              {paymentMethod === "card" && (
-                <div className="absolute top-3 right-3">
-                  <CheckCircle2 className="w-4 h-4 text-blue-600" />
-                </div>
-              )}
-            </button>
+        {/* Shop + Document Card */}
+        <section className="bg-white rounded-[18px] border border-[#E5EAF5] p-4 space-y-3 shadow-2xs">
+          <div className="flex items-center gap-3 pb-3 border-b border-slate-100">
+            <div className="w-10 h-10 rounded-xl bg-[#E9F0FF] text-[#2A5BE9] flex items-center justify-center shrink-0">
+              <Store className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+                Selected Shop
+              </p>
+              <p className="text-[15px] font-extrabold text-[#111827] truncate">{flow.shopName}</p>
+            </div>
           </div>
-          
-          <div className="mt-3 flex items-center justify-center gap-1.5 text-xs font-semibold text-slate-400">
-            <ShieldCheck className="w-3.5 h-3.5" />
-            100% Secure Payments via Razorpay
+
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center shrink-0">
+              <FileText className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-[14px] font-bold text-[#111827] truncate">{flow.fileName}</p>
+              <p className="text-[12px] text-slate-500">
+                {flow.passportPhotoOnly ? (
+                  <>
+                    Passport Photo Only &middot; {flow.passportPhotoSize || "35 × 45 mm"} &middot;{" "}
+                    {flow.passportPhotoFinish || "Glossy"}
+                  </>
+                ) : (
+                  <>
+                    {effectivePages} {effectivePages === 1 ? "page" : "pages"} to print
+                    {flow.pageRangeText ? ` (Range: ${flow.pageRangeText})` : ""} &middot;{" "}
+                    {flow.copies} {flow.copies === 1 ? "copy" : "copies"}
+                  </>
+                )}
+              </p>
+            </div>
           </div>
         </section>
 
-        {/* Price Breakdown */}
-        <section className="bg-white rounded-2xl p-5 shadow-sm border border-slate-100 mb-8">
-          <h2 className="text-[15px] font-bold text-slate-900 mb-4">Price Breakdown</h2>
-          
-          {loadingPrice ? (
-            <div className="flex items-center justify-center py-6 gap-2 text-slate-500 text-sm">
-              <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
-              <span>Calculating verified shop pricing...</span>
+        {/* Grouped Configuration Summary */}
+        <section className="bg-white rounded-[18px] border border-[#E5EAF5] p-4 space-y-4 shadow-2xs">
+          {/* Basic Printing (hidden for passport-photo-only orders) */}
+          {!flow.passportPhotoOnly && (
+            <div>
+              <div className="flex items-center gap-2 text-[12px] font-extrabold uppercase tracking-wider text-[#2A5BE9] mb-2.5">
+                <Printer className="w-4 h-4" />
+                Order Summary
+              </div>
+              <div className="grid grid-cols-2 gap-y-2.5 gap-x-4 text-[13px]">
+                <div>
+                  <span className="text-slate-500">Print Type:</span>{" "}
+                  <strong className="text-[#111827]">
+                    {flow.passportPhoto ? "Document + Passport Photo" : "Document Printing"}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-500">Paper Size:</span>{" "}
+                  <strong className="text-[#111827]">{flow.paperSize}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-500">Paper Thickness:</span>{" "}
+                  <strong className="text-[#111827]">{flow.paperThickness}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-500">Number of Copies:</span>{" "}
+                  <strong className="text-[#111827]">{flow.copies}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-500">Colour Mode:</span>{" "}
+                  <strong className="text-[#111827]">
+                    {flow.colorMode === "color" ? "Color" : "Black & White"}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-500">Sides:</span>{" "}
+                  <strong className="text-[#111827]">
+                    {flow.duplex ? "Double Sided" : "Single Sided"}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-500">Orientation:</span>{" "}
+                  <strong className="text-[#111827] capitalize">{flow.orientation}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-500">Spiral Binding:</span>{" "}
+                  <strong className="text-[#111827]">
+                    {flow.binding === "spiral" ? "Yes" : "No"}
+                  </strong>
+                </div>
+                {flow.binding === "spiral" && (
+                  <div className="col-span-2 flex items-center gap-2">
+                    <span className="text-slate-500">Spiral Colour:</span>
+                    <span
+                      className={`inline-block w-3.5 h-3.5 rounded-full border ${
+                        getSpiralSwatch(flow.spiralColor)?.swatchClass || "bg-slate-900 border-slate-900"
+                      }`}
+                      style={getSpiralSwatch(flow.spiralColor)?.style}
+                    />
+                    <strong className="text-[#111827]">{flow.spiralColor || "Black"}</strong>
+                  </div>
+                )}
+              </div>
             </div>
-          ) : priceError || !priceBreakdown ? (
-            <div className="flex items-center gap-2 text-sm font-medium text-red-600 bg-red-50 border border-red-200 rounded-xl p-3">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{priceError || "Unable to load price breakdown."}</span>
+          )}
+
+          {flow.passportPhotoOnly && (
+            <div>
+              <div className="flex items-center gap-2 text-[12px] font-extrabold uppercase tracking-wider text-[#2A5BE9] mb-2">
+                <Printer className="w-4 h-4" />
+                Order Summary
+              </div>
+              <p className="text-[13px]">
+                <span className="text-slate-500">Print Type:</span>{" "}
+                <strong className="text-[#111827]">Passport Photo Only</strong>
+              </p>
+            </div>
+          )}
+
+          {/* Binding & Finishing */}
+          {flow.binding !== "none" && (
+            <div className="pt-3 border-t border-slate-100">
+              <div className="flex items-center gap-2 text-[12px] font-extrabold uppercase tracking-wider text-[#2A5BE9] mb-1.5">
+                <BookOpen className="w-4 h-4" />
+                Binding &amp; Finishing
+              </div>
+              <p className="text-[13px] font-bold text-[#111827]">
+                {formatBindingLabel(flow.binding)}
+                {flow.binding === "spiral" && flow.spiralColor ? ` — ${flow.spiralColor}` : ""}
+                {flow.bindingSubtype ? ` (${flow.bindingSubtype})` : ""} &times; {flow.bindingQuantity}
+              </p>
+            </div>
+          )}
+
+          {/* Additional Services */}
+          {(flow.lamination || flow.passportPhoto || flow.transparentCover || flow.pageNumbering) && (
+            <div className="pt-3 border-t border-slate-100 space-y-1.5">
+              <div className="flex items-center gap-2 text-[12px] font-extrabold uppercase tracking-wider text-[#2A5BE9]">
+                <Layers className="w-4 h-4" />
+                Additional Services
+              </div>
+              <ul className="text-[13px] space-y-1 font-semibold text-[#111827]">
+                {flow.lamination && (
+                  <li>
+                    Lamination ({flow.laminationSize}) &times; {flow.laminationQuantity} sheets
+                  </li>
+                )}
+                {flow.passportPhoto && (
+                  <li>
+                    Passport-size Photo ({flow.passportPhotoPackageLabel || "Pack"}) &times;{" "}
+                    {flow.passportPhotoQuantity}
+                    {flow.passportPhotoFileName ? ` (${flow.passportPhotoFileName})` : ""}
+                  </li>
+                )}
+                {flow.transparentCover && (
+                  <li>Transparent Cover &times; {flow.transparentCoverQuantity}</li>
+                )}
+                {flow.pageNumbering && <li>Page Numbering Enabled</li>}
+              </ul>
+            </div>
+          )}
+
+          {/* Extras */}
+          {(flow.highQuality || flow.autoBothSides || flow.specialInstructions.trim()) && (
+            <div className="pt-3 border-t border-slate-100 space-y-1.5">
+              <div className="flex items-center gap-2 text-[12px] font-extrabold uppercase tracking-wider text-[#2A5BE9]">
+                <Sparkles className="w-4 h-4" />
+                Extras &amp; Notes
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {flow.highQuality && (
+                  <span className="px-2.5 py-1 rounded-lg bg-[#E9F0FF] text-[#2A5BE9] text-[12px] font-bold">
+                    High Quality
+                  </span>
+                )}
+                {flow.autoBothSides && (
+                  <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-[12px] font-bold">
+                    Auto Both Sides
+                  </span>
+                )}
+              </div>
+              {flow.specialInstructions.trim() && (
+                <p className="text-[12px] text-slate-600 bg-slate-50 p-2.5 rounded-xl border border-slate-100">
+                  &ldquo;{flow.specialInstructions.trim()}&rdquo;
+                </p>
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* Server-Calculated Itemized Breakdown */}
+        <section className="bg-white rounded-[18px] border border-[#E5EAF5] p-4 shadow-2xs space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-[14px] font-black text-[#111827]">Itemized Price Breakdown</h2>
+            <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-full flex items-center gap-1">
+              <ShieldCheck className="w-3.5 h-3.5" />
+              Server Verified
+            </span>
+          </div>
+
+          {isLoadingPrice ? (
+            <div className="py-6 flex items-center justify-center gap-2 text-sm font-bold text-slate-500">
+              <Loader2 className="w-4 h-4 animate-spin text-[#2A5BE9]" />
+              Calculating exact shop total...
+            </div>
+          ) : priceError ? (
+            <div className="p-3 rounded-xl bg-red-50 text-red-700 text-[13px] font-semibold">
+              {priceError}
             </div>
           ) : (
-            <>
-              <div className="space-y-3 text-sm">
-                <div className="flex justify-between text-slate-600">
-                  <span>Printing ({displayPages} pages × {copies})</span>
-                  <span className="font-semibold text-slate-800">₹{baseRupees.toFixed(2)}</span>
+            <div className="space-y-2.5 text-[13px]">
+              {lineItems.map((item) => (
+                <div key={item.key} className="flex items-start justify-between gap-4">
+                  <div className="min-w-0">
+                    <p className="font-bold text-[#111827]">{item.label}</p>
+                    {item.detail && <p className="text-[12px] text-slate-500">{item.detail}</p>}
+                  </div>
+                  <span className="font-bold text-[#111827] shrink-0">
+                    ₹{(item.amountPaise / 100).toFixed(2)}
+                  </span>
                 </div>
-                
-                {bindingRupees > 0 && (
-                  <div className="flex justify-between text-slate-600">
-                    <span>Binding ({formatBindingLabel(binding)})</span>
-                    <span className="font-semibold text-slate-800">₹{bindingRupees.toFixed(2)}</span>
-                  </div>
-                )}
-                
-                {laminationRupees > 0 && (
-                  <div className="flex justify-between text-slate-600">
-                    <span>Lamination / Transparent Cover</span>
-                    <span className="font-semibold text-slate-800">₹{laminationRupees.toFixed(2)}</span>
-                  </div>
-                )}
-                
-                {urgentRupees > 0 && (
-                  <div className="flex justify-between text-slate-600">
-                    <span>Priority Fee</span>
-                    <span className="font-semibold text-slate-800">₹{urgentRupees.toFixed(2)}</span>
-                  </div>
-                )}
-              </div>
-              
-              <div className="mt-4 pt-4 border-t border-slate-100 flex justify-between items-center">
-                <span className="font-bold text-slate-900">Total Amount</span>
-                <span className="text-xl font-black text-blue-600">₹{totalRupees.toFixed(2)}</span>
-              </div>
-            </>
-          )}
-        </section>
+              ))}
 
-      </div>
-      </div>
-
-      {/* Sticky Bottom Primary Action */}
-      <div className="fixed bottom-0 left-0 lg:left-[256px] right-0 p-4 bg-white/95 backdrop-blur-md border-t border-slate-100 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-[0_-10px_40px_rgba(0,0,0,0.05)] z-40">
-        <div className="max-w-3xl mx-auto">
-          {shop && !shop.paymentReady && (
-            <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{shop.paymentUnavailableReason || "This shop has not finished payment setup and cannot accept orders yet."}</span>
+              <div className="pt-3 border-t border-slate-100 flex items-center justify-between">
+                <span className="text-[15px] font-black text-[#111827]">Grand Total</span>
+                <span className="text-[20px] font-black text-[#2A5BE9]">₹{totalRupees}</span>
+              </div>
             </div>
           )}
-          <motion.button 
-            whileTap={{ scale: 0.98 }}
-            onClick={handleProceedToPay}
-            disabled={processing || loadingShop || loadingPrice || !priceBreakdown || !!priceError || (shop ? !shop.paymentReady : false)}
-            className="w-full min-h-[48px] bg-[#2A5BE9] disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-bold text-base sm:text-lg py-3.5 rounded-[20px] shadow-xl hover:bg-[#1f4cd9] transition-colors flex items-center justify-center gap-2"
-          >
-            {processing ? (
-              <>Processing...</>
-            ) : loadingPrice ? (
-              <>Loading price...</>
-            ) : (
-              <>Proceed to Pay ₹{totalRupees.toFixed(2)}</>
-            )}
-          </motion.button>
-        </div>
-      </div>
+        </section>
+      </main>
 
+      {/* Sticky Footer */}
+      <footer className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-[#E5EAF5] px-4 py-3.5 shadow-[0_-8px_24px_rgba(17,24,39,0.06)]">
+        <div className="max-w-2xl mx-auto flex items-center justify-between gap-4">
+          <div>
+            <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+              Amount to Pay
+            </p>
+            <p className="text-[22px] font-black text-[#111827]">
+              {isLoadingPrice ? "Calculating..." : `₹${totalRupees}`}
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={isLoadingPrice || Boolean(priceError) || Boolean(shopBlockReason) || totalAmountPaise === null}
+            onClick={handleProceedToPayment}
+            className="min-h-[48px] px-6 rounded-xl bg-[#2A5BE9] hover:bg-[#1E4AD1] disabled:bg-slate-200 disabled:text-slate-400 text-white font-bold text-[15px] flex items-center gap-2 shadow-md shadow-[#2A5BE9]/20 shrink-0"
+          >
+            Proceed to Payment
+            <ArrowRight className="w-4 h-4 stroke-[2.5]" />
+          </button>
+        </div>
+      </footer>
     </div>
   );
 }

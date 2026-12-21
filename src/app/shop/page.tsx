@@ -161,7 +161,8 @@ export default async function BusinessOverviewPage() {
 
         <section className="lg:col-span-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-3">
           {[
-            { href: "/shop/pricing", title: "Pricing & Services", desc: "Update page rates, binding, and rules", icon: IndianRupee, show: true },
+            { href: "/shop/settings/services", title: "Printing Services", desc: "Toggle supported services, binding & add-ons", icon: IndianRupee, show: true },
+            { href: "/shop/pricing", title: "Pricing & Matrix", desc: "Update page rates, binding, and rules", icon: IndianRupee, show: true },
             { href: "/shop/staff", title: "Staff Management", desc: "Invite counter staff and manage PINs", icon: Users, show: isOwner },
             { href: "/shop/reports", title: "Reports & Analytics", desc: "View revenue trends and peak hours", icon: BarChart3, show: true },
             { href: "/shop/settings", title: "Shop Settings", desc: "Edit shop hours, address, and contact", icon: Settings, show: true },

@@ -570,10 +570,10 @@ test("Phase 1-5 E2E happy path: upload -> server price -> order -> payment verif
   const priceJson = await priceRes.json();
   // 10 pages double = 5 sheets * 2 copies * 500p = 5000p
   // spiral = 3000p * 2 = 6000p; lamination = 1000p * 10 * 2 = 20000p
-  // urgent 20% of 31000p = 6200p => total 37200p
-  assert.equal(priceJson.totalAmountPaise, 37200);
+  // priority/urgent fee removed => total 31000p
+  assert.equal(priceJson.totalAmountPaise, 31000);
 
-  // 4. Student A creates order (client sends bogus amountPaise = 1; server computes 37200)
+  // 4. Student A creates order (client sends bogus amountPaise = 1; server computes 31000)
   const clientRequestId = "req-idempotent-1";
   const createOrderRes = await h.routes.orders.POST(
     makeJsonReq("http://localhost/api/orders", "POST", {
@@ -586,7 +586,7 @@ test("Phase 1-5 E2E happy path: upload -> server price -> order -> payment verif
   );
   assert.equal(createOrderRes.status, 200);
   const orderJson = await createOrderRes.json();
-  assert.equal(orderJson.amountPaise, 37200);
+  assert.equal(orderJson.amountPaise, 31000);
   assert.equal(orderJson.razorpayKeyId, "rzp_test_shopA_key");
 
   // Order starts in pending_payment and is NOT in Shop A's active queue yet

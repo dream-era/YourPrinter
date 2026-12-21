@@ -3,7 +3,7 @@
 import React, { useState, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
-import { ArrowLeft, CloudUpload, FileText, MoreHorizontal, Folder, CheckCircle2, AlertCircle, RefreshCw } from "lucide-react";
+import { ArrowLeft, Camera, CloudUpload, FileText, MoreHorizontal, Folder, CheckCircle2, AlertCircle, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import {
   validatePDFFile,
@@ -218,6 +218,8 @@ export default function UploadClient() {
   const [uploadedToB2, setUploadedToB2] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [shopUnavailableReason, setShopUnavailableReason] = useState<string | null>(null);
+  const [supportsPassportPhoto, setSupportsPassportPhoto] = useState<boolean>(false);
+  const [resolvedShopName, setResolvedShopName] = useState<string>("");
 
   // Verify upfront that the selected shop is active, payment-verified, and has pricing configured
   React.useEffect(() => {
@@ -230,6 +232,8 @@ export default function UploadClient() {
       })
       .then((data) => {
         if (!mounted) return;
+        if (data.name) setResolvedShopName(data.name);
+        setSupportsPassportPhoto(Boolean(data.serviceConfig?.additional?.passportPhoto?.enabled));
         const ready =
           data.orderReady !== undefined
             ? Boolean(data.orderReady)
@@ -572,6 +576,37 @@ export default function UploadClient() {
               Select File
             </button>
           </div>
+
+          {supportsPassportPhoto && !shopUnavailableReason && (
+            <div className="mb-6 rounded-2xl border border-[#A5B4DE]/60 bg-[#E9F0FF]/55 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-white text-[#2A5BE9] flex items-center justify-center shrink-0 shadow-2xs">
+                  <Camera className="w-5 h-5" />
+                </div>
+                <div>
+                  <p className="text-sm font-extrabold text-slate-900">
+                    Ordering Passport Photos only?
+                  </p>
+                  <p className="text-xs text-slate-600">
+                    Skip document upload and go straight to passport photo sizes, finishes, and photo upload.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  router.push(
+                    `/customer/options?shopId=${shopId}&shopName=${encodeURIComponent(
+                      resolvedShopName || "Print Shop"
+                    )}&mode=passport_only`
+                  )
+                }
+                className="min-h-[42px] px-4 rounded-xl bg-[#2A5BE9] hover:bg-[#1E4AD1] text-white font-bold text-xs shrink-0 transition-colors"
+              >
+                Order Passport Photos
+              </button>
+            </div>
+          )}
 
           {/* Upload Progress / Status */}
           <AnimatePresence mode="wait">

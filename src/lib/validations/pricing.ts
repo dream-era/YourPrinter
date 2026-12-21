@@ -51,6 +51,127 @@ const printTierSchema = z
   })
   .strict();
 
+export const softHardBindingTypesSchema = z
+  .array(z.string().trim().min(1).max(60))
+  .max(10)
+  .default([]);
+
+export const passportPackageSchema = z
+  .object({
+    label: z.string().trim().min(1, "Package label is required").max(60),
+    count: z.number().int().min(1).max(200),
+    price: moneyStringSchema,
+  })
+  .strict();
+
+export const shopServicesSchema = z
+  .object({
+    standard: z
+      .object({
+        bw: z.boolean().default(true),
+        color: z.boolean().default(true),
+        singleSide: z.boolean().default(true),
+        doubleSide: z.boolean().default(true),
+        a4: z.boolean().default(true),
+        a3: z.boolean().default(false),
+        standardQuality: z.boolean().default(true),
+        highQuality: z.boolean().default(true),
+        portrait: z.boolean().default(true),
+        landscape: z.boolean().default(true),
+      })
+      .strict(),
+    binding: z
+      .object({
+        spiral: z
+          .object({
+            enabled: z.boolean().default(false),
+            plasticEnabled: z.boolean().default(true),
+            plasticPrice: moneyStringSchema.default("30.00"),
+            metalEnabled: z.boolean().default(false),
+            metalPrice: moneyStringSchema.default("50.00"),
+          })
+          .strict(),
+        soft: z
+          .object({
+            enabled: z.boolean().default(false),
+            types: softHardBindingTypesSchema,
+            price: moneyStringSchema.default("30.00"),
+          })
+          .strict(),
+        hard: z
+          .object({
+            enabled: z.boolean().default(false),
+            types: softHardBindingTypesSchema,
+            price: moneyStringSchema.default("150.00"),
+          })
+          .strict(),
+      })
+      .strict(),
+    additional: z
+      .object({
+        lamination: z
+          .object({
+            enabled: z.boolean().default(false),
+            a4Enabled: z.boolean().default(true),
+            a4Price: moneyStringSchema.default("10.00"),
+            a3Enabled: z.boolean().default(false),
+            a3Price: moneyStringSchema.default("20.00"),
+          })
+          .strict(),
+        passportPhoto: z
+          .object({
+            enabled: z.boolean().default(true),
+            dimensions: z
+              .array(z.string().trim().min(1).max(40))
+              .min(1, "At least one photo size is required")
+              .max(10)
+              .default(["35 × 45 mm", "2 × 2 inch"]),
+            glossyEnabled: z.boolean().default(true),
+            matteEnabled: z.boolean().default(true),
+            packages: z
+              .array(passportPackageSchema)
+              .min(1, "At least one passport photo package is required")
+              .max(10),
+          })
+          .strict(),
+        transparentCover: z
+          .object({
+            enabled: z.boolean().default(false),
+            price: moneyStringSchema.default("5.00"),
+          })
+          .strict(),
+        pageNumbering: z
+          .object({
+            enabled: z.boolean().default(false),
+            pricingMode: z.enum(["per_document", "per_page"]).default("per_document"),
+            price: moneyStringSchema.default("0.00"),
+          })
+          .strict(),
+      })
+      .strict(),
+    extras: z
+      .object({
+        urgent: z
+          .object({
+            enabled: z.boolean().default(false),
+            mode: z.enum(["percent", "fixed"]).default("percent"),
+            percent: urgentPercentStringSchema.default("20"),
+            fixedPrice: moneyStringSchema.default("20.00"),
+          })
+          .strict(),
+        highQuality: z
+          .object({
+            enabled: z.boolean().default(false),
+            price: moneyStringSchema.default("0.00"),
+          })
+          .strict(),
+      })
+      .strict(),
+  })
+  .strict();
+
+export type ShopServicesConfig = z.infer<typeof shopServicesSchema>;
+
 export const pricingConfigSchema = z
   .object({
     print: z
@@ -150,6 +271,7 @@ export const pricingConfigSchema = z
         acceptLam: z.boolean(),
       })
       .strict(),
+    services: shopServicesSchema.optional(),
   })
   .strict();
 
@@ -290,19 +412,198 @@ export function normalizeUrgentFeePercent(enabled: boolean, charge: string | und
 }
 
 export function mapConfigToScalarColumns(config: PricingConfig) {
+  const spiralRupees =
+    config.services?.binding.spiral.enabled
+      ? config.services.binding.spiral.plasticEnabled
+        ? config.services.binding.spiral.plasticPrice
+        : config.services.binding.spiral.metalPrice
+      : config.binding.spiral;
+  const hardRupees =
+    config.services?.binding.hard.enabled
+      ? config.services.binding.hard.price
+      : config.binding.hard;
+  const lamRupees =
+    config.services?.additional.lamination.enabled
+      ? config.services.additional.lamination.a4Price
+      : config.lamination.a4;
+
+  const urgentEnabled = config.services ? config.services.extras.urgent.enabled : config.urgent.enabled;
+  const urgentPercentStr = config.services
+    ? config.services.extras.urgent.mode === "percent"
+      ? config.services.extras.urgent.percent
+      : "0"
+    : config.urgent.charge;
+
   return {
     bwRatePaise: rupeesToPaise(config.print.bw.a4_single),
     colorRatePaise: rupeesToPaise(config.print.color.a4_single),
     stapleRatePaise: rupeesToPaise(config.extra.stapling),
-    spiralBindingRatePaise: rupeesToPaise(config.binding.spiral),
-    hardboundRatePaise: rupeesToPaise(config.binding.hard),
-    laminationRatePaise: rupeesToPaise(config.lamination.a4),
-    urgentFeePercent: normalizeUrgentFeePercent(config.urgent.enabled, config.urgent.charge),
+    spiralBindingRatePaise: rupeesToPaise(spiralRupees),
+    hardboundRatePaise: rupeesToPaise(hardRupees),
+    laminationRatePaise: rupeesToPaise(lamRupees),
+    urgentFeePercent: normalizeUrgentFeePercent(urgentEnabled, urgentPercentStr),
   };
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function buildDefaultShopServicesConfig(
+  hydrated: PricingConfig = DEFAULT_PRICING_CONFIG,
+  row?: Partial<PricingDbRow> | null
+): ShopServicesConfig {
+  const acceptColor = hydrated.rules.acceptColor !== false;
+  const acceptBinding = hydrated.rules.acceptBinding !== false;
+  const acceptLam = hydrated.rules.acceptLam !== false;
+  const spiralRate = row?.spiral_binding_rate_paise ?? rupeesToPaise(hydrated.binding.spiral);
+  const hardRate = row?.hardbound_rate_paise ?? rupeesToPaise(hydrated.binding.hard);
+  const lamRate = row?.lamination_rate_paise ?? rupeesToPaise(hydrated.lamination.a4);
+  const urgentPct = row?.urgent_fee_percent ?? normalizeUrgentFeePercent(hydrated.urgent.enabled, hydrated.urgent.charge);
+
+  return {
+    standard: {
+      bw: true,
+      color: acceptColor,
+      singleSide: true,
+      doubleSide: true,
+      a4: true,
+      a3: true,
+      standardQuality: true,
+      highQuality: true,
+      portrait: true,
+      landscape: true,
+    },
+    binding: {
+      spiral: {
+        enabled: acceptBinding && spiralRate > 0,
+        plasticEnabled: true,
+        plasticPrice: paiseToRupeesString(spiralRate, hydrated.binding.spiral),
+        metalEnabled: false,
+        metalPrice: "50.00",
+      },
+      soft: {
+        enabled: false,
+        types: ["Standard Soft Cover", "Tape Bound"],
+        price: hydrated.binding.soft,
+      },
+      hard: {
+        enabled: acceptBinding && hardRate > 0,
+        types: ["Standard Hardcover", "Thesis Embossed"],
+        price: paiseToRupeesString(hardRate, hydrated.binding.hard),
+      },
+    },
+    additional: {
+      lamination: {
+        enabled: acceptLam && lamRate > 0,
+        a4Enabled: true,
+        a4Price: paiseToRupeesString(lamRate, hydrated.lamination.a4),
+        a3Enabled: true,
+        a3Price: hydrated.lamination.a3,
+      },
+      passportPhoto: {
+        enabled: Number(hydrated.photo.passport || "0") > 0,
+        dimensions: ["35 × 45 mm", "2 × 2 inch"],
+        glossyEnabled: true,
+        matteEnabled: true,
+        packages: [
+          { label: "4 Photos", count: 4, price: paiseToRupeesString(rupeesToPaise(hydrated.photo.passport), "30.00") },
+          { label: "8 Photos", count: 8, price: "50.00" },
+          { label: "16 Photos", count: 16, price: "80.00" },
+          { label: "32 Photos", count: 32, price: "140.00" },
+        ],
+      },
+      transparentCover: {
+        enabled: false,
+        price: hydrated.extra.transparent,
+      },
+      pageNumbering: {
+        enabled: true,
+        pricingMode: "per_document",
+        price: "0.00",
+      },
+    },
+    extras: {
+      urgent: {
+        enabled: urgentPct > 0,
+        mode: "percent",
+        percent: String(urgentPct > 0 ? urgentPct : hydrated.urgent.charge || "20"),
+        fixedPrice: "20.00",
+      },
+      highQuality: {
+        enabled: false,
+        price: "0.00",
+      },
+    },
+  };
+}
+
+export function hasExplicitShopServicesConfig(row: Partial<PricingDbRow> | null | undefined): boolean {
+  const rawConfig = isPlainObject(row?.config) ? row.config : null;
+  return Boolean(rawConfig && isPlainObject(rawConfig.services));
+}
+
+export function hydrateShopServices(row: Partial<PricingDbRow> | null | undefined): ShopServicesConfig {
+  const hydrated = hydratePricingConfig(row);
+  const defaults = buildDefaultShopServicesConfig(hydrated, row);
+  const rawConfig = isPlainObject(row?.config) ? row.config : {};
+  const rawServices = isPlainObject(rawConfig.services) ? rawConfig.services : null;
+  if (!rawServices) {
+    return defaults;
+  }
+
+  const s = rawServices as Partial<ShopServicesConfig>;
+  const merged: ShopServicesConfig = {
+    standard: {
+      ...defaults.standard,
+      ...(isPlainObject(s.standard) ? s.standard : {}),
+    },
+    binding: {
+      spiral: {
+        ...defaults.binding.spiral,
+        ...(isPlainObject(s.binding) && isPlainObject(s.binding.spiral) ? s.binding.spiral : {}),
+      },
+      soft: {
+        ...defaults.binding.soft,
+        ...(isPlainObject(s.binding) && isPlainObject(s.binding.soft) ? s.binding.soft : {}),
+      },
+      hard: {
+        ...defaults.binding.hard,
+        ...(isPlainObject(s.binding) && isPlainObject(s.binding.hard) ? s.binding.hard : {}),
+      },
+    },
+    additional: {
+      lamination: {
+        ...defaults.additional.lamination,
+        ...(isPlainObject(s.additional) && isPlainObject(s.additional.lamination) ? s.additional.lamination : {}),
+      },
+      passportPhoto: {
+        ...defaults.additional.passportPhoto,
+        ...(isPlainObject(s.additional) && isPlainObject(s.additional.passportPhoto) ? s.additional.passportPhoto : {}),
+      },
+      transparentCover: {
+        ...defaults.additional.transparentCover,
+        ...(isPlainObject(s.additional) && isPlainObject(s.additional.transparentCover) ? s.additional.transparentCover : {}),
+      },
+      pageNumbering: {
+        ...defaults.additional.pageNumbering,
+        ...(isPlainObject(s.additional) && isPlainObject(s.additional.pageNumbering) ? s.additional.pageNumbering : {}),
+      },
+    },
+    extras: {
+      urgent: {
+        ...defaults.extras.urgent,
+        ...(isPlainObject(s.extras) && isPlainObject(s.extras.urgent) ? s.extras.urgent : {}),
+      },
+      highQuality: {
+        ...defaults.extras.highQuality,
+        ...(isPlainObject(s.extras) && isPlainObject(s.extras.highQuality) ? s.extras.highQuality : {}),
+      },
+    },
+  };
+
+  const parsed = shopServicesSchema.safeParse(merged);
+  return parsed.success ? parsed.data : defaults;
 }
 
 export function hydratePricingConfig(row: Partial<PricingDbRow> | null | undefined): PricingConfig {
@@ -365,6 +666,9 @@ export function hydratePricingConfig(row: Partial<PricingDbRow> | null | undefin
       ...DEFAULT_PRICING_CONFIG.rules,
       ...(isPlainObject(rawConfig.rules) ? (rawConfig.rules as Partial<PricingConfig["rules"]>) : {}),
     },
+    ...(isPlainObject(rawConfig.services)
+      ? { services: rawConfig.services as PricingConfig["services"] }
+      : {}),
   };
 
   // Authoritative scalar columns always govern checkout calculation.
@@ -422,8 +726,10 @@ export function sanitizePublicPricingConfig(rawConfig: unknown): PublicPricingCo
 export function sanitizePublicPricingRow(row: PricingDbRow) {
   const { config, ...scalarColumns } = row;
   const publicConfig = sanitizePublicPricingConfig(config);
+  const services = hydrateShopServices(row);
   return {
     ...scalarColumns,
     ...(publicConfig ? { config: publicConfig } : {}),
+    services,
   };
 }
