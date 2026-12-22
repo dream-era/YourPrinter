@@ -5,6 +5,7 @@
  */
 
 import crypto from "node:crypto";
+import { getAppBaseUrl } from "@/lib/config/app-url";
 
 export interface PushSubscriptionRecord {
   id?: string;
@@ -40,7 +41,7 @@ function getVapidPrivateKey(): string {
 function getVapidSubject(): string {
   const raw = (process.env.VAPID_SUBJECT || "").trim();
   if (raw) return raw;
-  const appUrl = (process.env.NEXT_PUBLIC_APP_URL || "").trim();
+  const appUrl = getAppBaseUrl();
   if (appUrl.startsWith("https://")) return appUrl;
   return "mailto:notifications@yourprinter.app";
 }

@@ -1,9 +1,7 @@
 import { ResetPasswordForm } from "@/components/auth/ResetPasswordForm";
-import { createClient } from "@/lib/supabase/server";
 
-export default async function ResetPasswordPage() {
-  const supabase = await createClient();
-  const { data: { session } } = await supabase.auth.getSession();
-  
-  return <ResetPasswordForm requiresPin={!session} />;
+export const dynamic = "force-dynamic";
+
+export default function ResetPasswordPage() {
+  return <ResetPasswordForm />;
 }

@@ -39,7 +39,7 @@ export const businessRegisterSchema = z.object({
   businessName: z.string().min(2, "Business name is required."),
   ownerName: z.string().min(2, "Owner name is required."),
   email: z.string().email("Please enter a valid business email."),
-  phone: z.string().min(10, "Please enter a valid contact number."),
+  phone: z.string().optional().or(z.literal("")),
   password: z.string().min(8, "Password must be at least 8 characters."),
   confirmPassword: z.string().min(8, "Please confirm your password."),
   city: z.string().min(2, "City is required."),

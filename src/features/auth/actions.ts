@@ -2,7 +2,9 @@
 
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
+import { headers } from "next/headers";
 import { createClient } from "@/lib/supabase/server";
+import { getAuthCallbackUrl, getPasswordResetRedirectUrl } from "@/lib/config/app-url";
 import {
   loginSchema,
   registerSchema,
@@ -59,6 +61,11 @@ export async function registerAction(data: RegisterInput) {
   }
 
 
+  const reqHeaders = await headers();
+  const host = reqHeaders.get("x-forwarded-host") || reqHeaders.get("host");
+  const proto = reqHeaders.get("x-forwarded-proto") || "https";
+  const requestOrigin = host ? `${proto}://${host}` : null;
+
   const supabase = await createClient();
   const { data: authData, error } = await supabase.auth.signUp({
     email: data.email,
@@ -69,7 +76,7 @@ export async function registerAction(data: RegisterInput) {
         phone: data.phone || "",
         role: data.role,
       },
-      emailRedirectTo: `${process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000"}/auth/callback`,
+      emailRedirectTo: getAuthCallbackUrl(requestOrigin),
     },
   });
 
@@ -103,19 +110,24 @@ export async function registerBusinessAction(data: BusinessRegisterInput) {
   }
 
 
+  const reqHeaders = await headers();
+  const host = reqHeaders.get("x-forwarded-host") || reqHeaders.get("host");
+  const proto = reqHeaders.get("x-forwarded-proto") || "https";
+  const requestOrigin = host ? `${proto}://${host}` : null;
+
   const supabase = await createClient();
   const { data: authData, error } = await supabase.auth.signUp({
     email: data.email,
     password: data.password,
-    phone: data.phone,
     options: {
       data: {
         business_name: data.businessName,
         full_name: data.ownerName,
+        phone: data.phone || "",
         city: data.city,
         role: data.role,
       },
-      emailRedirectTo: `${process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000"}/auth/callback`,
+      emailRedirectTo: getAuthCallbackUrl(requestOrigin),
     },
   });
 
@@ -222,12 +234,14 @@ export async function forgotPasswordAction(data: ForgotPasswordInput) {
     return { error: validation.error.errors[0].message };
   }
 
-  const supabase = await createClient();
-  const baseUrl = process.env.NEXT_PUBLIC_APP_URL 
-    || (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "http://localhost:3000");
+  const reqHeaders = await headers();
+  const host = reqHeaders.get("x-forwarded-host") || reqHeaders.get("host");
+  const proto = reqHeaders.get("x-forwarded-proto") || "https";
+  const requestOrigin = host ? `${proto}://${host}` : null;
 
+  const supabase = await createClient();
   const { error } = await supabase.auth.resetPasswordForEmail(data.email, {
-    redirectTo: `${baseUrl}/auth/callback?next=/auth/reset-password`,
+    redirectTo: getPasswordResetRedirectUrl(requestOrigin),
   });
 
   if (error) {
@@ -250,40 +264,6 @@ export async function resetPasswordAction(data: ResetPasswordInput) {
 
   if (error) {
     return { error: error.message };
-  }
-
-  return { success: true };
-}
-
-export async function resetPasswordWithPinAction(data: ResetPasswordInput & { email: string; pin: string }) {
-  const validation = resetPasswordSchema.safeParse(data);
-  if (!validation.success) {
-    return { error: validation.error.errors[0].message };
-  }
-  if (!data.email || !data.pin) {
-    return { error: "Email and PIN are required" };
-  }
-
-  const supabase = await createClient();
-  
-  // 1. Verify the OTP
-  const { error: verifyError } = await supabase.auth.verifyOtp({
-    email: data.email,
-    token: data.pin,
-    type: "recovery",
-  });
-
-  if (verifyError) {
-    return { error: "Invalid or expired PIN. Please request a new one." };
-  }
-
-  // 2. Update the password (now that we have a session)
-  const { error: updateError } = await supabase.auth.updateUser({
-    password: data.password,
-  });
-
-  if (updateError) {
-    return { error: updateError.message };
   }
 
   return { success: true };

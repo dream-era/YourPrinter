@@ -74,6 +74,17 @@ export default function ProfileClient({
     };
   }, [previewSrc]);
 
+  // Prevent background scrolling when either modal is open on mobile/desktop
+  useEffect(() => {
+    const isModalOpen = showLogoutModal || Boolean(previewSrc);
+    if (!isModalOpen) return;
+    const prevBodyOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prevBodyOverflow;
+    };
+  }, [showLogoutModal, previewSrc]);
+
   const handleOpenPicker = () => {
     fileInputRef.current?.click();
   };
@@ -457,12 +468,12 @@ export default function ProfileClient({
       {/* Crop & Position Photo Modal */}
       <AnimatePresence>
         {previewSrc && (
-          <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="fixed inset-0 z-[70] bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
             <motion.div
               initial={{ opacity: 0, y: 24 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: 24 }}
-              className="w-full sm:max-w-md bg-white rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 shadow-2xl space-y-5"
+              className="w-full sm:max-w-md max-h-[88dvh] overflow-y-auto bg-white rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 pb-[max(1.5rem,calc(env(safe-area-inset-bottom)+1.25rem))] sm:pb-6 shadow-2xl space-y-5"
             >
               <div className="flex items-center justify-between">
                 <div>
@@ -569,26 +580,31 @@ export default function ProfileClient({
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               onClick={() => setShowLogoutModal(false)}
-              className="fixed inset-0 bg-black/30 z-50 backdrop-blur-sm"
+              className="fixed inset-0 bg-black/40 z-[70] backdrop-blur-sm"
             />
             <motion.div
-              initial={{ opacity: 0, scale: 0.95, y: 20 }}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="logout-modal-title"
+              initial={{ opacity: 0, scale: 0.96, y: 24 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="fixed bottom-0 left-0 right-0 sm:bottom-auto sm:top-1/2 sm:left-1/2 sm:-translate-x-1/2 sm:-translate-y-1/2 bg-white rounded-t-3xl sm:rounded-3xl z-50 p-6 shadow-2xl sm:w-[400px] sm:max-w-[90vw]"
+              exit={{ opacity: 0, scale: 0.96, y: 24 }}
+              className="fixed bottom-0 left-0 right-0 sm:bottom-auto sm:top-1/2 sm:left-1/2 sm:-translate-x-1/2 sm:-translate-y-1/2 bg-white rounded-t-3xl sm:rounded-3xl z-[75] p-6 pb-[max(1.5rem,calc(env(safe-area-inset-bottom)+1.5rem))] sm:pb-6 max-h-[85dvh] overflow-y-auto shadow-2xl sm:w-[400px] sm:max-w-[90vw]"
             >
-              <div className="flex items-center justify-between mb-4">
-                <h3 className="text-xl font-bold text-slate-900">Log Out?</h3>
+              <div className="flex items-center justify-between mb-3">
+                <h3 id="logout-modal-title" className="text-xl font-bold text-slate-900">
+                  Log Out?
+                </h3>
                 <button
                   type="button"
                   onClick={() => setShowLogoutModal(false)}
                   aria-label="Close logout confirmation"
-                  className="w-8 h-8 bg-slate-100 rounded-full flex items-center justify-center text-slate-500"
+                  className="min-w-[44px] min-h-[44px] -mr-2 bg-slate-100 hover:bg-slate-200 rounded-full flex items-center justify-center text-slate-500 transition-colors"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
-              <p className="text-slate-500 mb-8 font-medium">
+              <p className="text-slate-500 mb-6 font-medium leading-relaxed">
                 Are you sure you want to log out of your account?
               </p>
 
@@ -596,14 +612,14 @@ export default function ProfileClient({
                 <button
                   type="button"
                   onClick={() => setShowLogoutModal(false)}
-                  className="flex-1 bg-gray-100 text-slate-700 font-bold py-3.5 rounded-[16px] hover:bg-gray-200 transition-colors"
+                  className="flex-1 min-h-[48px] bg-gray-100 text-slate-700 font-bold py-3.5 rounded-[16px] hover:bg-gray-200 transition-colors"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
                   onClick={handleLogout}
-                  className="flex-1 bg-red-600 text-white font-bold py-3.5 rounded-[16px] hover:bg-red-700 transition-colors"
+                  className="flex-1 min-h-[48px] bg-red-600 text-white font-bold py-3.5 rounded-[16px] hover:bg-red-700 transition-colors shadow-sm"
                 >
                   Log Out
                 </button>

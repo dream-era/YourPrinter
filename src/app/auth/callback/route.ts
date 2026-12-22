@@ -1,134 +1,150 @@
 import { createClient } from "@/lib/supabase/server";
+import { getAppBaseUrl } from "@/lib/config/app-url";
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 
 export async function GET(request: Request) {
   const { searchParams, origin } = new URL(request.url);
   const code = searchParams.get("code");
-  const next = searchParams.get("next"); // optional explicit destination
-  
-  console.log("[AUTH CALLBACK] Reached /auth/callback");
-  console.log("[AUTH CALLBACK] URL:", request.url);
-  console.log("[AUTH CALLBACK] Code exists:", !!code);
+  const tokenHash = searchParams.get("token_hash");
+  const type = searchParams.get("type");
+  const next = searchParams.get("next");
+  const oauthError = searchParams.get("error");
+  const oauthErrorDesc = searchParams.get("error_description");
 
-  if (!code) {
-    console.log("[AUTH CALLBACK] Falling back to login with error: missing code");
-    return NextResponse.redirect(`${origin}/auth/login?error=auth_callback_failed`);
+  const forwardedHost = request.headers.get("x-forwarded-host");
+  const requestOrigin =
+    process.env.NODE_ENV === "development"
+      ? origin
+      : forwardedHost
+        ? `https://${forwardedHost}`
+        : origin;
+  const safeBaseUrl = getAppBaseUrl(requestOrigin);
+
+  const isRecoveryFlow =
+    type === "recovery" ||
+    Boolean(next && (next === "/auth/reset-password" || next.startsWith("/auth/reset-password?")));
+
+  if (oauthError) {
+    const dest = isRecoveryFlow ? "/auth/reset-password" : "/auth/login";
+    const params = new URLSearchParams({ error: oauthError });
+    if (oauthErrorDesc) params.set("error_description", oauthErrorDesc);
+    return NextResponse.redirect(`${safeBaseUrl}${dest}?${params.toString()}`);
+  }
+
+  if (!code && !tokenHash) {
+    const dest = isRecoveryFlow ? "/auth/reset-password?error=missing_recovery_code" : "/auth/login?error=auth_callback_failed";
+    return NextResponse.redirect(`${safeBaseUrl}${dest}`);
   }
 
   try {
     const supabase = await createClient();
-    
-    // Read the role passed via cookie for Google OAuth flows
     const cookieStore = await cookies();
     const roleParam = cookieStore.get("auth_role")?.value;
-    console.log("[AUTH CALLBACK] Read auth_role cookie:", roleParam);
 
-    const { data, error } = await supabase.auth.exchangeCodeForSession(code);
-    
-    if (error) {
-      console.error("[AUTH CALLBACK] exchangeCodeForSession error:", error.message);
-      return NextResponse.redirect(`${origin}/auth/login?error=session_exchange_failed&msg=${encodeURIComponent(error.message)}`);
-    } 
-    
-    console.log("[AUTH CALLBACK] exchangeCodeForSession success, user exists:", !!data?.user);
+    let sessionUser = null;
+    let exchangeError: { message?: string } | null = null;
 
-    if (data?.user) {
-      const user = data.user;
+    if (code) {
+      const res = await supabase.auth.exchangeCodeForSession(code);
+      sessionUser = res.data?.user ?? null;
+      exchangeError = res.error;
+    } else if (tokenHash && type === "recovery") {
+      const res = await supabase.auth.verifyOtp({
+        token_hash: tokenHash,
+        type: "recovery",
+      });
+      sessionUser = res.data?.user ?? null;
+      exchangeError = res.error;
+    }
 
-      // Prefer server-side profiles.role / app_metadata.role over user_metadata.role
+    if (exchangeError) {
+      if (isRecoveryFlow) {
+        const params = new URLSearchParams({
+          error: "recovery_link_expired",
+          error_description: exchangeError.message || "Reset link is invalid or expired.",
+        });
+        return NextResponse.redirect(`${safeBaseUrl}/auth/reset-password?${params.toString()}`);
+      }
+      return NextResponse.redirect(
+        `${safeBaseUrl}/auth/login?error=session_exchange_failed&msg=${encodeURIComponent(
+          exchangeError.message || "Session exchange failed"
+        )}`
+      );
+    }
+
+    // Recovery callback: preserve the reset session cleanly and land directly on /auth/reset-password
+    if (isRecoveryFlow && sessionUser) {
+      return NextResponse.redirect(`${safeBaseUrl}/auth/reset-password`);
+    }
+
+    if (sessionUser) {
       const { data: existingProfile, error: profileCheckError } = await supabase
         .from("profiles")
         .select("id, role")
-        .eq("id", user.id)
+        .eq("id", sessionUser.id)
         .single();
 
       if (profileCheckError && profileCheckError.code !== "PGRST116") {
-        console.error("[AUTH CALLBACK] Profile check error:", profileCheckError);
+        console.error("[AUTH CALLBACK] Profile check error:", profileCheckError.message);
       }
 
       const existingRole =
         existingProfile?.role ||
-        (user.app_metadata?.role as string | undefined) ||
-        (user.user_metadata?.role as string | undefined);
+        (sessionUser.app_metadata?.role as string | undefined) ||
+        (sessionUser.user_metadata?.role as string | undefined);
 
-      // Strict Login Intent Validation
       if (existingRole && roleParam && existingRole !== roleParam) {
-        console.warn(`[AUTH CALLBACK] Role mismatch! User is '${existingRole}' but tried to login as '${roleParam}'`);
         await supabase.auth.signOut();
-        return NextResponse.redirect(`${origin}/auth/login?error=role_mismatch&type=${existingRole}`);
+        return NextResponse.redirect(`${safeBaseUrl}/auth/login?error=role_mismatch&type=${existingRole}`);
       }
 
       if (!existingRole && !roleParam) {
-        console.warn("[AUTH CALLBACK] Missing login role intent for new user!");
         await supabase.auth.signOut();
-        return NextResponse.redirect(`${origin}/auth/login?error=missing_login_role`);
+        return NextResponse.redirect(`${safeBaseUrl}/auth/login?error=missing_login_role`);
       }
 
       const userRole = existingRole || roleParam;
 
-      if (!user.user_metadata?.role && userRole) {
+      if (!sessionUser.user_metadata?.role && userRole) {
         await supabase.auth.updateUser({ data: { role: userRole } });
       }
 
       if (!existingProfile) {
-        console.log("[AUTH CALLBACK] Creating new profile for role:", userRole);
         try {
           const { getServiceRoleClient } = await import("@/lib/supabase/admin");
           const adminSupabase = getServiceRoleClient();
           const { error: insertError } = await adminSupabase.from("profiles").insert({
-            id: user.id,
+            id: sessionUser.id,
             role: userRole,
-            full_name: user.user_metadata?.full_name || user.email?.split("@")[0] || "User",
-            avatar_url: user.user_metadata?.avatar_url || null,
+            full_name:
+              sessionUser.user_metadata?.full_name || sessionUser.email?.split("@")[0] || "User",
+            avatar_url: sessionUser.user_metadata?.avatar_url || null,
           });
 
           if (insertError) {
-            console.error("[AUTH CALLBACK] Failed to insert profile:", insertError);
-            return NextResponse.redirect(`${origin}/auth/login?error=profile_creation_failed`);
+            return NextResponse.redirect(`${safeBaseUrl}/auth/login?error=profile_creation_failed`);
           }
-        } catch (adminError) {
-          console.error("[AUTH CALLBACK] Admin client error:", adminError);
-          return NextResponse.redirect(`${origin}/auth/login?error=profile_creation_failed`);
+        } catch {
+          return NextResponse.redirect(`${safeBaseUrl}/auth/login?error=profile_creation_failed`);
         }
       }
 
-      // Determine where to redirect:
       let redirectPath: string;
-      if (next && next.startsWith("/") && !next.startsWith("/auth")) {
+      if (next && next.startsWith("/") && (!next.startsWith("/auth") || next.startsWith("/auth/reset-password"))) {
         redirectPath = next;
       } else {
         redirectPath = userRole === "owner" || userRole === "staff" ? "/shop/orders" : "/customer/shops";
       }
 
-      console.log("[AUTH CALLBACK] Determined redirect path:", redirectPath);
-
-      const forwardedHost = request.headers.get("x-forwarded-host");
-      const isLocalEnv = process.env.NODE_ENV === "development";
-
-      let response;
-      if (isLocalEnv) {
-        response = NextResponse.redirect(`${origin}${redirectPath}`);
-      } else if (forwardedHost) {
-        // Fix for multiple vercel domains (e.g. preview vs production)
-        // Ensure we preserve the domain the user is actually on
-        response = NextResponse.redirect(`https://${forwardedHost}${redirectPath}`);
-      } else {
-        response = NextResponse.redirect(`${origin}${redirectPath}`);
-      }
-
-      // Clear the temporary auth_role cookie
+      const response = NextResponse.redirect(`${safeBaseUrl}${redirectPath}`);
       response.cookies.delete("auth_role");
-      
-      console.log("[AUTH CALLBACK] Redirecting to:", response.headers.get("Location"));
       return response;
     }
-    
-    // Fallback if data.user is missing but no error was thrown
-    return NextResponse.redirect(`${origin}/auth/login?error=session_exchange_failed`);
-    
+
+    return NextResponse.redirect(`${safeBaseUrl}/auth/login?error=session_exchange_failed`);
   } catch (err) {
-    console.error("[AUTH CALLBACK] Unhandled server error:", err);
-    return NextResponse.redirect(`${origin}/auth/login?error=internal_server_error`);
+    console.error("[AUTH CALLBACK] Unhandled server error:", err instanceof Error ? err.message : String(err));
+    return NextResponse.redirect(`${safeBaseUrl}/auth/login?error=internal_server_error`);
   }
 }
