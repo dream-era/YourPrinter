@@ -11,6 +11,12 @@ import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser } from "@/lib/auth/get-authenticated-user";
 import { requireShopPermission } from "@/lib/auth/require-shop-access";
 import { extractStaffTokenFromRequest, verifyStaffToken } from "@/lib/auth/staff-jwt";
+import {
+  getCachedShopMembership,
+  getCachedStaffActive,
+  setCachedShopMembership,
+  setCachedStaffActive,
+} from "@/lib/auth/membership-cache";
 
 export async function GET(req: NextRequest, props: { params: Promise<{ orderId: string }> }) {
   const params = await props.params;
@@ -26,7 +32,11 @@ export async function GET(req: NextRequest, props: { params: Promise<{ orderId: 
   const { data: order, error } = await supabase
     .from("orders")
     .select(
-      `*, shop:shops (id, name, address, contact_phone, latitude, longitude, logo_url),
+      `id, shop_id, student_id, document_id, status, created_at, updated_at, paid_at,
+       accepted_at, printing_started_at, ready_at, completed_at, cancelled_at,
+       print_options, amount_paise, refunded_amount_paise, razorpay_order_id,
+       razorpay_payment_id, daily_order_number, daily_order_date, shop_notes, customer_notes,
+       shop:shops (id, name, address, contact_phone, latitude, longitude, logo_url),
        document:documents (id, original_filename, page_count, mime_type, size_bytes),
        student:profiles!orders_student_id_fkey (id, full_name, phone, avatar_url, role)`
     )
@@ -42,29 +52,53 @@ export async function GET(req: NextRequest, props: { params: Promise<{ orderId: 
   if (!isStudent) {
     if (staffPayload) {
       if (staffPayload.shopId === order.shop_id) {
-        const { data: staffRow } = await supabase
-          .from("shop_staff")
-          .select("active")
-          .eq("id", staffPayload.staffId)
-          .single();
-        hasShopAccess = !!staffRow?.active;
+        const cachedStaff = await getCachedStaffActive(order.shop_id, staffPayload.staffId);
+        if (cachedStaff) {
+          hasShopAccess = cachedStaff.active;
+        } else {
+          const { data: staffRow } = await supabase
+            .from("shop_staff")
+            .select("active, role")
+            .eq("id", staffPayload.staffId)
+            .single();
+          hasShopAccess = !!staffRow?.active;
+          await setCachedStaffActive(order.shop_id, staffPayload.staffId, {
+            active: hasShopAccess,
+            role: staffRow?.role,
+          });
+        }
       }
     } else if (user) {
-      const [{ data: shop }, { data: staffRow }] = await Promise.all([
-        supabase
-          .from("shops")
-          .select("owner_id")
-          .eq("id", order.shop_id)
-          .single(),
-        supabase
-          .from("shop_staff")
-          .select("id")
-          .eq("shop_id", order.shop_id)
-          .eq("user_id", user.id)
-          .eq("active", true)
-          .single(),
-      ]);
-      hasShopAccess = shop?.owner_id === user.id || !!staffRow;
+      const cachedMembership = await getCachedShopMembership(order.shop_id, user.id);
+      if (cachedMembership) {
+        hasShopAccess = cachedMembership.allowed;
+      } else {
+        const [{ data: shop }, { data: staffRow }] = await Promise.all([
+          supabase
+            .from("shops")
+            .select("owner_id")
+            .eq("id", order.shop_id)
+            .single(),
+          supabase
+            .from("shop_staff")
+            .select("id, role")
+            .eq("shop_id", order.shop_id)
+            .eq("user_id", user.id)
+            .eq("active", true)
+            .single(),
+        ]);
+        hasShopAccess = shop?.owner_id === user.id || !!staffRow;
+        if (shop?.owner_id === user.id) {
+          await setCachedShopMembership(order.shop_id, user.id, { allowed: true, role: "owner" });
+        } else if (staffRow) {
+          await setCachedShopMembership(order.shop_id, user.id, {
+            allowed: true,
+            role: staffRow.role as "manager" | "printer_operator" | "cashier",
+          });
+        } else {
+          await setCachedShopMembership(order.shop_id, user.id, { allowed: false });
+        }
+      }
     }
   }
 

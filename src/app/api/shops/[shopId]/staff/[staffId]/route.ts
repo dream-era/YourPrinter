@@ -12,6 +12,7 @@ import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { requireShopOwner } from "@/lib/auth/require-shop-owner";
 import { hashPin } from "@/lib/security/pin";
+import { invalidateShopMembershipCache } from "@/lib/auth/membership-cache";
 
 const updateStaffSchema = z.object({
   role: z.enum(["manager", "printer_operator", "cashier"]).optional(),
@@ -55,29 +56,28 @@ export async function PATCH(
     .update(update)
     .eq("id", params.staffId)
     .eq("shop_id", params.shopId) // guard: can't touch another shop's staff row by id alone
-    .select("id, display_name, phone, role, active, created_at")
+    .select("id, user_id, display_name, phone, role, active, created_at")
     .single();
 
   if (error || !staffRow) {
     return NextResponse.json({ error: "Staff member not found" }, { status: 404 });
   }
 
+  await invalidateShopMembershipCache(params.shopId, {
+    userId: staffRow.user_id,
+    staffId: staffRow.id,
+  });
+
   // Keep the display name in profiles consistent if it changed here.
-  if (parsed.data.displayName) {
-    const { data: fullRow } = await supabase
-      .from("shop_staff")
-      .select("user_id")
-      .eq("id", params.staffId)
-      .single();
-    if (fullRow?.user_id) {
-      await supabase
-        .from("profiles")
-        .update({ full_name: parsed.data.displayName })
-        .eq("id", fullRow.user_id);
-    }
+  if (parsed.data.displayName && staffRow.user_id) {
+    await supabase
+      .from("profiles")
+      .update({ full_name: parsed.data.displayName })
+      .eq("id", staffRow.user_id);
   }
 
-  return NextResponse.json({ staff: staffRow });
+  const { user_id: _userId, ...publicStaffRow } = staffRow;
+  return NextResponse.json({ staff: publicStaffRow });
 }
 
 export async function DELETE(
@@ -100,12 +100,17 @@ export async function DELETE(
     .update({ active: false })
     .eq("id", params.staffId)
     .eq("shop_id", params.shopId)
-    .select("id")
+    .select("id, user_id")
     .single();
 
   if (error || !staffRow) {
     return NextResponse.json({ error: "Staff member not found" }, { status: 404 });
   }
+
+  await invalidateShopMembershipCache(params.shopId, {
+    userId: staffRow.user_id,
+    staffId: staffRow.id,
+  });
 
   return NextResponse.json({ success: true });
 }

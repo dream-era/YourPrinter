@@ -21,13 +21,16 @@ export async function GET(req: NextRequest, props: { params: Promise<{ shopId: s
   const { data: orders, error } = await supabase
     .from("orders")
     .select(
-      `*,
+      `id, shop_id, student_id, document_id, status, created_at, paid_at, accepted_at,
+       printing_started_at, ready_at, completed_at, print_options, amount_paise,
+       razorpay_payment_id, daily_order_number, daily_order_date,
        student:profiles!orders_student_id_fkey (full_name, phone),
        document:documents (id, original_filename, page_count, mime_type)`
     )
     .eq("shop_id", params.shopId)
     .in("status", QUEUE_STATUSES)
-    .order("created_at", { ascending: true });
+    .order("created_at", { ascending: true })
+    .limit(200);
 
   if (error) {
     return NextResponse.json({ error: "Failed to load queue", details: error.message }, { status: 500 });

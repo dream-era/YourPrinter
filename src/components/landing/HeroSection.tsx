@@ -3,14 +3,10 @@
 import React, { useEffect, useState } from "react";
 import Image, { getImageProps } from "next/image";
 import Link from "next/link";
-import { motion, useScroll, useTransform } from "framer-motion";
 import { ArrowRight, Play, Cloud, Sliders, Map, ShoppingBag, Menu } from "lucide-react";
 
 export default function HeroSection() {
   const [scrolled, setScrolled] = useState(false);
-  const { scrollY } = useScroll();
-  const yParallax = useTransform(scrollY, [0, 1000], [0, 200]);
-  const opacityFade = useTransform(scrollY, [0, 600], [1, 0]);
 
   const common = { alt: "Premium SaaS Background", fill: true, priority: true, sizes: "100vw" };
   const { props: mobileProps } = getImageProps({ ...common, src: "/image777.webp", quality: 80 });
@@ -18,58 +14,25 @@ export default function HeroSection() {
 
   useEffect(() => {
     const handleScroll = () => {
-      setScrolled(window.scrollY > 20);
+      const next = window.scrollY > 20;
+      setScrolled((prev) => (prev === next ? prev : next));
     };
-    window.addEventListener("scroll", handleScroll);
+    window.addEventListener("scroll", handleScroll, { passive: true });
     return () => window.removeEventListener("scroll", handleScroll);
   }, []);
-
-  const containerVariants = {
-    hidden: { opacity: 0 },
-    show: {
-      opacity: 1,
-      transition: {
-        staggerChildren: 0.15,
-        delayChildren: 0.1,
-      },
-    },
-  };
-
-  const itemVariants = {
-    hidden: { opacity: 0, y: 30 },
-    show: { opacity: 1, y: 0, transition: { stiffness: 60, damping: 20 } },
-  };
-
-  const cardsVariants = {
-    hidden: { opacity: 0 },
-    show: {
-      opacity: 1,
-      transition: {
-        staggerChildren: 0.15,
-        delayChildren: 0.6
-      }
-    }
-  };
-
-  const cardEntrance = {
-    hidden: { opacity: 0, y: 50 },
-    show: { opacity: 1, y: 0, transition: { stiffness: 50, damping: 20 } },
-  };
 
   return (
     <section className="relative w-full min-h-screen flex flex-col justify-between overflow-hidden bg-[#0A122D]">
       
       {/* Cinematic Background */}
-      <motion.div 
-        className="absolute inset-0 z-0 scale-[1.02] origin-center pointer-events-none md:motion-safe:translate-y-[var(--y-parallax)]" 
-        style={{ "--y-parallax": yParallax } as any}
-      >
+      <div className="absolute inset-0 z-0 scale-[1.02] origin-center pointer-events-none">
         <picture>
           <source media="(max-width: 767px)" srcSet={mobileProps.srcSet} />
           <source media="(min-width: 768px)" srcSet={desktopProps.srcSet} />
-          <img 
+          <img
             {...desktopProps}
-            className="object-cover object-center brightness-[1.10] contrast-[1.08] absolute inset-0 w-full h-full" 
+            alt="Premium SaaS Background"
+            className="object-cover object-center brightness-[1.10] contrast-[1.08] absolute inset-0 w-full h-full"
           />
         </picture>
         
@@ -98,10 +61,10 @@ export default function HeroSection() {
         />
 
         {/* Lighting: Warm orange bloom around clouds & lamp */}
-        <div className="absolute bottom-[10%] right-[15%] w-[700px] h-[600px] bg-orange-500/20 rounded-full blur-[140px]" />
+        <div className="hidden md:block absolute bottom-[10%] right-[15%] w-[700px] h-[600px] bg-orange-500/20 rounded-full blur-[140px]" />
         
         {/* Lighting: Soft blue glow in upper sky */}
-        <div className="absolute top-0 left-[20%] w-[600px] h-[400px] bg-blue-400/20 rounded-full blur-[120px]" />
+        <div className="hidden md:block absolute top-0 left-[20%] w-[600px] h-[400px] bg-blue-400/20 rounded-full blur-[120px]" />
 
         {/* Atmosphere: Hidden entirely on mobile for performance, removed continuous animations */}
         <div className="absolute inset-0 overflow-hidden opacity-80 hidden md:block">
@@ -113,14 +76,11 @@ export default function HeroSection() {
           {/* Subtle static cloud */}
           <div className="absolute top-[-10%] right-[-10%] w-[1000px] h-[800px] bg-white/5 rounded-full blur-[140px] pointer-events-none opacity-20" />
         </div>
-      </motion.div>
+      </div>
 
       {/* Navigation (Premium Glassmorphism) */}
-      <motion.header 
-        initial={{ y: -20, opacity: 0 }}
-        animate={{ y: 0, opacity: 1 }}
-        transition={{ duration: 0.8, ease: "easeOut" }}
-        className="fixed top-0 left-0 right-0 z-50 transition-all duration-500 ease-in-out"
+      <header
+        className="fixed top-0 left-0 right-0 z-50 transition-all duration-300 ease-out"
         style={{
           background: scrolled ? "rgba(10,18,45,0.45)" : "transparent",
           backdropFilter: scrolled ? "blur(20px)" : "none",
@@ -155,52 +115,44 @@ export default function HeroSection() {
             </Link>
             
             {/* Mobile Hamburger Menu */}
-            <button className="md:hidden flex items-center justify-center w-[36px] h-[36px] sm:w-[40px] sm:h-[40px] rounded-full bg-white text-[#0A122D] shrink-0 hover:scale-105 transition-transform">
+            <button
+              type="button"
+              aria-label="Open navigation menu"
+              className="md:hidden flex items-center justify-center w-[36px] h-[36px] sm:w-[40px] sm:h-[40px] rounded-full bg-white text-[#0A122D] shrink-0 hover:scale-105 transition-transform"
+            >
               <Menu className="w-5 h-5 sm:w-6 sm:h-6" />
             </button>
           </div>
         </div>
-      </motion.header>
+      </header>
 
       {/* Main Content (Vertically Centered & Left Aligned) */}
-      <motion.div style={{ opacity: opacityFade }} className="relative z-10 flex-1 flex flex-col justify-center max-w-[1400px] mx-auto w-full px-5 md:px-12 pt-[100px] sm:pt-[120px] pb-24 sm:pb-16 min-h-[100svh] md:min-h-[60vh]">
-        <motion.div 
-          variants={containerVariants}
-          initial="hidden"
-          animate="show"
-          className="max-w-[800px] flex flex-col w-full" 
-        >
+      <div className="relative z-10 flex-1 flex flex-col justify-center max-w-[1400px] mx-auto w-full px-5 md:px-12 pt-[100px] sm:pt-[120px] pb-24 sm:pb-16 min-h-[100svh] md:min-h-[60vh]">
+        <div className="max-w-[800px] flex flex-col w-full">
           {/* Headline */}
-          <motion.h1 
-            variants={itemVariants}
+          <h1
             className="font-[900] text-white tracking-[-1px] md:tracking-[-2px] leading-[0.95]"
             style={{ fontSize: "clamp(48px, 15vw, 88px)", wordBreak: "break-word", paddingTop: "max(16px, env(safe-area-inset-top))" }}
           >
             Print <br className="md:hidden" />
             made <br className="md:hidden" />
             simple, <br />
-            <span 
-              className="text-[#DFFF3E] relative inline-block mt-1 sm:mt-0" 
-            >
+            <span className="text-[#DFFF3E] relative inline-block mt-1 sm:mt-0">
               <span className="relative z-10">anywhere.</span>
               <span className="hidden md:block absolute inset-0 bg-[#DFFF3E] blur-[30px] opacity-25 z-0 pointer-events-none"></span>
             </span>
-          </motion.h1>
+          </h1>
           
           {/* Subtitle */}
-          <motion.p 
-            variants={itemVariants}
+          <p
             className="text-[18px] sm:text-[20px] md:text-[24px] max-w-[340px] sm:max-w-[650px] font-medium leading-[1.45] sm:leading-[1.7] mt-5 sm:mt-8"
             style={{ color: "rgba(255,255,255,0.92)" }}
           >
             Upload, customize and print your documents with trusted print shops near you. Experience the future of seamless printing.
-          </motion.p>
+          </p>
           
           {/* Buttons */}
-          <motion.div 
-            variants={itemVariants}
-            className="flex flex-col sm:flex-row items-center gap-3 sm:gap-6 w-full mt-8 sm:mt-12"
-          >
+          <div className="flex flex-col sm:flex-row items-center gap-3 sm:gap-6 w-full mt-8 sm:mt-12">
             {/* Primary Button */}
             <Link 
               href="/auth/login?type=student"
@@ -228,18 +180,13 @@ export default function HeroSection() {
                 <Play className="w-3 h-3 sm:w-4 sm:h-4 ml-0.5 text-[#0A122D]" fill="currentColor" />
               </div>
             </Link>
-          </motion.div>
-        </motion.div>
-      </motion.div>
+          </div>
+        </div>
+      </div>
 
       {/* Glass Feature Cards (Resting at Bottom) */}
       <div className="relative z-20 w-full px-6 sm:px-12 pb-10 mt-auto">
-        <motion.div 
-          variants={cardsVariants}
-          initial="hidden"
-          animate="show"
-          className="max-w-[1400px] mx-auto flex overflow-x-auto md:grid md:grid-cols-4 gap-6 pb-4 no-scrollbar"
-        >
+        <div className="max-w-[1400px] mx-auto flex overflow-x-auto md:grid md:grid-cols-4 gap-6 pb-4 no-scrollbar">
           {/* Cards Data */}
           {[
             { title: "Upload Document", desc: "Upload your file in seconds.", icon: Cloud },
@@ -247,14 +194,10 @@ export default function HeroSection() {
             { title: "Choose Location", desc: "Find nearby print shops.", icon: Map },
             { title: "We Print", desc: "High quality prints, always.", icon: ShoppingBag }
           ].map((card, i) => (
-            <motion.div 
-              key={i}
-              variants={cardEntrance}
-              className="min-w-[260px] md:min-w-0"
-            >
+            <div key={i} className="min-w-[260px] md:min-w-0">
               <div className="w-full h-full">
                 <div 
-                  className="group relative w-full h-[140px] md:h-[160px] rounded-[22px] p-5 overflow-hidden transition-all duration-500 cursor-pointer flex flex-col justify-center hover:-translate-y-1 hover:scale-[1.02] hover:bg-[rgba(255,255,255,0.14)]"
+                  className="group relative w-full h-[140px] md:h-[160px] rounded-[22px] p-5 overflow-hidden transition-all duration-300 cursor-pointer flex flex-col justify-center hover:-translate-y-1 hover:scale-[1.02] hover:bg-[rgba(255,255,255,0.14)]"
                   style={{
                     background: "rgba(255,255,255,0.10)",
                     backdropFilter: "blur(20px)",
@@ -263,7 +206,7 @@ export default function HeroSection() {
                   }}
                 >
                   {/* Glass Reflection */}
-                  <div className="absolute inset-0 -translate-x-[150%] skew-x-[-30deg] bg-gradient-to-r from-transparent via-white/5 to-transparent group-hover:animate-glass-shine" />
+                  <div className="hidden md:block absolute inset-0 -translate-x-[150%] skew-x-[-30deg] bg-gradient-to-r from-transparent via-white/5 to-transparent group-hover:animate-glass-shine" />
                   
                   {/* Card Content */}
                   <div className="relative z-10 flex flex-col gap-3">
@@ -275,9 +218,9 @@ export default function HeroSection() {
                   </div>
                 </div>
               </div>
-            </motion.div>
+            </div>
           ))}
-        </motion.div>
+        </div>
       </div>
 
     </section>

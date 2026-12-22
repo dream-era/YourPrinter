@@ -17,6 +17,7 @@ import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { requireShopOwner } from "@/lib/auth/require-shop-owner";
 import { hashPin } from "@/lib/security/pin";
+import { invalidateShopMembershipCache } from "@/lib/auth/membership-cache";
 
 export async function GET(req: NextRequest, props: { params: Promise<{ shopId: string }> }) {
   const params = await props.params;
@@ -135,6 +136,11 @@ export async function POST(req: NextRequest, props: { params: Promise<{ shopId: 
     await supabase.from("profiles").delete().eq("id", createdUser.user.id);
     return NextResponse.json({ error: "Failed to add staff member" }, { status: 500 });
   }
+
+  await invalidateShopMembershipCache(params.shopId, {
+    userId: createdUser.user.id,
+    staffId: staffRow.id,
+  });
 
   return NextResponse.json({ staff: staffRow }, { status: 201 });
 }

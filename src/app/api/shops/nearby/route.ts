@@ -135,6 +135,10 @@ export async function GET(req: NextRequest) {
 
   return NextResponse.json(
     { shops: filteredData },
-    { headers: { "Cache-Control": "no-store" } }
+    {
+      headers: {
+        "Cache-Control": "public, s-maxage=20, stale-while-revalidate=60",
+      },
+    }
   );
 }

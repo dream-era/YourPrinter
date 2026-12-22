@@ -27,6 +27,7 @@
     "drizzle-orm": "^0.39.3",
     "framer-motion": "^12.42.2",
     "inngest": "^3.31.0",
+    "jose": "^6.3.1",
     "jsonwebtoken": "^9.0.3",
     "lucide-react": "^0.475.0",
     "mammoth": "^1.12.0",

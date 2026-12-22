@@ -14,6 +14,7 @@ export const metadata: Metadata = {
 };
 
 import { Toaster } from "sonner";
+import { QueryProvider } from "@/components/providers/QueryProvider";
 
 export default function RootLayout({
   children,
@@ -23,7 +24,7 @@ export default function RootLayout({
   return (
     <html lang="en" className={`${plusJakartaSans.variable} font-sans`}>
       <body className="antialiased bg-gray-50">
-        {children}
+        <QueryProvider>{children}</QueryProvider>
         <Toaster position="top-center" richColors />
       </body>
     </html>

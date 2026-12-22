@@ -10,7 +10,7 @@ function getRedis(): Redis | null {
   if (_redis) return _redis;
   const url = process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.UPSTASH_REDIS_REST_TOKEN;
-  if (!url || !token) {
+  if (!url || !token || url.includes("mock-redis") || url.includes("placeholder")) {
     return null;
   }
   _redis = new Redis({ url, token });

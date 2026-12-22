@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import dynamic from "next/dynamic";
 import { AnimatePresence } from "framer-motion";
 import { 
   Search, 
@@ -9,8 +10,11 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { createClient } from "@/lib/supabase/client";
-import OrderDetailsPanel from "./OrderDetailsPanel";
 import { getDisplayOrderNumber, normalizeOrderSearchQuery } from "@/lib/orders/order-number";
+
+const OrderDetailsPanel = dynamic(() => import("./OrderDetailsPanel"), {
+  ssr: false,
+});
 
 type PrintOptions = {
   color: "bw" | "color";

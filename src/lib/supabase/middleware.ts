@@ -7,6 +7,10 @@ import {
   type VerifiedAppRole,
 } from "@/lib/auth/route-guard";
 import { verifyStaffTokenEdge } from "@/lib/auth/staff-cookie-edge";
+import {
+  extractSupabaseAccessTokenFromCookies,
+  verifySupabaseJwtLocal,
+} from "@/lib/auth/verify-supabase-jwt";
 
 export async function updateSession(request: NextRequest) {
   let supabaseResponse = NextResponse.next({
@@ -50,12 +54,21 @@ export async function updateSession(request: NextRequest) {
     return supabaseResponse;
   }
 
-  let user = null;
+  let user: {
+    id: string;
+    app_metadata?: Record<string, unknown>;
+  } | null = null;
   let role: VerifiedAppRole | null = null;
   try {
     if (hasSupabaseSessionCookie) {
-      const response = await supabase.auth.getUser();
-      user = response.data.user;
+      const accessToken = extractSupabaseAccessTokenFromCookies(request.cookies.getAll());
+      const localUser = accessToken ? await verifySupabaseJwtLocal(accessToken) : null;
+      if (localUser) {
+        user = localUser;
+      } else {
+        const response = await supabase.auth.getUser();
+        user = response.data.user;
+      }
     }
 
     if (user && needsRoleCheck) {

@@ -25,6 +25,7 @@ import {
 import { getDisplayOrderNumber } from "@/lib/orders/order-number";
 import { createNotification, notifyShopTeam } from "@/lib/notifications/create";
 import { issueRefund } from "@/lib/razorpay/refund";
+import { runAfter } from "@/lib/async/after";
 const bodySchema = z.object({
   status: z.enum(["printing", "ready", "completed", "cancelled"]),
   note: z.string().max(300).optional(),
@@ -156,68 +157,71 @@ export async function PATCH(req: NextRequest, props: { params: Promise<{ orderId
     return NextResponse.json({ error: "Failed to update order" }, { status: 500 });
   }
 
-  await supabase.from("order_status_history").insert({
-    order_id: params.orderId,
-    from_status: currentStatus,
-    to_status: nextStatus,
-    changed_by: authResult.userId,
-    note: parsed.data.note ?? (nextStatus === "completed" ? "Handed over at counter" : null),
+  await runAfter(async () => {
+    await supabase.from("order_status_history").insert({
+      order_id: params.orderId,
+      from_status: currentStatus,
+      to_status: nextStatus,
+      changed_by: authResult.userId,
+      note: parsed.data.note ?? (nextStatus === "completed" ? "Handed over at counter" : null),
+    });
+
+    // "Start Printing" also queues the actual print job for the shop's agent
+    // to pick up (see printq-print-agent). This is separate from order.status
+    // because the physical print can still fail for hardware reasons after
+    // the order has already moved to 'printing'.
+    if (nextStatus === "printing") {
+      await supabase.from("print_jobs").insert({
+        order_id: order.id,
+        shop_id: order.shop_id,
+        document_id: order.document_id,
+        status: "queued",
+      });
+    }
+
+    const copy = NOTIFICATION_COPY[nextStatus];
+    if (copy) {
+      const displayOrderNumber = getDisplayOrderNumber({
+        id: order.id,
+        daily_order_number: (updatedOrder as { daily_order_number?: string | null }).daily_order_number,
+      });
+
+      await Promise.all([
+        createNotification({
+          userId: order.student_id,
+          orderId: order.id,
+          type: copy.type,
+          title: copy.title,
+          body:
+            nextStatus === "ready"
+              ? `Order #${displayOrderNumber} is ready. Show your order number or receipt at the counter.`
+              : undefined,
+          data: {
+            orderId: order.id,
+            orderNumber: displayOrderNumber,
+            status: nextStatus,
+            url: `/customer/order/${order.id}`,
+          },
+        }),
+        notifyShopTeam({
+          shopId: order.shop_id,
+          orderId: order.id,
+          type: copy.type,
+          title: `Order #${displayOrderNumber} moved to ${nextStatus}`,
+          body: `Status updated from ${currentStatus} to ${nextStatus}.`,
+          excludeUserId: authResult.userId,
+          data: {
+            orderId: order.id,
+            orderNumber: displayOrderNumber,
+            shopId: order.shop_id,
+            status: nextStatus,
+            shopNotification: true,
+            url: `/shop/orders?orderId=${order.id}`,
+          },
+        }),
+      ]);
+    }
   });
-
-  // "Start Printing" also queues the actual print job for the shop's agent
-  // to pick up (see printq-print-agent). This is separate from order.status
-  // because the physical print can still fail for hardware reasons after
-  // the order has already moved to 'printing'.
-  if (nextStatus === "printing") {
-    await supabase.from("print_jobs").insert({
-      order_id: order.id,
-      shop_id: order.shop_id,
-      document_id: order.document_id,
-      status: "queued",
-    });
-  }
-
-  const copy = NOTIFICATION_COPY[nextStatus];
-  if (copy) {
-    const displayOrderNumber = getDisplayOrderNumber({
-      id: order.id,
-      daily_order_number: (updatedOrder as { daily_order_number?: string | null }).daily_order_number,
-    });
-
-    await createNotification({
-      userId: order.student_id,
-      orderId: order.id,
-      type: copy.type,
-      title: copy.title,
-      body:
-        nextStatus === "ready"
-          ? `Order #${displayOrderNumber} is ready. Show your order number or receipt at the counter.`
-          : undefined,
-      data: {
-        orderId: order.id,
-        orderNumber: displayOrderNumber,
-        status: nextStatus,
-        url: `/customer/order/${order.id}`,
-      },
-    });
-
-    await notifyShopTeam({
-      shopId: order.shop_id,
-      orderId: order.id,
-      type: copy.type,
-      title: `Order #${displayOrderNumber} moved to ${nextStatus}`,
-      body: `Status updated from ${currentStatus} to ${nextStatus}.`,
-      excludeUserId: authResult.userId,
-      data: {
-        orderId: order.id,
-        orderNumber: displayOrderNumber,
-        shopId: order.shop_id,
-        status: nextStatus,
-        shopNotification: true,
-        url: `/shop/orders?orderId=${order.id}`,
-      },
-    });
-  }
 
   return NextResponse.json({ order: updatedOrder });
 }

@@ -282,6 +282,10 @@ function createE2EHarness() {
         orderBy = { col, ascending };
         return builder;
       },
+      limit(count) {
+        rangeBounds = [0, Math.max(0, count - 1)];
+        return builder;
+      },
       range(from, to) {
         rangeBounds = [from, to];
         return builder;

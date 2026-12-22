@@ -1,6 +1,7 @@
 {
   "framework": "nextjs",
   "cleanUrls": true,
+  "regions": ["icn1"],
   "crons": [
     { "path": "/api/cron/reconcile-orders", "schedule": "0 2 * * *" },
     { "path": "/api/cron/settle-commissions", "schedule": "0 3 * * 1" }

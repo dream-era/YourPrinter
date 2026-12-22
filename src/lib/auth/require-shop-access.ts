@@ -20,6 +20,16 @@ import {
   STAFF_SESSION_COOKIE,
   verifyStaffToken,
 } from "@/lib/auth/staff-jwt";
+import {
+  extractSupabaseAccessTokenFromCookies,
+  verifySupabaseJwtLocal,
+} from "@/lib/auth/verify-supabase-jwt";
+import {
+  getCachedShopMembership,
+  getCachedStaffActive,
+  setCachedShopMembership,
+  setCachedStaffActive,
+} from "@/lib/auth/membership-cache";
 
 export type ShopRole = "owner" | "manager" | "printer_operator" | "cashier";
 
@@ -90,19 +100,39 @@ export async function requireShopAccess(
 
   // Attempt 1: Supabase Auth session (Bearer token or cookie session).
   if (bearerToken) {
-    const { data: userData } = await supabase.auth.getUser(bearerToken);
-    if (userData?.user) {
-      userId = userData.user.id;
+    const localUser = await verifySupabaseJwtLocal(bearerToken);
+    if (localUser) {
+      userId = localUser.id;
+    } else {
+      const { data: userData } = await supabase.auth.getUser(bearerToken);
+      if (userData?.user) {
+        userId = userData.user.id;
+      }
     }
   } else {
-    const supabaseServer = await createClient();
-    const { data: userData } = await supabaseServer.auth.getUser();
-    if (userData?.user) {
-      userId = userData.user.id;
+    const cookieList = typeof req.cookies?.getAll === "function" ? req.cookies.getAll() : [];
+    const cookieToken = extractSupabaseAccessTokenFromCookies(cookieList);
+    const localUser = cookieToken ? await verifySupabaseJwtLocal(cookieToken) : null;
+    if (localUser) {
+      userId = localUser.id;
+    } else {
+      const supabaseServer = await createClient();
+      const { data: userData } = await supabaseServer.auth.getUser();
+      if (userData?.user) {
+        userId = userData.user.id;
+      }
     }
   }
 
   if (userId) {
+    const cachedMembership = await getCachedShopMembership(shopId, userId);
+    if (cachedMembership) {
+      if (cachedMembership.allowed && cachedMembership.role) {
+        return { ok: true, userId, role: cachedMembership.role, authType: "supabase" };
+      }
+      return { ok: false, status: 403, error: "You do not have access to this shop" };
+    }
+
     const [{ data: shop }, { data: staffRow }] = await Promise.all([
       supabase
         .from("shops")
@@ -119,13 +149,17 @@ export async function requireShopAccess(
     ]);
 
     if (shop?.owner_id === userId) {
+      await setCachedShopMembership(shopId, userId, { allowed: true, role: "owner" });
       return { ok: true, userId, role: "owner", authType: "supabase" };
     }
 
     if (staffRow) {
-      return { ok: true, userId, role: staffRow.role as ShopRole, authType: "supabase" };
+      const role = staffRow.role as ShopRole;
+      await setCachedShopMembership(shopId, userId, { allowed: true, role });
+      return { ok: true, userId, role, authType: "supabase" };
     }
 
+    await setCachedShopMembership(shopId, userId, { allowed: false });
     return { ok: false, status: 403, error: "You do not have access to this shop" };
   }
 
@@ -138,6 +172,19 @@ export async function requireShopAccess(
         return { ok: false, status: 403, error: "This session is for a different shop" };
       }
 
+      const cachedStaff = await getCachedStaffActive(shopId, staffPayload.staffId);
+      if (cachedStaff) {
+        if (!cachedStaff.active) {
+          return { ok: false, status: 401, error: "Staff session no longer valid" };
+        }
+        return {
+          ok: true,
+          userId: staffPayload.userId,
+          role: (cachedStaff.role ?? staffPayload.role) as ShopRole,
+          authType: "staff_pin",
+        };
+      }
+
       // Re-check the staff row is still active and belongs to this shop.
       const { data: staffRow } = await supabase
         .from("shop_staff")
@@ -147,8 +194,14 @@ export async function requireShopAccess(
         .maybeSingle();
 
       if (!staffRow?.active) {
+        await setCachedStaffActive(shopId, staffPayload.staffId, { active: false });
         return { ok: false, status: 401, error: "Staff session no longer valid" };
       }
+
+      await setCachedStaffActive(shopId, staffPayload.staffId, {
+        active: true,
+        role: staffRow.role,
+      });
 
       return {
         ok: true,

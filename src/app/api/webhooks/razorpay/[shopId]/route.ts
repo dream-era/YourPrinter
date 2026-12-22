@@ -20,6 +20,7 @@ import { verifyHmacSignature } from "@/lib/security/encryption";
 import { markOrderPaid } from "@/lib/orders/mark-paid";
 
 import { checkRateLimit, getStrictLimiter } from "@/lib/security/rate-limit";
+import { runAfter } from "@/lib/async/after";
 
 export async function POST(req: NextRequest, props: { params: Promise<{ shopId: string }> }) {
   const params = await props.params;
@@ -63,53 +64,55 @@ export async function POST(req: NextRequest, props: { params: Promise<{ shopId: 
 
   const supabase = getServiceRoleClient();
 
-  switch (event.event) {
-    case "payment.captured": {
-      const payment = event.payload?.payment?.entity;
-      const razorpayOrderId = payment?.order_id;
-      if (!razorpayOrderId || !payment?.id) break;
-      if (payment.status && payment.status !== "captured") break;
-      if (payment.currency && payment.currency !== "INR") break;
+  await runAfter(async () => {
+    switch (event.event) {
+      case "payment.captured": {
+        const payment = event.payload?.payment?.entity;
+        const razorpayOrderId = payment?.order_id;
+        if (!razorpayOrderId || !payment?.id) break;
+        if (payment.status && payment.status !== "captured") break;
+        if (payment.currency && payment.currency !== "INR") break;
 
-      const { data: order } = await supabase
-        .from("orders")
-        .select("id, shop_id, status, amount_paise, razorpay_order_id, document_id, student_id")
-        .eq("razorpay_order_id", razorpayOrderId)
-        .maybeSingle();
+        const { data: order } = await supabase
+          .from("orders")
+          .select("id, shop_id, status, amount_paise, razorpay_order_id, document_id, student_id")
+          .eq("razorpay_order_id", razorpayOrderId)
+          .maybeSingle();
 
-      if (
-        order &&
-        order.shop_id === shopId &&
-        order.razorpay_order_id === razorpayOrderId &&
-        typeof payment.amount === "number" &&
-        payment.amount === order.amount_paise
-      ) {
-        await markOrderPaid({
-          orderId: order.id,
-          razorpayPaymentId: payment.id,
-        });
+        if (
+          order &&
+          order.shop_id === shopId &&
+          order.razorpay_order_id === razorpayOrderId &&
+          typeof payment.amount === "number" &&
+          payment.amount === order.amount_paise
+        ) {
+          await markOrderPaid({
+            orderId: order.id,
+            razorpayPaymentId: payment.id,
+          });
+        }
+        break;
       }
-      break;
+
+      case "payment.failed": {
+        const payment = event.payload?.payment?.entity;
+        const razorpayOrderId = payment?.order_id;
+        if (!razorpayOrderId) break;
+
+        await supabase
+          .from("orders")
+          .update({ status: "failed" })
+          .eq("razorpay_order_id", razorpayOrderId)
+          .eq("shop_id", shopId)
+          .eq("status", "pending_payment");
+        break;
+      }
+
+      default:
+        // Unhandled event types are acknowledged but ignored.
+        break;
     }
-
-    case "payment.failed": {
-      const payment = event.payload?.payment?.entity;
-      const razorpayOrderId = payment?.order_id;
-      if (!razorpayOrderId) break;
-
-      await supabase
-        .from("orders")
-        .update({ status: "failed" })
-        .eq("razorpay_order_id", razorpayOrderId)
-        .eq("shop_id", shopId)
-        .eq("status", "pending_payment");
-      break;
-    }
-
-    default:
-      // Unhandled event types are acknowledged but ignored.
-      break;
-  }
+  });
 
   // Razorpay expects a 2xx quickly — always acknowledge once verified,
   // even for event types we don't act on, or Razorpay will keep retrying.

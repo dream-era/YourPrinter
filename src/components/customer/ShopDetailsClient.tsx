@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import Image from "next/image";
 import { useRouter } from "next/navigation";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion } from "framer-motion";
 import { 
   ArrowLeft, Share, Heart, MapPin, Star, Phone, Navigation,
@@ -45,49 +46,44 @@ const SERVICE_ICONS: Record<string, React.ReactNode> = {
 
 export default function ShopDetailsClient({ shopId }: { shopId: string }) {
   const router = useRouter();
-  const [shop, setShop] = useState<ShopDetails | null>(null);
-  const [loading, setLoading] = useState(true);
+  const queryClient = useQueryClient();
   const [isFavorite, setIsFavorite] = useState(false);
 
+  const { data: shop = null, isPending: loading } = useQuery<ShopDetails | null>({
+    queryKey: ["shop-details", shopId],
+    staleTime: 20_000,
+    queryFn: async () => {
+      const res = await fetch(`/api/shops/${shopId}`);
+      if (!res.ok) throw new Error("Shop not found");
+      return (await res.json()) as ShopDetails;
+    },
+  });
+
   useEffect(() => {
-    let mounted = true;
-    const fetchShop = async () => {
-      try {
-        const res = await fetch(`/api/shops/${shopId}`);
-        if (!res.ok) throw new Error("Shop not found");
-        const data = await res.json();
-        if (mounted) setShop(data);
-      } catch (e) {
-        console.error(e);
-      } finally {
-        if (mounted) setLoading(false);
-      }
-    };
-
-    fetchShop();
-
     // Subscribe to realtime queue_status updates
     const supabase = createClient();
     const channel = supabase
       .channel(`shop-${shopId}`)
       .on("postgres_changes", { event: "UPDATE", schema: "public", table: "shops", filter: `id=eq.${shopId}` }, (payload) => {
-        if (mounted) {
-          setShop((prev) => {
-            if (!prev) return prev;
-            return {
-              ...prev,
-              queueStatus: payload.new.queue_status === "busy" ? "Busy" : payload.new.queue_status === "moderate" ? "Moderate" : "Quiet"
-            };
-          });
-        }
+        queryClient.setQueryData<ShopDetails | null>(["shop-details", shopId], (prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            queueStatus:
+              payload.new.queue_status === "busy"
+                ? "Busy"
+                : payload.new.queue_status === "moderate"
+                  ? "Moderate"
+                  : "Quiet",
+          };
+        });
       })
       .subscribe();
 
     return () => {
-      mounted = false;
       supabase.removeChannel(channel);
     };
-  }, [shopId]);
+  }, [queryClient, shopId]);
 
   if (loading) {
     return (

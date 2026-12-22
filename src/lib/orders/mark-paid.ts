@@ -11,6 +11,7 @@ import { getServiceRoleClient } from "@/lib/supabase/server";
 import { notifyShopTeam } from "@/lib/notifications/create";
 import { maybeAutoAdvanceToPrinting } from "@/lib/orders/auto-advance";
 import { getDisplayOrderNumber } from "@/lib/orders/order-number";
+import { runAfter } from "@/lib/async/after";
 
 export interface MarkPaidResult {
   changed: boolean;
@@ -148,93 +149,97 @@ export async function markOrderPaid(params: {
     return { changed: false, status: "unknown" };
   }
 
-  await supabase.from("order_status_history").insert({
-    order_id: updated.id,
-    from_status: "pending_payment",
-    to_status: "accepted",
-    changed_by: null,
-    note: "Payment confirmed",
-  });
+  // Run post-payment bookkeeping, notifications, and agent auto-advance inside
+  // Next.js `after()` so /api/payments/verify and webhooks respond immediately.
+  await runAfter(async () => {
+    await supabase.from("order_status_history").insert({
+      order_id: updated.id,
+      from_status: "pending_payment",
+      to_status: "accepted",
+      changed_by: null,
+      note: "Payment confirmed",
+    });
 
-  // Record platform commission only once payment is verified & accepted.
-  const { data: existingLedger } = await supabase
-    .from("platform_commission_ledger")
-    .select("id")
-    .eq("order_id", updated.id)
-    .maybeSingle();
-
-  if (!existingLedger && typeof updated.amount_paise === "number") {
-    const { data: paymentSettings } = await supabase
-      .from("shop_payment_settings")
-      .select("commission_bps")
-      .eq("shop_id", updated.shop_id)
+    // Record platform commission only once payment is verified & accepted.
+    const { data: existingLedger } = await supabase
+      .from("platform_commission_ledger")
+      .select("id")
+      .eq("order_id", updated.id)
       .maybeSingle();
 
-    const commissionBps = paymentSettings?.commission_bps ?? 1000;
-    const commissionPaise = Math.round((updated.amount_paise * commissionBps) / 10000);
-    await supabase.from("platform_commission_ledger").insert({
-      shop_id: updated.shop_id,
-      order_id: updated.id,
-      order_amount_paise: updated.amount_paise,
-      commission_bps: commissionBps,
-      commission_paise: commissionPaise,
+    if (!existingLedger && typeof updated.amount_paise === "number") {
+      const { data: paymentSettings } = await supabase
+        .from("shop_payment_settings")
+        .select("commission_bps")
+        .eq("shop_id", updated.shop_id)
+        .maybeSingle();
+
+      const commissionBps = paymentSettings?.commission_bps ?? 1000;
+      const commissionPaise = Math.round((updated.amount_paise * commissionBps) / 10000);
+      await supabase.from("platform_commission_ledger").insert({
+        shop_id: updated.shop_id,
+        order_id: updated.id,
+        order_amount_paise: updated.amount_paise,
+        commission_bps: commissionBps,
+        commission_paise: commissionPaise,
+      });
+    }
+
+    // Enrich notification metadata safely without exposing document contents or payment secrets
+    const [{ data: studentProfile }, { data: docRow }] = await Promise.all([
+      supabase
+        .from("profiles")
+        .select("full_name")
+        .eq("id", updated.student_id)
+        .maybeSingle(),
+      supabase
+        .from("documents")
+        .select("original_filename, page_count")
+        .eq("id", updated.document_id)
+        .maybeSingle(),
+    ]);
+
+    const customerName = studentProfile?.full_name?.trim() || "Customer";
+    const orderNumber = getDisplayOrderNumber({
+      id: updated.id,
+      daily_order_number: updated.daily_order_number,
+      order_number: (updated as { order_number?: string | null }).order_number,
     });
-  }
+    const documentName = docRow?.original_filename || "Print Document";
+    const pageCount = Number(docRow?.page_count || 1);
+    const copies = Number((updated.print_options as any)?.copies || 1);
+    const amountPaise = Number(updated.amount_paise || 0);
 
-  // Enrich notification metadata safely without exposing document contents or payment secrets
-  const [{ data: studentProfile }, { data: docRow }] = await Promise.all([
-    supabase
-      .from("profiles")
-      .select("full_name")
-      .eq("id", updated.student_id)
-      .maybeSingle(),
-    supabase
-      .from("documents")
-      .select("original_filename, page_count")
-      .eq("id", updated.document_id)
-      .maybeSingle(),
-  ]);
-
-  const customerName = studentProfile?.full_name?.trim() || "Customer";
-  const orderNumber = getDisplayOrderNumber({
-    id: updated.id,
-    daily_order_number: updated.daily_order_number,
-    order_number: (updated as { order_number?: string | null }).order_number,
-  });
-  const documentName = docRow?.original_filename || "Print Document";
-  const pageCount = Number(docRow?.page_count || 1);
-  const copies = Number((updated.print_options as any)?.copies || 1);
-  const amountPaise = Number(updated.amount_paise || 0);
-
-  await notifyShopTeam({
-    shopId: updated.shop_id,
-    orderId: updated.id,
-    type: "new_order",
-    title: "New Print Order Received!",
-    body: `You received a new print order from ${customerName} (#${orderNumber} · ₹${(amountPaise / 100).toFixed(2)}).`,
-    requiredPermission: "orders:view",
-    data: {
-      orderId: updated.id,
-      orderNumber,
-      dailyOrderNumber: updated.daily_order_number ?? null,
-      dailyOrderDate: updated.daily_order_date ?? null,
+    await notifyShopTeam({
       shopId: updated.shop_id,
-      customerName,
-      documentName,
-      pageCount,
-      copies,
-      amountPaise,
-      paymentStatus: "paid",
-      createdAt: now,
-      url: `/shop/orders?orderId=${updated.id}`,
-    },
-  });
+      orderId: updated.id,
+      type: "new_order",
+      title: "New Print Order Received!",
+      body: `You received a new print order from ${customerName} (#${orderNumber} · ₹${(amountPaise / 100).toFixed(2)}).`,
+      requiredPermission: "orders:view",
+      data: {
+        orderId: updated.id,
+        orderNumber,
+        dailyOrderNumber: updated.daily_order_number ?? null,
+        dailyOrderDate: updated.daily_order_date ?? null,
+        shopId: updated.shop_id,
+        customerName,
+        documentName,
+        pageCount,
+        copies,
+        amountPaise,
+        paymentStatus: "paid",
+        createdAt: now,
+        url: `/shop/orders?orderId=${updated.id}`,
+      },
+    });
 
-  await maybeAutoAdvanceToPrinting({
-    orderId: updated.id,
-    shopId: updated.shop_id,
-    documentId: updated.document_id,
-    studentId: updated.student_id,
+    await maybeAutoAdvanceToPrinting({
+      orderId: updated.id,
+      shopId: updated.shop_id,
+      documentId: updated.document_id,
+      studentId: updated.student_id,
+    });
   });
 
   return {

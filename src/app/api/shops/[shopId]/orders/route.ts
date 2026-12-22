@@ -11,8 +11,8 @@ export async function GET(req: NextRequest, props: { params: Promise<{ shopId: s
   }
 
   const { searchParams } = new URL(req.url);
-  const page = parseInt(searchParams.get("page") || "1");
-  const limit = parseInt(searchParams.get("limit") || "20");
+  const page = Math.max(1, parseInt(searchParams.get("page") || "1", 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(searchParams.get("limit") || "20", 10) || 20));
   const search = searchParams.get("search") || "";
   const filter = searchParams.get("filter") || "all";
 
@@ -22,7 +22,10 @@ export async function GET(req: NextRequest, props: { params: Promise<{ shopId: s
     let query = supabase
       .from("orders")
       .select(
-        `*,
+        `id, shop_id, student_id, document_id, status, created_at, paid_at, accepted_at,
+         printing_started_at, ready_at, completed_at, cancelled_at, print_options,
+         amount_paise, refunded_amount_paise, razorpay_payment_id, daily_order_number,
+         daily_order_date,
          student:profiles!orders_student_id_fkey (full_name, phone),
          document:documents (id, original_filename, page_count, mime_type, size_bytes)`,
         { count: "exact" }

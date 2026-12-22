@@ -13,6 +13,14 @@
 import { NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
+import {
+  extractSupabaseAccessTokenFromCookies,
+  verifySupabaseJwtLocal,
+} from "@/lib/auth/verify-supabase-jwt";
+import {
+  getCachedShopMembership,
+  setCachedShopMembership,
+} from "@/lib/auth/membership-cache";
 
 export type RequireShopOwnerResult =
   | { ok: true; userId: string }
@@ -25,25 +33,44 @@ export async function requireShopOwner(
   let userId: string | undefined;
 
   const authHeader = req.headers.get("authorization");
-  const token = authHeader?.replace("Bearer ", "");
+  const token = authHeader?.replace("Bearer ", "").trim();
 
   if (token) {
-    const supabaseService = getServiceRoleClient();
-    const { data: userData } = await supabaseService.auth.getUser(token);
-    if (userData?.user) {
-      userId = userData.user.id;
+    const localUser = await verifySupabaseJwtLocal(token);
+    if (localUser) {
+      userId = localUser.id;
+    } else {
+      const supabaseService = getServiceRoleClient();
+      const { data: userData } = await supabaseService.auth.getUser(token);
+      if (userData?.user) {
+        userId = userData.user.id;
+      }
     }
   } else {
-    // Fallback to cookie-based session
-    const supabaseServer = await createClient();
-    const { data: userData } = await supabaseServer.auth.getUser();
-    if (userData?.user) {
-      userId = userData.user.id;
+    const cookieList = typeof req.cookies?.getAll === "function" ? req.cookies.getAll() : [];
+    const cookieToken = extractSupabaseAccessTokenFromCookies(cookieList);
+    const localUser = cookieToken ? await verifySupabaseJwtLocal(cookieToken) : null;
+    if (localUser) {
+      userId = localUser.id;
+    } else {
+      const supabaseServer = await createClient();
+      const { data: userData } = await supabaseServer.auth.getUser();
+      if (userData?.user) {
+        userId = userData.user.id;
+      }
     }
   }
 
   if (!userId) {
     return { ok: false, status: 401, error: "Missing or invalid auth session" };
+  }
+
+  const cached = await getCachedShopMembership(shopId, userId);
+  if (cached) {
+    if (cached.allowed && cached.role === "owner") {
+      return { ok: true, userId };
+    }
+    return { ok: false, status: 403, error: "You do not own this shop" };
   }
 
   const supabase = getServiceRoleClient();
@@ -57,9 +84,12 @@ export async function requireShopOwner(
     return { ok: false, status: 404, error: "Shop not found" };
   }
 
-  if (shop.owner_id !== userId) {
-    return { ok: false, status: 403, error: "You do not own this shop" };
+  const isOwner = shop.owner_id === userId;
+  if (isOwner) {
+    await setCachedShopMembership(shopId, userId, { allowed: true, role: "owner" });
+    return { ok: true, userId };
   }
 
-  return { ok: true, userId };
+  await setCachedShopMembership(shopId, userId, { allowed: false });
+  return { ok: false, status: 403, error: "You do not own this shop" };
 }

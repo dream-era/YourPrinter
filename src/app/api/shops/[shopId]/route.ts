@@ -144,7 +144,11 @@ export async function GET(_req: NextRequest, props: { params: Promise<{ shopId: 
       orderReady: eligibility.orderReady,
       paymentUnavailableReason: eligibility.unavailableReason,
     },
-    { headers: { "Cache-Control": "no-store" } }
+    {
+      headers: {
+        "Cache-Control": "public, s-maxage=20, stale-while-revalidate=60",
+      },
+    }
   );
 }
 
