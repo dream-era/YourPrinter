@@ -13,7 +13,8 @@ export interface MapShop {
   image: string;
   latitude: number;
   longitude: number;
-  rating: number;
+  rating: number | null;
+  ratingCount: number;
   distanceKm: number | null;
   estimatedWaitMins: number;
   queueStatus: QueueStatus;
@@ -105,7 +106,8 @@ export function useMapShops(
         image: d.logo_url || "",
         latitude: Number(d.latitude) || 0,
         longitude: Number(d.longitude) || 0,
-        rating: d.rating || 4.5,
+        rating: typeof d.rating === "number" ? d.rating : null,
+        ratingCount: typeof d.rating_count === "number" ? d.rating_count : 0,
         distanceKm:
           typeof d.distance_meters === "number"
             ? Math.max(0.1, parseFloat((d.distance_meters / 1000).toFixed(1)))

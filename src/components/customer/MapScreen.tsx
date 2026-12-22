@@ -24,6 +24,7 @@ import { motion } from "framer-motion";
 import { createClient } from "@/lib/supabase/client";
 import { useMapShops, MapShop } from "@/features/discovery/use-map-shops";
 import ShopInfoCard from "./ShopInfoCard";
+import ShopStarRater, { type RatingUpdateResult } from "./ShopStarRater";
 
 const ShopMapCanvas = dynamic(() => import("./ShopMapCanvas"), {
   ssr: false,
@@ -71,6 +72,7 @@ export default function MapScreen() {
   // Location permission states: idle | requested | granted | denied | manual
   const [locationStatus, setLocationStatus] = useState<"idle" | "requested" | "granted" | "denied" | "manual">("idle");
   const [isGeocoding, setIsGeocoding] = useState(false);
+  const [ratingOverrides, setRatingOverrides] = useState<Record<string, RatingUpdateResult>>({});
 
   // Recent real shops & active order count from Supabase (RLS-scoped)
   const [recentShops, setRecentShops] = useState<RecentShopItem[]>([]);
@@ -635,7 +637,12 @@ export default function MapScreen() {
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-1 gap-3.5">
-                {filteredShops.map((shop) => (
+                {filteredShops.map((shop) => {
+                  const liveRating = ratingOverrides[shop.id];
+                  const displayAvg = liveRating ? liveRating.ratingAvg : shop.rating;
+                  const displayCount = liveRating ? liveRating.ratingCount : shop.ratingCount;
+
+                  return (
                   <article
                     key={shop.id}
                     className={`bg-white rounded-3xl p-4 border transition-all shadow-xs ${
@@ -668,7 +675,16 @@ export default function MapScreen() {
                           </Link>
                           <span className="inline-flex items-center gap-1 bg-[#E9F0FF] px-2 py-0.5 rounded-lg shrink-0 text-xs font-bold text-slate-900">
                             <Star className="w-3 h-3 text-[#2A5BE9] fill-[#2A5BE9]" />
-                            {shop.rating}
+                            {displayAvg !== null ? (
+                              <>
+                                {displayAvg.toFixed(1)}
+                                <span className="text-[10px] font-semibold text-slate-500">
+                                  ({displayCount})
+                                </span>
+                              </>
+                            ) : (
+                              "New"
+                            )}
                           </span>
                         </div>
 
@@ -720,7 +736,20 @@ export default function MapScreen() {
                       </div>
                     </div>
 
-                    <div className="mt-3.5 grid grid-cols-2 gap-2.5">
+                    <div className="mt-3">
+                      <ShopStarRater
+                        shopId={shop.id}
+                        shopName={shop.name}
+                        initialRating={displayAvg}
+                        initialCount={displayCount}
+                        variant="inline"
+                        onRated={(next) =>
+                          setRatingOverrides((prev) => ({ ...prev, [shop.id]: next }))
+                        }
+                      />
+                    </div>
+
+                    <div className="mt-3 grid grid-cols-2 gap-2.5">
                       <Link
                         href={`/customer/shops/${shop.id}`}
                         className="min-h-[44px] px-3 rounded-2xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-bold text-xs sm:text-sm flex items-center justify-center transition-colors"
@@ -745,7 +774,8 @@ export default function MapScreen() {
                       )}
                     </div>
                   </article>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

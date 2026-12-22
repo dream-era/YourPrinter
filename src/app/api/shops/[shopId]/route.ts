@@ -20,6 +20,7 @@ export async function GET(_req: NextRequest, props: { params: Promise<{ shopId: 
   const [
     { data: shop, error },
     { count: activeOrderCount },
+    ratingSummaryRes,
   ] = await Promise.all([
     supabase
       .from("shops")
@@ -34,6 +35,12 @@ export async function GET(_req: NextRequest, props: { params: Promise<{ shopId: 
       .eq("shop_id", params.shopId)
       .in("status", ["accepted", "printing"])
       .gte("created_at", twoHoursAgoIso),
+    Promise.resolve(
+      supabase
+        .from("shop_ratings")
+        .select("stars")
+        .eq("shop_id", params.shopId)
+    ).catch(() => ({ data: null, error: null })),
   ]);
 
   if (error || !shop) {
@@ -112,6 +119,20 @@ export async function GET(_req: NextRequest, props: { params: Promise<{ shopId: 
     services.push("B&W", "Color");
   }
 
+  const ratingRows = Array.isArray((ratingSummaryRes as { data?: unknown[] } | null)?.data)
+    ? ((ratingSummaryRes as { data: Array<{ stars?: number }> }).data)
+    : [];
+  const ratingCount = ratingRows.length;
+  const ratingAvg =
+    ratingCount > 0
+      ? Number(
+          (
+            ratingRows.reduce((sum, row) => sum + Number(row.stars || 0), 0) /
+            ratingCount
+          ).toFixed(1)
+        )
+      : null;
+
   return NextResponse.json(
     {
       id: shop.id,
@@ -125,8 +146,8 @@ export async function GET(_req: NextRequest, props: { params: Promise<{ shopId: 
       latitude: shop.latitude,
       longitude: shop.longitude,
       phone: shop.contact_phone || "N/A",
-      rating: null,
-      rating_count: 0,
+      rating: ratingAvg,
+      rating_count: ratingCount,
       distanceKm: 0, // Distance is computed client-side or needs lat/lng params
       estimatedWaitMins,
       queueStatus,

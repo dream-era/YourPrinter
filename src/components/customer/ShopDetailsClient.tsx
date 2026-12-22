@@ -10,6 +10,7 @@ import {
   Clock, Zap, FileText, Palette, Book, Layers, ScanFace
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
+import ShopStarRater from "./ShopStarRater";
 
 interface ShopDetails {
   id: string;
@@ -18,7 +19,7 @@ interface ShopDetails {
   latitude: number;
   longitude: number;
   phone: string;
-  rating: number;
+  rating: number | null;
   rating_count: number;
   distanceKm: number;
   estimatedWaitMins: number;
@@ -197,7 +198,9 @@ export default function ShopDetailsClient({ shopId }: { shopId: string }) {
           <h1 className="text-2xl font-bold text-slate-900 leading-tight pr-4">{shop.name}</h1>
           <div className="flex items-center gap-1 shrink-0 pt-1">
             <Star className="w-5 h-5 fill-blue-600 text-blue-600" />
-            <span className="font-bold text-slate-900">{(shop.rating || 0).toFixed(1)}</span>
+            <span className="font-bold text-slate-900">
+              {shop.rating !== null && shop.rating !== undefined ? shop.rating.toFixed(1) : "New"}
+            </span>
             <span className="text-slate-500 text-sm">({shop.rating_count || 0})</span>
           </div>
         </div>
@@ -232,6 +235,26 @@ export default function ShopDetailsClient({ shopId }: { shopId: string }) {
             </div>
           )}
         </div>
+
+        {/* Optional Quick Star Rating */}
+        <ShopStarRater
+          shopId={shop.id}
+          shopName={shop.name}
+          initialRating={shop.rating}
+          initialCount={shop.rating_count || 0}
+          variant="card"
+          onRated={(next) => {
+            queryClient.setQueryData<ShopDetails | null>(["shop-details", shopId], (prev) =>
+              prev
+                ? {
+                    ...prev,
+                    rating: next.ratingAvg,
+                    rating_count: next.ratingCount,
+                  }
+                : prev
+            );
+          }}
+        />
 
         {/* Services */}
         <div className="mb-8">

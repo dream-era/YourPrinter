@@ -72,19 +72,29 @@ export async function GET(req: NextRequest) {
     .eq("status", "active")
     .limit(500);
 
-  const [primaryRes, { data: paymentRows }, { data: pricingRows }, { data: shopMetaRows }] =
-    await Promise.all([
-      hasCoords
-        ? supabase.rpc("shops_nearby", {
-            lat,
-            lng,
-            radius_meters: Math.min(Math.max(radius, 500), 25000),
-          })
-        : Promise.resolve({ data: null, error: null }),
-      paymentQuery,
-      pricingQuery,
-      shopsMetaQuery,
-    ]);
+  const ratingsQuery = Promise.resolve(
+    supabase.from("shop_ratings").select("shop_id, stars").limit(2000)
+  ).catch(() => ({ data: null, error: null }));
+
+  const [
+    primaryRes,
+    { data: paymentRows },
+    { data: pricingRows },
+    { data: shopMetaRows },
+    ratingsRes,
+  ] = await Promise.all([
+    hasCoords
+      ? supabase.rpc("shops_nearby", {
+          lat,
+          lng,
+          radius_meters: Math.min(Math.max(radius, 500), 25000),
+        })
+      : Promise.resolve({ data: null, error: null }),
+    paymentQuery,
+    pricingQuery,
+    shopsMetaQuery,
+    ratingsQuery,
+  ]);
 
   if (hasCoords && primaryRes.error) {
     return NextResponse.json(
@@ -133,16 +143,33 @@ export async function GET(req: NextRequest) {
   const paymentByShop = new Map(resolvedPayRows.map((row: any) => [row.shop_id, row]));
   const pricingShopIds = new Set(resolvedPricingRows.map((row: any) => row.shop_id));
 
+  const ratingAggByShop = new Map<string, { sum: number; count: number }>();
+  const rawRatings = Array.isArray((ratingsRes as { data?: unknown[] } | null)?.data)
+    ? ((ratingsRes as { data: Array<{ shop_id?: string; stars?: number }> }).data)
+    : [];
+  for (const r of rawRatings) {
+    if (!r.shop_id || typeof r.stars !== "number") continue;
+    const prev = ratingAggByShop.get(r.shop_id) || { sum: 0, count: 0 };
+    prev.sum += r.stars;
+    prev.count += 1;
+    ratingAggByShop.set(r.shop_id, prev);
+  }
+
   let enriched = rawRows.map((shop: any) => {
     const meta = shopMetaById.get(shop.id);
     const pricingRow = pricingByShop.get(shop.id);
     const hoursStatus = evaluateBusinessHours(shop.business_hours ?? meta?.business_hours);
     const { startingPricePaise, services } = summarizeShopPricingAndServices(pricingRow);
+    const agg = ratingAggByShop.get(shop.id);
+    const ratingAvg = agg && agg.count > 0 ? Number((agg.sum / agg.count).toFixed(1)) : null;
+    const ratingCount = agg?.count ?? 0;
 
     if (typeof shop.accepting_orders === "boolean") {
       return {
         ...shop,
         address: shop.address ?? meta?.address ?? "",
+        rating: ratingAvg,
+        rating_count: ratingCount,
         is_open_now: hoursStatus.isOpenNow,
         is_24_7: hoursStatus.is247,
         hours_label: hoursStatus.hoursLabel,
@@ -163,6 +190,8 @@ export async function GET(req: NextRequest) {
       ...shop,
       distance_meters: typeof shop.distance_meters === "number" ? shop.distance_meters : null,
       crowd_level: shop.crowd_level || "low",
+      rating: ratingAvg,
+      rating_count: ratingCount,
       payment_ready: eligibility.paymentReady,
       payment_status: eligibility.paymentStatus,
       payment_mode: eligibility.paymentMode,

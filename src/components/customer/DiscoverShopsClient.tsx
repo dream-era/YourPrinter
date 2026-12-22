@@ -22,6 +22,7 @@ import {
 import { toast } from "sonner";
 import { useMapShops, type MapShop } from "@/features/discovery/use-map-shops";
 import ShopInfoCard from "./ShopInfoCard";
+import ShopStarRater, { type RatingUpdateResult } from "./ShopStarRater";
 
 const ShopMapCanvas = dynamic(() => import("./ShopMapCanvas"), {
   ssr: false,
@@ -54,6 +55,7 @@ export default function DiscoverShopsClient() {
 
   const [viewState, setViewState] = useState(DEFAULT_VIEW_CENTER);
   const [selectedShopId, setSelectedShopId] = useState<string | null>(null);
+  const [ratingOverrides, setRatingOverrides] = useState<Record<string, RatingUpdateResult>>({});
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -415,7 +417,12 @@ export default function DiscoverShopsClient() {
         ) : (
           <>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {shops.map((shop: MapShop) => (
+              {shops.map((shop: MapShop) => {
+                const liveRating = ratingOverrides[shop.id];
+                const displayAvg = liveRating ? liveRating.ratingAvg : shop.rating;
+                const displayCount = liveRating ? liveRating.ratingCount : shop.ratingCount;
+
+                return (
                 <article
                   key={shop.id}
                   className="bg-white rounded-3xl p-4 sm:p-5 border border-slate-200/80 shadow-xs hover:border-[#A5B4DE] transition-all flex flex-col justify-between gap-4"
@@ -445,7 +452,16 @@ export default function DiscoverShopsClient() {
                           </Link>
                           <span className="inline-flex items-center gap-1 bg-[#E9F0FF] px-2 py-0.5 rounded-lg shrink-0 text-xs font-bold text-slate-900">
                             <Star className="w-3 h-3 text-[#2A5BE9] fill-[#2A5BE9]" />
-                            {shop.rating}
+                            {displayAvg !== null ? (
+                              <>
+                                {displayAvg.toFixed(1)}
+                                <span className="text-[10px] font-semibold text-slate-500">
+                                  ({displayCount})
+                                </span>
+                              </>
+                            ) : (
+                              "New"
+                            )}
                           </span>
                         </div>
 
@@ -515,6 +531,16 @@ export default function DiscoverShopsClient() {
                         )}
                       </div>
                     )}
+                    <ShopStarRater
+                      shopId={shop.id}
+                      shopName={shop.name}
+                      initialRating={displayAvg}
+                      initialCount={displayCount}
+                      variant="inline"
+                      onRated={(next) =>
+                        setRatingOverrides((prev) => ({ ...prev, [shop.id]: next }))
+                      }
+                    />
                   </div>
 
                   <div className="grid grid-cols-2 gap-2.5 pt-1">
@@ -533,7 +559,8 @@ export default function DiscoverShopsClient() {
                     </Link>
                   </div>
                 </article>
-              ))}
+                );
+              })}
             </div>
 
             {totalPages > 1 && (

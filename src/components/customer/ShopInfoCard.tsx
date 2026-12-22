@@ -67,7 +67,9 @@ export default function ShopInfoCard({ shop, onClose }: ShopInfoCardProps) {
               <div className="flex items-center gap-1 shrink-0">
                 <div className="flex items-center gap-1 bg-[#E9F0FF] px-2 py-0.5 rounded-lg">
                   <Star className="w-3.5 h-3.5 text-[#2A5BE9] fill-[#2A5BE9]" />
-                  <span className="text-xs font-bold text-slate-900">{shop.rating}</span>
+                  <span className="text-xs font-bold text-slate-900">
+                    {shop.rating !== null ? shop.rating.toFixed(1) : "New"}
+                  </span>
                 </div>
                 <button
                   type="button"
