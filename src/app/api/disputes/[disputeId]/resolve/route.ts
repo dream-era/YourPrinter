@@ -10,7 +10,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { requireShopPermission } from "@/lib/auth/require-shop-access";
-import { issueRefund } from "@/lib/razorpay/refund";
+import {
+  executeAtomicRefund,
+  RefundConflictError,
+  RefundGatewayError,
+  RefundValidationError,
+} from "@/lib/razorpay/refund";
 import { createNotification } from "@/lib/notifications/create";
 
 const bodySchema = z.object({
@@ -40,17 +45,18 @@ export async function POST(req: NextRequest, props: { params: Promise<{ disputeI
   if (fetchError || !dispute) {
     return NextResponse.json({ error: "Dispute not found" }, { status: 404 });
   }
-  if (dispute.status !== "open") {
-    return NextResponse.json({ error: "This dispute has already been resolved" }, { status: 409 });
-  }
 
   const authResult = await requireShopPermission(req, dispute.shop_id, "disputes:resolve");
   if (!authResult.ok) {
     return NextResponse.json({ error: authResult.error }, { status: authResult.status });
   }
 
+  if (dispute.status !== "open") {
+    return NextResponse.json({ error: "This dispute has already been resolved" }, { status: 409 });
+  }
+
   if (parsed.data.action === "reject") {
-    const { data: updated } = await supabase
+    const { data: updated, error: rejectErr } = await supabase
       .from("disputes")
       .update({
         status: "resolved_rejected",
@@ -59,8 +65,16 @@ export async function POST(req: NextRequest, props: { params: Promise<{ disputeI
         resolved_at: new Date().toISOString(),
       })
       .eq("id", dispute.id)
+      .eq("status", "open")
       .select()
-      .single();
+      .maybeSingle();
+
+    if (rejectErr || !updated) {
+      return NextResponse.json(
+        { error: "Dispute could not be rejected (may already be resolved)" },
+        { status: rejectErr ? 500 : 409 }
+      );
+    }
 
     await createNotification({
       userId: dispute.raised_by,
@@ -74,81 +88,41 @@ export async function POST(req: NextRequest, props: { params: Promise<{ disputeI
   }
 
   // action === "refund"
-  const { data: order } = await supabase
-    .from("orders")
-    .select("amount_paise, refunded_amount_paise, razorpay_payment_id")
-    .eq("id", dispute.order_id)
-    .single();
-
-  if (!order?.razorpay_payment_id) {
-    return NextResponse.json({ error: "Order was never paid — cannot refund" }, { status: 400 });
-  }
-
-  const remaining = order.amount_paise - order.refunded_amount_paise;
-  if (remaining <= 0) {
-    return NextResponse.json({ error: "Order has already been fully refunded" }, { status: 409 });
-  }
-  const amountToRefund = parsed.data.amountPaise ?? remaining;
-  if (amountToRefund > remaining) {
-    return NextResponse.json({ error: "Refund amount exceeds what remains unrefunded" }, { status: 400 });
-  }
-
-  const { data: inFlightRefund } = await supabase
-    .from("refunds")
-    .select("id")
-    .eq("order_id", dispute.order_id)
-    .eq("status", "processing")
-    .maybeSingle();
-
-  if (inFlightRefund) {
-    return NextResponse.json({ error: "A refund is already in progress for this order" }, { status: 409 });
-  }
-
-  let refundResult;
+  let refundOutcome;
   try {
-    refundResult = await issueRefund({
+    refundOutcome = await executeAtomicRefund({
       orderId: dispute.order_id,
       shopId: dispute.shop_id,
-      paymentId: order.razorpay_payment_id,
-      amountPaise: amountToRefund,
+      requestedAmountPaise: parsed.data.amountPaise,
       reason: `Dispute resolution: ${parsed.data.note ?? ""}`,
       initiatedBy: authResult.userId,
+      disputeId: dispute.id,
+      resolutionNote: parsed.data.note,
+      cancelOrderIfNotCompleted: false,
     });
-  } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 502 });
+  } catch (err: unknown) {
+    if (err instanceof RefundConflictError) {
+      return NextResponse.json({ error: err.message }, { status: 409 });
+    }
+    if (err instanceof RefundValidationError) {
+      return NextResponse.json({ error: err.message }, { status: err.status });
+    }
+    if (err instanceof RefundGatewayError) {
+      return NextResponse.json({ error: err.message }, { status: 502 });
+    }
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "Failed to complete dispute refund" },
+      { status: 500 }
+    );
   }
-
-  const newRefundedTotal = order.refunded_amount_paise + amountToRefund;
-  const isFullRefund = newRefundedTotal >= order.amount_paise;
-
-  await supabase
-    .from("orders")
-    .update({
-      refunded_amount_paise: newRefundedTotal,
-      refund_status: isFullRefund ? "full" : "partial",
-    })
-    .eq("id", dispute.order_id);
-
-  const { data: updatedDispute } = await supabase
-    .from("disputes")
-    .update({
-      status: "resolved_refunded",
-      resolution_note: parsed.data.note,
-      refund_id: refundResult.refundId,
-      resolved_by: authResult.userId,
-      resolved_at: new Date().toISOString(),
-    })
-    .eq("id", dispute.id)
-    .select()
-    .single();
 
   await createNotification({
     userId: dispute.raised_by,
     orderId: dispute.order_id,
     type: "order_cancelled",
     title: "Refund issued for your dispute",
-    body: `₹${(amountToRefund / 100).toFixed(2)} refunded to your original payment method.`,
+    body: `₹${(refundOutcome.amountRefundedPaise / 100).toFixed(2)} refunded to your original payment method.`,
   });
 
-  return NextResponse.json({ dispute: updatedDispute });
+  return NextResponse.json({ dispute: refundOutcome.updatedDispute });
 }

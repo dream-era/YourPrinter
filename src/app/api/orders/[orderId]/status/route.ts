@@ -24,7 +24,12 @@ import {
 } from "@/lib/orders/state-machine";
 import { getDisplayOrderNumber } from "@/lib/orders/order-number";
 import { createNotification, notifyShopTeam } from "@/lib/notifications/create";
-import { issueRefund } from "@/lib/razorpay/refund";
+import {
+  executeAtomicRefund,
+  RefundConflictError,
+  RefundGatewayError,
+  RefundValidationError,
+} from "@/lib/razorpay/refund";
 import { runAfter } from "@/lib/async/after";
 const bodySchema = z.object({
   status: z.enum(["printing", "ready", "completed", "cancelled"]),
@@ -97,64 +102,66 @@ export async function PATCH(req: NextRequest, props: { params: Promise<{ orderId
   const timestampColumn = timestampColumnFor(nextStatus);
   if (timestampColumn) update[timestampColumn] = new Date().toISOString();
 
-  // If cancelling a paid order that still has an unrefunded balance, refund at Razorpay
-  // before marking the order cancelled so customers are never left charged for a cancelled order.
-  if (nextStatus === "cancelled" && order.razorpay_payment_id) {
-    const refundedSoFar = order.refunded_amount_paise ?? 0;
-    const remaining = (order.amount_paise ?? 0) - refundedSoFar;
-    if (remaining > 0) {
-      if (!hasShopPermission(authResult.role, "orders:refund")) {
-        return NextResponse.json(
-          { error: `Role '${authResult.role}' is not permitted to cancel and refund paid orders` },
-          { status: 403 }
-        );
-      }
+  let updatedOrder: Record<string, unknown> | null = null;
 
-      const { data: inFlightRefund } = await supabase
-        .from("refunds")
-        .select("id")
-        .eq("order_id", order.id)
-        .eq("status", "processing")
-        .maybeSingle();
-
-      if (inFlightRefund) {
-        return NextResponse.json(
-          { error: "A refund is already in progress for this order" },
-          { status: 409 }
-        );
-      }
-
-      try {
-        await issueRefund({
-          orderId: order.id,
-          shopId: order.shop_id,
-          paymentId: order.razorpay_payment_id,
-          amountPaise: remaining,
-          reason: parsed.data.note ?? "Order cancelled by shop",
-          initiatedBy: authResult.userId,
-        });
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : "Refund failed at Razorpay";
-        return NextResponse.json(
-          { error: `Cannot cancel paid order because refund failed: ${message}` },
-          { status: 502 }
-        );
-      }
-
-      update.refunded_amount_paise = order.amount_paise;
-      update.refund_status = "full";
+  // If cancelling a paid order that still has an unrefunded balance, atomically refund at Razorpay
+  // and update order status together so concurrent requests cannot double-refund.
+  if (nextStatus === "cancelled" && order.razorpay_payment_id && (order.amount_paise ?? 0) - (order.refunded_amount_paise ?? 0) > 0) {
+    if (!hasShopPermission(authResult.role, "orders:refund")) {
+      return NextResponse.json(
+        { error: `Role '${authResult.role}' is not permitted to cancel and refund paid orders` },
+        { status: 403 }
+      );
     }
-  }
 
-  const { data: updatedOrder, error: updateError } = await supabase
-    .from("orders")
-    .update(update)
-    .eq("id", params.orderId)
-    .select()
-    .single();
+    try {
+      await executeAtomicRefund({
+        orderId: order.id,
+        shopId: order.shop_id,
+        reason: parsed.data.note ?? "Order cancelled by shop",
+        initiatedBy: authResult.userId,
+        cancelOrderIfNotCompleted: true,
+      });
+    } catch (err: unknown) {
+      if (err instanceof RefundConflictError) {
+        return NextResponse.json({ error: err.message }, { status: 409 });
+      }
+      if (err instanceof RefundValidationError) {
+        return NextResponse.json({ error: err.message }, { status: err.status });
+      }
+      const message = err instanceof Error ? err.message : "Refund failed at Razorpay";
+      const status = err instanceof RefundGatewayError ? 502 : 500;
+      return NextResponse.json(
+        { error: `Cannot cancel paid order because refund failed: ${message}` },
+        { status }
+      );
+    }
 
-  if (updateError) {
-    return NextResponse.json({ error: "Failed to update order" }, { status: 500 });
+    const { data: refreshedOrder, error: reloadError } = await supabase
+      .from("orders")
+      .select()
+      .eq("id", params.orderId)
+      .single();
+    if (reloadError || !refreshedOrder) {
+      return NextResponse.json({ error: "Failed to load cancelled order" }, { status: 500 });
+    }
+    updatedOrder = refreshedOrder as Record<string, unknown>;
+  } else {
+    const { data: directUpdated, error: updateError } = await supabase
+      .from("orders")
+      .update(update)
+      .eq("id", params.orderId)
+      .eq("status", currentStatus)
+      .select()
+      .maybeSingle();
+
+    if (updateError) {
+      return NextResponse.json({ error: "Failed to update order" }, { status: 500 });
+    }
+    if (!directUpdated) {
+      return NextResponse.json({ error: "Order status changed concurrently; please refresh" }, { status: 409 });
+    }
+    updatedOrder = directUpdated as Record<string, unknown>;
   }
 
   await runAfter(async () => {

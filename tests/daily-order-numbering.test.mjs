@@ -364,7 +364,28 @@ function createDailyNumberHarness() {
   }
 
   const adminClient = makeAdminClient();
+  class MockRazorpay {
+    constructor() {
+      this.payments = {
+        fetch: async (paymentId) => {
+          const ord =
+            db.orders.find((o) => o.razorpay_payment_id === paymentId) ||
+            db.orders.find((o) => o.status === "pending_payment") ||
+            db.orders[0];
+          return {
+            id: paymentId,
+            entity: "payment",
+            status: "captured",
+            currency: "INR",
+            amount: ord?.amount_paise ?? 100,
+            order_id: ord?.razorpay_order_id ?? "order_test",
+          };
+        },
+      };
+    }
+  }
   const mocks = {
+    razorpay: MockRazorpay,
     "@/lib/supabase/server": {
       createClient: async () => adminClient,
       getServiceRoleClient: () => adminClient,

@@ -5,6 +5,35 @@ import path from "node:path";
 import crypto from "node:crypto";
 import Module from "node:module";
 import ts from "typescript";
+import AdmZip from "adm-zip";
+import { PDFDocument } from "pdf-lib";
+
+async function makeRealPdfBuffer(pages = 3) {
+  const doc = await PDFDocument.create();
+  for (let i = 0; i < pages; i++) doc.addPage();
+  return Buffer.from(await doc.save());
+}
+
+function makeRealDocxBuffer(wordsCount = 1200) {
+  const zip = new AdmZip();
+  const words = Array.from({ length: wordsCount }, (_, i) => `word${i}`).join(" ");
+  zip.addFile(
+    "word/document.xml",
+    Buffer.from(
+      `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>${words}</w:t></w:r></w:p></w:body></w:document>`
+    )
+  );
+  return zip.toBuffer();
+}
+
+function makeRealPptxBuffer(slides = 4) {
+  const zip = new AdmZip();
+  zip.addFile("ppt/presentation.xml", Buffer.from("<p:presentation/>"));
+  for (let i = 1; i <= slides; i++) {
+    zip.addFile(`ppt/slides/slide${i}.xml`, Buffer.from("<p:sld/>"));
+  }
+  return zip.toBuffer();
+}
 
 const ROOT = process.cwd();
 const STUDENT_1_ID = "11111111-1111-4111-8111-111111111111";
@@ -31,7 +60,11 @@ function createUploadHarness() {
 
     const matchRows = () =>
       (db[table] || []).filter((r) =>
-        ops.every(([op, col, val]) => (op === "eq" ? r[col] === val : true))
+        ops.every(([op, col, val]) => {
+          if (op === "eq") return r[col] === val;
+          if (op === "in") return Array.isArray(val) && val.includes(r[col]);
+          return true;
+        })
       );
 
     const run = () => {
@@ -63,6 +96,7 @@ function createUploadHarness() {
       update(v) { action = "update"; payload = v; return builder; },
       delete() { action = "delete"; return builder; },
       eq(c, v) { ops.push(["eq", c, v]); return builder; },
+      in(c, v) { ops.push(["in", c, v]); return builder; },
       maybeSingle() {
         const r = run();
         return Promise.resolve({ data: r.data?.[0] ?? null, error: r.error });
@@ -130,6 +164,11 @@ function createUploadHarness() {
         readFileHeaderBytes: async (key, count = 16) => {
           const buf = b2Objects.get(key);
           return buf ? new Uint8Array(buf.subarray(0, count)) : null;
+        },
+        readFileBuffer: async (key) => {
+          const buf = b2Objects.get(key);
+          if (!buf) throw new Error("Object not found in mock B2");
+          return buf;
         },
         deleteFile: async (key) => {
           b2Objects.delete(key);
@@ -199,12 +238,16 @@ test("Tests A-D & H: Valid PDF, DOCX, PPTX, PNG, JPG upload -> verify -> ready, 
   const processRoute = h.loadTsModule("src/app/api/documents/[documentId]/process/route.ts");
   const pdfUtils = h.loadTsModule("src/features/documents/pdf-utils.ts");
 
+  const pdfBuf = await makeRealPdfBuffer(3);
+  const docxBuf = makeRealDocxBuffer(1100);
+  const pptxBuf = makeRealPptxBuffer(4);
+
   const samples = [
-    { name: "assignment.pdf", mime: "application/pdf", magic: Buffer.from("%PDF-1.7\n...") },
-    { name: "report.docx", mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", magic: Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]) },
-    { name: "slides.pptx", mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation", magic: Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]) },
-    { name: "scan.png", mime: "image/png", magic: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]) },
-    { name: "photo.jpg", mime: "image/jpeg", magic: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]) },
+    { name: "assignment.pdf", mime: "application/pdf", magic: pdfBuf, expectedPages: 3 },
+    { name: "report.docx", mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", magic: docxBuf, expectedPages: 3 },
+    { name: "slides.pptx", mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation", magic: pptxBuf, expectedPages: 4 },
+    { name: "scan.png", mime: "image/png", magic: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), expectedPages: 1 },
+    { name: "photo.jpg", mime: "image/jpeg", magic: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]), expectedPages: 1 },
   ];
 
   const docIds = [];
@@ -217,9 +260,9 @@ test("Tests A-D & H: Valid PDF, DOCX, PPTX, PNG, JPG upload -> verify -> ready, 
         body: JSON.stringify({
           fileName: s.name,
           fileType: s.mime,
-          fileSize: 1024,
+          fileSize: s.magic.length,
           shopId: SHOP_ACTIVE_ID,
-          pageCount: 3,
+          pageCount: 1, // deliberately tampered; server must ignore and compute s.expectedPages
         }),
       })
     );
@@ -240,6 +283,7 @@ test("Tests A-D & H: Valid PDF, DOCX, PPTX, PNG, JPG upload -> verify -> ready, 
     assert.equal(procRes.status, 200);
     const procJson = await procRes.json();
     assert.equal(procJson.document.status, "ready");
+    assert.equal(procJson.document.page_count, s.expectedPages);
     assert.equal(procJson.document.storage_provider, "backblaze");
   }
 

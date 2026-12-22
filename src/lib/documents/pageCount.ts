@@ -14,15 +14,9 @@
  */
 
 
-if (typeof global.DOMMatrix === 'undefined') {
-  (global as any).DOMMatrix = class DOMMatrix {};
-}
-if (typeof global.DOMPoint === 'undefined') {
-  (global as any).DOMPoint = class DOMPoint {};
-}
-
 import AdmZip from "adm-zip";
 import mammoth from "mammoth";
+import { PDFDocument } from "pdf-lib";
 
 export interface PageCountResult {
   pageCount: number;
@@ -30,19 +24,34 @@ export interface PageCountResult {
 }
 
 const WORDS_PER_PAGE_ESTIMATE = 500;
+const MAX_DOCUMENT_PAGES = 10_000;
 
 export async function extractPageCount(
   buffer: Buffer,
   mimeType: string
 ): Promise<PageCountResult> {
-  if (mimeType === "application/pdf") {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const pdfParse = require("pdf-parse");
-    const result = await pdfParse(buffer);
-    return { pageCount: result.numpages, isEstimate: false };
+  if (!Buffer.isBuffer(buffer) || buffer.byteLength === 0) {
+    throw new Error("Document buffer is empty or unreadable.");
   }
 
-  if (mimeType.startsWith("image/")) {
+  if (mimeType === "application/pdf") {
+    let numPages = 0;
+    try {
+      const pdfDoc = await PDFDocument.load(buffer, { ignoreEncryption: true });
+      numPages = pdfDoc.getPageCount();
+    } catch {
+      throw new Error("Unable to read valid page count from PDF document.");
+    }
+    if (!Number.isInteger(numPages) || numPages < 1 || numPages > MAX_DOCUMENT_PAGES) {
+      throw new Error("Unable to read valid page count from PDF document.");
+    }
+    return { pageCount: numPages, isEstimate: false };
+  }
+
+  if (mimeType === "image/png" || mimeType === "image/jpeg" || mimeType === "image/jpg") {
+    if (buffer.byteLength < 8) {
+      throw new Error("Corrupted image file.");
+    }
     return { pageCount: 1, isEstimate: false };
   }
 
@@ -51,21 +60,33 @@ export async function extractPageCount(
     "application/vnd.openxmlformats-officedocument.presentationml.presentation"
   ) {
     const zip = new AdmZip(buffer);
-    const slideEntries = zip
-      .getEntries()
-      .filter((e) => /^ppt\/slides\/slide\d+\.xml$/.test(e.entryName));
-    return { pageCount: Math.max(slideEntries.length, 1), isEstimate: false };
+    const entries = zip.getEntries();
+    const hasPresentationRoot = entries.some((e) => e.entryName === "ppt/presentation.xml");
+    const slideEntries = entries.filter((e) => /^ppt\/slides\/slide\d+\.xml$/.test(e.entryName));
+    if (!hasPresentationRoot && slideEntries.length === 0) {
+      throw new Error("Invalid or corrupted PPTX archive.");
+    }
+    const pageCount = Math.max(slideEntries.length, 1);
+    if (pageCount > MAX_DOCUMENT_PAGES) {
+      throw new Error("PPTX slide count exceeds supported limit.");
+    }
+    return { pageCount, isEstimate: false };
   }
 
   if (
     mimeType ===
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
   ) {
+    const zip = new AdmZip(buffer);
+    const hasDocXml = zip.getEntries().some((e) => e.entryName === "word/document.xml");
+    if (!hasDocXml) {
+      throw new Error("Invalid or corrupted DOCX archive.");
+    }
     const { value: text } = await mammoth.extractRawText({ buffer });
     const wordCount = text.trim().split(/\s+/).filter(Boolean).length;
-    const estimatedPages = Math.max(
-      Math.ceil(wordCount / WORDS_PER_PAGE_ESTIMATE),
-      1
+    const estimatedPages = Math.min(
+      MAX_DOCUMENT_PAGES,
+      Math.max(Math.ceil(wordCount / WORDS_PER_PAGE_ESTIMATE), 1)
     );
     return { pageCount: estimatedPages, isEstimate: true };
   }

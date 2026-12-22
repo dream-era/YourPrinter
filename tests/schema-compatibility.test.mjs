@@ -309,6 +309,19 @@ function createStrictSchemaHarness() {
       this.orders = {
         fetchPayments: async (rzpOrderId) => razorpayFetchMap.get(rzpOrderId) || { items: [] },
       };
+      this.payments = {
+        fetch: async (paymentId) => {
+          const ord = db.orders.find((o) => o.razorpay_order_id === "order_TEST_1") || db.orders[0];
+          return {
+            id: paymentId,
+            entity: "payment",
+            status: "captured",
+            currency: "INR",
+            amount: ord?.amount_paise ?? 100,
+            order_id: ord?.razorpay_order_id ?? "order_TEST_1",
+          };
+        },
+      };
     }
   }
 

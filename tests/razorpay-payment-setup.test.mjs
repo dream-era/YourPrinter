@@ -73,6 +73,23 @@ function createPaymentSetupHarness() {
           return { id: "order_verify_check" };
         },
       };
+      this.payments = {
+        fetch: async (paymentId) => {
+          const matching = db.orders.find(
+            (o) =>
+              o.razorpay_order_id &&
+              (o.razorpay_payment_id === paymentId || o.status === "pending_payment")
+          );
+          return {
+            id: paymentId,
+            entity: "payment",
+            status: "captured",
+            currency: "INR",
+            amount: matching?.amount_paise ?? 2500,
+            order_id: matching?.razorpay_order_id ?? "order_rzp_test_1",
+          };
+        },
+      };
     }
   }
 

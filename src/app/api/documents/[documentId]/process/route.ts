@@ -23,16 +23,26 @@ import {
   exists as b2Exists,
   headFile as b2HeadFile,
   readFileHeaderBytes,
+  readFileBuffer,
   deleteFile as b2DeleteFile,
 } from "@/lib/storage/b2";
 import { matchesMagicBytes } from "@/features/documents/pdf-utils";
-import { MAX_FILE_SIZE_BYTES } from "@/lib/documents/pageCount";
+import {
+  extractPageCount,
+  MAX_FILE_SIZE_BYTES,
+  SUPPORTED_MIME_TYPES,
+} from "@/lib/documents/pageCount";
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export async function POST(
   req: NextRequest,
   props: { params: Promise<{ documentId: string }> }
 ) {
   const params = await props.params;
+  if (!UUID_REGEX.test(params.documentId || "")) {
+    return NextResponse.json({ error: "Invalid document identifier" }, { status: 400 });
+  }
 
   // ── 1. Authentication ──────────────────────────────────────────────────────
   const user = await getAuthenticatedUser(req);
@@ -45,7 +55,7 @@ export async function POST(
   // ── 2. Fetch document ──────────────────────────────────────────────────────
   const { data: document, error: fetchError } = await supabase
     .from("documents")
-    .select("id, uploaded_by, storage_path, storage_provider, mime_type, size_bytes, status")
+    .select("id, uploaded_by, storage_path, storage_provider, mime_type, size_bytes, page_count, status")
     .eq("id", params.documentId)
     .single();
 
@@ -65,10 +75,28 @@ export async function POST(
       .select("id, uploaded_by, shop_id, original_filename, mime_type, size_bytes, page_count, status, storage_path, storage_provider, created_at")
       .eq("id", document.id)
       .single();
-    return NextResponse.json({ document: readyDoc, message: "Already processed" });
+    return NextResponse.json({
+      document: readyDoc,
+      pageCountIsEstimate:
+        document.mime_type ===
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      message: "Already processed",
+    });
   }
 
-  // ── 5. Verify the file actually exists in B2 and passes content checks ────
+  if (!document.mime_type || !SUPPORTED_MIME_TYPES.includes(document.mime_type)) {
+    await supabase
+      .from("documents")
+      .update({ status: "failed", processing_error: "Unsupported document format" })
+      .eq("id", document.id);
+    return NextResponse.json({ error: "Unsupported document format." }, { status: 415 });
+  }
+
+  // ── 5. Verify B2 file existence, size, magic bytes, and extract page count ──
+  let verifiedSizeBytes = document.size_bytes;
+  let verifiedPageCount = 1;
+  let pageCountIsEstimate = false;
+
   if (document.storage_provider === "backblaze") {
     let meta: { ContentLength?: number } | null = null;
     try {
@@ -112,37 +140,113 @@ export async function POST(
         { status: 413 }
       );
     }
+    if (typeof meta.ContentLength === "number" && meta.ContentLength > 0) {
+      verifiedSizeBytes = meta.ContentLength;
+    }
 
-    if (typeof readFileHeaderBytes === "function" && document.mime_type) {
-      const headerBytes = await readFileHeaderBytes(document.storage_path, 16).catch(() => null);
-      if (headerBytes && !matchesMagicBytes(document.mime_type, headerBytes)) {
+    // Fail CLOSED on magic-byte verification: null means B2 read failed, empty means invalid file
+    let headerBytes: Uint8Array | null = null;
+    try {
+      headerBytes = await readFileHeaderBytes(document.storage_path, 16);
+    } catch {
+      headerBytes = null;
+    }
+
+    if (!headerBytes) {
+      return NextResponse.json(
+        { error: "Unable to verify uploaded document header in storage. Please retry verification." },
+        { status: 503 }
+      );
+    }
+    if (headerBytes.length === 0 || !matchesMagicBytes(document.mime_type, headerBytes)) {
+      await b2DeleteFile(document.storage_path).catch(() => {});
+      await supabase
+        .from("documents")
+        .update({ status: "failed", processing_error: "Uploaded content does not match declared type" })
+        .eq("id", document.id);
+      return NextResponse.json(
+        { error: "Uploaded file content does not match its declared document format." },
+        { status: 415 }
+      );
+    }
+
+    let fileBuffer: Buffer;
+    try {
+      fileBuffer = await readFileBuffer(document.storage_path, MAX_FILE_SIZE_BYTES);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to read document";
+      if (msg.includes("exceeds maximum allowed size")) {
         await b2DeleteFile(document.storage_path).catch(() => {});
         await supabase
           .from("documents")
-          .update({ status: "failed", processing_error: "Uploaded content does not match declared type" })
+          .update({ status: "failed", processing_error: "Uploaded file exceeded size policy" })
           .eq("id", document.id);
         return NextResponse.json(
-          { error: "Uploaded file content does not match its declared document format." },
-          { status: 415 }
+          { error: "Uploaded file exceeds the 50 MB limit." },
+          { status: 413 }
         );
       }
+      return NextResponse.json(
+        { error: "Unable to retrieve uploaded document for verification. Please retry." },
+        { status: 503 }
+      );
     }
+
+    try {
+      const pageResult = await extractPageCount(fileBuffer, document.mime_type);
+      verifiedPageCount = pageResult.pageCount;
+      pageCountIsEstimate = pageResult.isEstimate;
+    } catch (err) {
+      console.warn(
+        "[process] Server page extraction failed:",
+        err instanceof Error ? err.message : "corrupt"
+      );
+      await b2DeleteFile(document.storage_path).catch(() => {});
+      await supabase
+        .from("documents")
+        .update({
+          status: "failed",
+          processing_error: "Document could not be parsed or is corrupted.",
+        })
+        .eq("id", document.id);
+      return NextResponse.json(
+        {
+          error:
+            "Uploaded document appears corrupted or unsupported and could not be verified. Please upload a valid file.",
+        },
+        { status: 422 }
+      );
+    }
+  } else {
+    verifiedPageCount = document.mime_type.startsWith("image/") ? 1 : Math.max(1, Number(document.page_count || 1));
   }
 
-  // ── 6. Mark document as ready ──────────────────────────────────────────────
+  // ── 6. Save authoritative server-verified metadata & mark document ready ───
   try {
     const { data: updatedDoc, error: updateError } = await supabase
       .from("documents")
-      .update({ status: "ready" })
+      .update({
+        status: "ready",
+        page_count: verifiedPageCount,
+        size_bytes: verifiedSizeBytes,
+        processing_error: null,
+      })
       .eq("id", document.id)
+      .in("status", ["uploading", "processing"])
       .select()
-      .single();
+      .maybeSingle();
 
     if (updateError) throw updateError;
+    if (!updatedDoc) {
+      return NextResponse.json(
+        { error: "Document verification state changed. Please upload the file again." },
+        { status: 409 }
+      );
+    }
 
     return NextResponse.json({
       document: updatedDoc,
-      pageCountIsEstimate: false,
+      pageCountIsEstimate,
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Unknown error";
@@ -152,7 +256,7 @@ export async function POST(
       .eq("id", document.id);
 
     return NextResponse.json(
-      { error: "Failed to finalize document processing", details: message },
+      { error: "Failed to finalize document processing" },
       { status: 500 }
     );
   }

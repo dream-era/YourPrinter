@@ -16,7 +16,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { requireShopPermission } from "@/lib/auth/require-shop-access";
-import { issueRefund } from "@/lib/razorpay/refund";
+import {
+  executeAtomicRefund,
+  RefundConflictError,
+  RefundGatewayError,
+  RefundValidationError,
+} from "@/lib/razorpay/refund";
 import { createNotification } from "@/lib/notifications/create";
 
 const bodySchema = z.object({
@@ -38,7 +43,7 @@ export async function POST(req: NextRequest, props: { params: Promise<{ orderId:
   const supabase = getServiceRoleClient();
   const { data: order, error: fetchError } = await supabase
     .from("orders")
-    .select("id, shop_id, student_id, status, amount_paise, refunded_amount_paise, razorpay_payment_id")
+    .select("id, shop_id")
     .eq("id", params.orderId)
     .single();
 
@@ -51,78 +56,44 @@ export async function POST(req: NextRequest, props: { params: Promise<{ orderId:
     return NextResponse.json({ error: authResult.error }, { status: authResult.status });
   }
 
-  if (!order.razorpay_payment_id) {
-    return NextResponse.json({ error: "This order was never paid — nothing to refund" }, { status: 400 });
-  }
-
-  const remaining = order.amount_paise - order.refunded_amount_paise;
-  if (remaining <= 0) {
-    return NextResponse.json({ error: "This order has already been fully refunded" }, { status: 409 });
-  }
-
-  const amountToRefund = parsed.data.amountPaise ?? remaining;
-  if (amountToRefund > remaining) {
-    return NextResponse.json(
-      { error: `Cannot refund ₹${(amountToRefund / 100).toFixed(2)} — only ₹${(remaining / 100).toFixed(2)} remains unrefunded` },
-      { status: 400 }
-    );
-  }
-
-  const { data: inFlightRefund } = await supabase
-    .from("refunds")
-    .select("id")
-    .eq("order_id", order.id)
-    .eq("status", "processing")
-    .maybeSingle();
-
-  if (inFlightRefund) {
-    return NextResponse.json(
-      { error: "A refund is already in progress for this order" },
-      { status: 409 }
-    );
-  }
-
-  let refundResult;
+  let refundOutcome;
   try {
-    refundResult = await issueRefund({
+    refundOutcome = await executeAtomicRefund({
       orderId: order.id,
       shopId: order.shop_id,
-      paymentId: order.razorpay_payment_id,
-      amountPaise: amountToRefund,
+      requestedAmountPaise: parsed.data.amountPaise,
       reason: parsed.data.reason,
       initiatedBy: authResult.userId,
+      cancelOrderIfNotCompleted: true,
     });
-  } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 502 });
+  } catch (err: unknown) {
+    if (err instanceof RefundConflictError) {
+      return NextResponse.json({ error: err.message }, { status: 409 });
+    }
+    if (err instanceof RefundValidationError) {
+      return NextResponse.json({ error: err.message }, { status: err.status });
+    }
+    if (err instanceof RefundGatewayError) {
+      return NextResponse.json({ error: err.message }, { status: 502 });
+    }
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "Failed to complete refund" },
+      { status: 500 }
+    );
   }
-
-  const newRefundedTotal = order.refunded_amount_paise + amountToRefund;
-  const isFullRefund = newRefundedTotal >= order.amount_paise;
-
-  const orderUpdate: Record<string, unknown> = {
-    refunded_amount_paise: newRefundedTotal,
-    refund_status: isFullRefund ? "full" : "partial",
-  };
-  // Only force-cancel if the order hasn't already been picked up.
-  if (order.status !== "completed") {
-    orderUpdate.status = "cancelled";
-    orderUpdate.cancelled_at = new Date().toISOString();
-  }
-
-  await supabase.from("orders").update(orderUpdate).eq("id", order.id);
 
   await createNotification({
-    userId: order.student_id,
+    userId: refundOutcome.studentId,
     orderId: order.id,
     type: "order_cancelled",
-    title: isFullRefund ? "Refund issued" : "Partial refund issued",
-    body: `₹${(amountToRefund / 100).toFixed(2)} refunded to your original payment method.`,
+    title: refundOutcome.refundStatus === "full" ? "Refund issued" : "Partial refund issued",
+    body: `₹${(refundOutcome.amountRefundedPaise / 100).toFixed(2)} refunded to your original payment method.`,
   });
 
   return NextResponse.json({
-    refundId: refundResult.refundId,
-    amountRefundedPaise: amountToRefund,
-    totalRefundedPaise: newRefundedTotal,
-    refundStatus: isFullRefund ? "full" : "partial",
+    refundId: refundOutcome.refundId,
+    amountRefundedPaise: refundOutcome.amountRefundedPaise,
+    totalRefundedPaise: refundOutcome.totalRefundedPaise,
+    refundStatus: refundOutcome.refundStatus,
   });
 }

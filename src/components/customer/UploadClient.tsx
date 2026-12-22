@@ -321,14 +321,6 @@ export default function UploadClient() {
         );
       }
 
-      let pageCount = 1;
-      if (mimeType === "application/pdf") {
-        const { PDFDocument } = await import("pdf-lib");
-        const arrayBuffer = await file.arrayBuffer();
-        const pdfDoc = await PDFDocument.load(arrayBuffer, { ignoreEncryption: true });
-        pageCount = Math.max(1, pdfDoc.getPageCount());
-      }
-
       let documentId = opts?.reuseDocumentId ?? activeDocumentId;
 
       if (!opts?.skipB2Upload || !documentId) {
@@ -341,7 +333,6 @@ export default function UploadClient() {
             fileType: mimeType,
             fileSize: file.size,
             shopId,
-            pageCount,
             ...(documentId ? { existingDocumentId: documentId } : {}),
           }),
         });
@@ -403,10 +394,17 @@ export default function UploadClient() {
       }
 
       const doc = processData.document;
+      if (!doc || doc.status !== "ready" || !doc.page_count || doc.page_count < 1) {
+        throw new UploadStageError(
+          "Document verification did not return a valid page count. Please retry.",
+          "verify",
+          false
+        );
+      }
       const newFile: UploadedFile = {
         id: doc.id,
         name: doc.original_filename,
-        pages: doc.page_count,
+        pages: Number(doc.page_count),
         size: (doc.size_bytes / (1024 * 1024)).toFixed(1) + " MB",
         fingerprint: getFileFingerprint(file),
       };

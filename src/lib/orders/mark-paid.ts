@@ -149,9 +149,9 @@ export async function markOrderPaid(params: {
     return { changed: false, status: "unknown" };
   }
 
-  // Run post-payment bookkeeping, notifications, and agent auto-advance inside
-  // Next.js `after()` so /api/payments/verify and webhooks respond immediately.
-  await runAfter(async () => {
+  // Record order history & commission ledger synchronously so critical audit/accounting rows
+  // are never dropped if background tasks time out.
+  try {
     await supabase.from("order_status_history").insert({
       order_id: updated.id,
       from_status: "pending_payment",
@@ -159,8 +159,11 @@ export async function markOrderPaid(params: {
       changed_by: null,
       note: "Payment confirmed",
     });
+  } catch (err) {
+    console.error("[markOrderPaid] order_status_history insert failed:", err instanceof Error ? err.message : "unknown");
+  }
 
-    // Record platform commission only once payment is verified & accepted.
+  try {
     const { data: existingLedger } = await supabase
       .from("platform_commission_ledger")
       .select("id")
@@ -176,15 +179,23 @@ export async function markOrderPaid(params: {
 
       const commissionBps = paymentSettings?.commission_bps ?? 1000;
       const commissionPaise = Math.round((updated.amount_paise * commissionBps) / 10000);
-      await supabase.from("platform_commission_ledger").insert({
+      const { error: ledgerErr } = await supabase.from("platform_commission_ledger").insert({
         shop_id: updated.shop_id,
         order_id: updated.id,
         order_amount_paise: updated.amount_paise,
         commission_bps: commissionBps,
         commission_paise: commissionPaise,
       });
+      if (ledgerErr && ledgerErr.code !== "23505") {
+        console.error("[markOrderPaid] platform_commission_ledger insert failed:", ledgerErr.message);
+      }
     }
+  } catch (err) {
+    console.error("[markOrderPaid] commission ledger write failed:", err instanceof Error ? err.message : "unknown");
+  }
 
+  // Run notifications and agent auto-advance inside Next.js `after()`.
+  await runAfter(async () => {
     // Enrich notification metadata safely without exposing document contents or payment secrets
     const [{ data: studentProfile }, { data: docRow }] = await Promise.all([
       supabase

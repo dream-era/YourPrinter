@@ -55,7 +55,7 @@ export async function calculateOrderPrice(
   const [docResult, pricingResult] = await Promise.all([
     supabase
       .from("documents")
-      .select("page_count, shop_id")
+      .select("page_count, shop_id, status")
       .eq("id", documentId)
       .single(),
     supabase
@@ -75,6 +75,12 @@ export async function calculateOrderPrice(
   }
   if (doc.shop_id !== shopId) {
     throw new Error("Document does not belong to the specified shop.");
+  }
+  if ((doc as { status?: string | null }).status && (doc as { status?: string | null }).status !== "ready") {
+    throw new Error("Document upload/processing is not complete yet.");
+  }
+  if (!doc.page_count || Number(doc.page_count) <= 0) {
+    throw new Error("Verified document page count is not available yet.");
   }
 
   const maxDocPages = Math.max(1, Number(doc.page_count || 1));
@@ -119,8 +125,34 @@ export async function calculateOrderPrice(
   const explicitServices = hasExplicitShopServicesConfig(pricingRow);
   const fullConfig = hydratePricingConfig(pricingRow);
   const services = hydrateShopServices(pricingRow);
+  const rawConfigObj =
+    typeof pricingRow.config === "object" && pricingRow.config !== null
+      ? (pricingRow.config as Record<string, unknown>)
+      : null;
+  const rawRulesObj =
+    rawConfigObj && typeof rawConfigObj.rules === "object" && rawConfigObj.rules !== null
+      ? (rawConfigObj.rules as Record<string, unknown>)
+      : null;
 
-  // ── Validate standard printing availability ────────────────────────────────
+  // ── Validate standard printing availability & rules ────────────────────────
+  const paperSizeRaw = String(options.paperSize || "");
+  if (paperSizeRaw !== "A4" && paperSizeRaw !== "A3") {
+    throw new Error(`Paper size '${paperSizeRaw}' is not supported.`);
+  }
+
+  const urgentFeatureEnabled = explicitServices
+    ? services.extras.urgent.enabled
+    : fullConfig.urgent.enabled;
+  if (options.urgent && !urgentFeatureEnabled) {
+    throw new Error("Urgent printing is not enabled at this shop.");
+  }
+
+  if (!options.passportPhotoOnly) {
+    const maxPagesRule = Number.parseInt(fullConfig.rules.maxPages || "500", 10);
+    if (Number.isFinite(maxPagesRule) && maxPagesRule > 0 && pageCount > maxPagesRule) {
+      throw new Error(`Selected page count (${pageCount}) exceeds this shop's maximum of ${maxPagesRule} pages.`);
+    }
+  }
   if (options.color === "color" && !services.standard.color) {
     throw new Error("Color printing is not enabled at this shop.");
   }
@@ -180,6 +212,16 @@ export async function calculateOrderPrice(
   if (options.passportPhotoOnly && !options.passportPhoto) {
     throw new Error("Passport photo service must be selected for passport-only orders.");
   }
+  if (
+    options.passportPhotoOnly &&
+    (options.binding !== "none" ||
+      options.spiralBinding ||
+      options.lamination ||
+      options.transparentCover ||
+      options.pageNumbering)
+  ) {
+    throw new Error("Document finishing services cannot be combined with passport-photo-only orders.");
+  }
 
   const baseAmountPaise = options.passportPhotoOnly ? 0 : effectivePages * perSheetRatePaise;
   const lineItems: PriceLineItem[] = options.passportPhotoOnly
@@ -203,7 +245,7 @@ export async function calculateOrderPrice(
     options.binding === "none" && options.spiralBinding ? "spiral" : options.binding;
 
   if (resolvedBinding === "spiral") {
-    if (explicitServices && !services.binding.spiral.enabled) {
+    if (!services.binding.spiral.enabled) {
       throw new Error("Spiral binding is not offered by this shop.");
     }
     const subtype = (options.bindingSubtype || "").trim().toLowerCase();
@@ -259,7 +301,7 @@ export async function calculateOrderPrice(
       amountPaise: bindingAmountPaise,
     });
   } else if (resolvedBinding === "hard" || resolvedBinding === "hardbound") {
-    if (explicitServices && !services.binding.hard.enabled) {
+    if (!services.binding.hard.enabled) {
       throw new Error("Hard binding is not offered by this shop.");
     }
     if (
@@ -281,7 +323,7 @@ export async function calculateOrderPrice(
       amountPaise: bindingAmountPaise,
     });
   } else if (options.binding === "staple") {
-    if (explicitServices && (pricingRow.staple_rate_paise ?? 0) <= 0) {
+    if ((pricingRow.staple_rate_paise ?? 0) <= 0) {
       throw new Error("Staple binding is not configured at this shop.");
     }
     const unitBindingPaise = pricingRow.staple_rate_paise ?? 0;
@@ -299,17 +341,15 @@ export async function calculateOrderPrice(
   // ── Additional Services ────────────────────────────────────────────────────
   let laminationAmountPaise = 0;
   if (options.lamination) {
-    if (explicitServices && !services.additional.lamination.enabled) {
+    if (!services.additional.lamination.enabled) {
       throw new Error("Lamination is not offered by this shop.");
     }
     const lamSize = options.laminationSize || (options.paperSize === "A3" ? "A3" : "A4");
-    if (explicitServices) {
-      if (lamSize === "A3" && !services.additional.lamination.a3Enabled) {
-        throw new Error("A3 lamination is not offered by this shop.");
-      }
-      if (lamSize === "A4" && !services.additional.lamination.a4Enabled) {
-        throw new Error("A4 lamination is not offered by this shop.");
-      }
+    if (lamSize === "A3" && !services.additional.lamination.a3Enabled) {
+      throw new Error("A3 lamination is not offered by this shop.");
+    }
+    if (lamSize === "A4" && !services.additional.lamination.a4Enabled) {
+      throw new Error("A4 lamination is not offered by this shop.");
     }
     const lamUnitPaise = explicitServices
       ? rupeesToPaise(
@@ -382,7 +422,7 @@ export async function calculateOrderPrice(
 
   let pageNumberingAmountPaise = 0;
   if (options.pageNumbering) {
-    if (explicitServices && !services.additional.pageNumbering.enabled) {
+    if (!services.additional.pageNumbering.enabled) {
       throw new Error("Page numbering is not offered by this shop.");
     }
     const pnUnitPaise = rupeesToPaise(services.additional.pageNumbering.price);
@@ -430,6 +470,15 @@ export async function calculateOrderPrice(
     pageNumberingAmountPaise +
     highQualityAmountPaise;
 
+  // Enforce shop minimum order amount when explicitly configured in pricing.config.rules
+  if (rawRulesObj && rawRulesObj.minOrder !== undefined) {
+    const minOrderPaise = rupeesToPaise(String(rawRulesObj.minOrder));
+    if (minOrderPaise > 0 && totalAmountPaise < minOrderPaise) {
+      throw new Error(`Minimum order amount for this shop is ₹${(minOrderPaise / 100).toFixed(2)}.`);
+    }
+  }
+
+  // Priority/urgent surcharge UI was removed; urgent requests to disabled shops fail above.
   const urgentFeeAmountPaise = 0;
 
   return {

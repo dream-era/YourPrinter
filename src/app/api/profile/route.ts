@@ -38,9 +38,9 @@ export async function GET(req: NextRequest) {
 }
 
 const createProfileSchema = z.object({
-  role: z.enum(["student", "owner"]), // 'staff' profiles are created via the staff-invite route, not self-serve
   fullName: z.string().min(1).max(120),
   phone: z.string().min(6).max(20).optional(),
+  role: z.enum(["student", "owner"]).optional().default("student"),
 });
 
 export async function POST(req: NextRequest) {
@@ -64,20 +64,38 @@ export async function POST(req: NextRequest) {
     .from("profiles")
     .select("id")
     .eq("id", user.id)
-    .single();
+    .maybeSingle();
   if (existing) {
     return NextResponse.json({ error: "Profile already exists" }, { status: 409 });
+  }
+
+  // Never allow self-assigning 'owner' unless the caller already owns a verified shop row.
+  let assignedRole: "student" | "owner" = "student";
+  if (parsed.data.role === "owner") {
+    const { data: ownedShop } = await supabase
+      .from("shops")
+      .select("id")
+      .eq("owner_id", user.id)
+      .limit(1)
+      .maybeSingle();
+    if (!ownedShop) {
+      return NextResponse.json(
+        { error: "Privileged role requires business shop registration" },
+        { status: 403 }
+      );
+    }
+    assignedRole = "owner";
   }
 
   const { data: profile, error } = await supabase
     .from("profiles")
     .insert({
       id: user.id,
-      role: parsed.data.role,
+      role: assignedRole,
       full_name: parsed.data.fullName,
       phone: parsed.data.phone,
     })
-    .select()
+    .select("id, role, full_name, phone, avatar_url, created_at, updated_at")
     .single();
 
   if (error) {
@@ -129,7 +147,7 @@ export async function PATCH(req: NextRequest) {
     .from("profiles")
     .update(update)
     .eq("id", user.id)
-    .select()
+    .select("id, role, full_name, phone, avatar_url, created_at, updated_at")
     .single();
 
   if (error) {

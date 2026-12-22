@@ -17,11 +17,15 @@ export default async function ProfilePage() {
     redirect("/auth/login");
   }
 
-  const { data: profile } = await supabase
+  const { data: profile, error: profileError } = await supabase
     .from("profiles")
-    .select("id, role, full_name, phone, avatar_url, college_name, student_id_number")
+    .select("id, role, full_name, phone, avatar_url")
     .eq("id", user.id)
     .maybeSingle();
+
+  if (profileError) {
+    console.error("[ProfilePage] Failed to load SSR profile:", profileError.message);
+  }
 
   const initialUser = normalizeProfile(profile, user);
 

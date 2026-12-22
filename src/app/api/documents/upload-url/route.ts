@@ -56,14 +56,15 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // ── 3. Input validation ────────────────────────────────────────────────────
+    // ── 3. Input validation (never accept/trust client pageCount) ─────────────
     const body = await req.json().catch(() => null);
-    if (!body || !body.fileName || !body.fileType || !body.fileSize || !body.shopId || !body.pageCount) {
+    if (!body || typeof body.fileName !== "string" || !body.fileName.trim() || typeof body.fileType !== "string" || body.fileSize === undefined || typeof body.shopId !== "string") {
       return NextResponse.json({ error: "Missing required upload fields" }, { status: 400 });
     }
 
+    const cleanFileName = body.fileName.trim();
     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-    if (typeof body.shopId !== "string" || !uuidRegex.test(body.shopId)) {
+    if (!uuidRegex.test(body.shopId)) {
       return NextResponse.json({ error: "Invalid print shop identifier" }, { status: 400 });
     }
     if (body.existingDocumentId !== undefined && (typeof body.existingDocumentId !== "string" || !uuidRegex.test(body.existingDocumentId))) {
@@ -77,7 +78,7 @@ export async function POST(req: NextRequest) {
 
     // Validate file extension matches declared MIME type (prevents MIME spoofing)
     const allowedExts = ALLOWED_EXTENSIONS[body.fileType] ?? [];
-    const nameLower: string = body.fileName.toLowerCase();
+    const nameLower: string = cleanFileName.toLowerCase();
     const extensionOk = allowedExts.some((ext: string) => nameLower.endsWith(ext));
     if (!extensionOk) {
       return NextResponse.json(
@@ -86,16 +87,19 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Validate file size
-    if (typeof body.fileSize !== "number" || body.fileSize > MAX_FILE_SIZE_BYTES) {
+    // Validate file size (positive integer <= 50MB)
+    if (
+      typeof body.fileSize !== "number" ||
+      !Number.isInteger(body.fileSize) ||
+      body.fileSize <= 0
+    ) {
+      return NextResponse.json({ error: "Invalid file size" }, { status: 400 });
+    }
+    if (body.fileSize > MAX_FILE_SIZE_BYTES) {
       return NextResponse.json(
         { error: `File too large. Maximum size is ${MAX_FILE_SIZE_BYTES / 1024 / 1024} MB.` },
         { status: 413 }
       );
-    }
-
-    if (typeof body.pageCount !== "number" || body.pageCount < 1 || body.pageCount > 10000) {
-      return NextResponse.json({ error: "Invalid page count" }, { status: 400 });
     }
 
     // ── 4. Verify shop ─────────────────────────────────────────────────────────
@@ -116,7 +120,7 @@ export async function POST(req: NextRequest) {
     // ── 5. Reuse incomplete document on retry, or create a new one ───────────
     const supabaseAdmin = supabase;
     let documentId = randomUUID();
-    let storageKey = b2Storage.buildObjectKey(body.shopId, documentId, body.fileName);
+    let storageKey = b2Storage.buildObjectKey(body.shopId, documentId, cleanFileName);
     let reusedExisting = false;
 
     if (body.existingDocumentId) {
@@ -137,25 +141,31 @@ export async function POST(req: NextRequest) {
           );
         }
         documentId = existingDoc.id;
-        storageKey = existingDoc.storage_path || b2Storage.buildObjectKey(body.shopId, documentId, body.fileName);
+        storageKey = existingDoc.storage_path || b2Storage.buildObjectKey(body.shopId, documentId, cleanFileName);
         reusedExisting = true;
       }
     }
 
     if (reusedExisting) {
-      await supabase
+      const { error: updateErr } = await supabase
         .from("documents")
         .update({
           storage_path: storageKey,
           storage_provider: "backblaze",
-          original_filename: body.fileName,
+          original_filename: cleanFileName,
           mime_type: body.fileType,
           size_bytes: body.fileSize,
-          page_count: body.pageCount,
+          page_count: null,
+          processing_error: null,
           status: "processing",
         })
         .eq("id", documentId)
         .eq("uploaded_by", user.id);
+
+      if (updateErr) {
+        console.error("[upload-url] Failed to update document retry:", updateErr.message);
+        return NextResponse.json({ error: "Failed to initialize document retry" }, { status: 500 });
+      }
     } else {
       const { data: document, error: insertError } = await supabase
         .from("documents")
@@ -165,10 +175,11 @@ export async function POST(req: NextRequest) {
           shop_id: body.shopId,
           storage_path: storageKey,
           storage_provider: "backblaze",
-          original_filename: body.fileName,
+          original_filename: cleanFileName,
           mime_type: body.fileType,
           size_bytes: body.fileSize,
-          page_count: body.pageCount,
+          page_count: null,
+          processing_error: null,
           status: "processing",
         })
         .select()
@@ -228,10 +239,10 @@ export async function POST(req: NextRequest) {
       signedUrl,
       path: storageKey,
     });
-  } catch (globalError: any) {
-    console.error("Global crash in upload-url:", globalError);
+  } catch (globalError: unknown) {
+    console.error("Global crash in upload-url:", globalError instanceof Error ? globalError.message : "unknown");
     return NextResponse.json(
-      { error: `Server Crash: ${globalError?.message || String(globalError)}` },
+      { error: "Unable to prepare document upload. Please try again." },
       { status: 500 }
     );
   }

@@ -177,12 +177,13 @@ export async function verifyB2BucketAccess(): Promise<void> {
  * Strips path traversal characters, collapses spaces, limits length.
  */
 function sanitizeFilename(raw: string): string {
-  return raw
+  const safe = raw
     .replace(/[/\\:*?"<>|]/g, "_") // strip path-unsafe chars
     .replace(/\s+/g, "_")           // spaces → underscores
     .replace(/\.{2,}/g, ".")        // collapse double-dots (path traversal)
     .replace(/^\.+/, "")            // strip leading dots
     .slice(0, 200);                 // cap at 200 chars
+  return safe || "document";
 }
 
 /**
@@ -343,6 +344,48 @@ export async function readFileHeaderBytes(
   } catch {
     return null;
   }
+}
+
+/**
+ * Download an object into a bounded Buffer, aborting before exceeding maxBytes
+ * so oversized objects cannot exhaust serverless memory.
+ */
+export async function readFileBuffer(
+  key: string,
+  maxBytes = 50 * 1024 * 1024
+): Promise<Buffer> {
+  const { client, bucket } = getS3Client();
+  const controller = new AbortController();
+  const command = new GetObjectCommand({ Bucket: bucket, Key: key });
+  const res = await client.send(command, { abortSignal: controller.signal });
+
+  if (typeof res.ContentLength === "number" && res.ContentLength > maxBytes) {
+    controller.abort();
+    throw new Error(`Object exceeds maximum allowed size (${maxBytes} bytes).`);
+  }
+  if (!res.Body) {
+    throw new Error("Storage returned an empty response body.");
+  }
+
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  try {
+    for await (const chunk of res.Body as AsyncIterable<Uint8Array>) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.byteLength;
+      if (totalBytes > maxBytes) {
+        controller.abort();
+        throw new Error(`Object exceeds maximum allowed size (${maxBytes} bytes).`);
+      }
+      chunks.push(buf);
+    }
+  } catch (err) {
+    controller.abort();
+    throw err;
+  }
+
+  return Buffer.concat(chunks, totalBytes);
 }
 
 /**

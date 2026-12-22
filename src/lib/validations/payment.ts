@@ -106,7 +106,7 @@ export const printOptionsSchema = z.object({
   pageRangeEnd: z.number().int().min(1).optional(),
   pageRangeText: z.string().trim().max(120).optional(),
   pageRanges: z.array(pageRangeTupleSchema).max(25).optional(),
-  paperSize: z.enum(["A4", "A3", "letter"]).default("A4"),
+  paperSize: z.enum(["A4", "A3"]).default("A4"),
   paperQuality: z.enum(["Standard", "High", "Premium", "Glossy"]).optional().default("Standard"),
   paperThickness: z.enum(PAPER_THICKNESS_OPTIONS).optional().default("80 GSM"),
   orientation: z.enum(["portrait", "landscape"]).optional().default("portrait"),
@@ -208,7 +208,6 @@ export function normalizeBinding(raw: string | null | undefined): BindingOption 
 export function normalizePaperSize(raw: string | null | undefined): PaperSizeOption {
   const val = (raw || "").trim();
   if (val === "A3" || val === "a3") return "A3";
-  if (val.toLowerCase() === "letter") return "letter";
   return "A4";
 }
 
@@ -231,7 +230,7 @@ export function formatBindingLabel(binding: BindingOption): string {
 export const createOrderSchema = z.object({
   shopId: z.string().uuid(),
   documentId: z.string().uuid(),
-  clientRequestId: z.string().optional(),
+  clientRequestId: z.string().trim().min(1).max(128).optional(),
   printOptions: printOptionsSchema,
 });
 

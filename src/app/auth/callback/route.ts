@@ -89,34 +89,36 @@ export async function GET(request: Request) {
         console.error("[AUTH CALLBACK] Profile check error:", profileCheckError.message);
       }
 
+      // Never trust client-editable user_metadata.role for privilege decisions.
+      // Cookies may only carry student|owner login intent for brand-new users.
+      const safeCookieRole =
+        roleParam === "student" || roleParam === "owner" ? roleParam : undefined;
+
       const existingRole =
         existingProfile?.role ||
-        (sessionUser.app_metadata?.role as string | undefined) ||
-        (sessionUser.user_metadata?.role as string | undefined);
+        (sessionUser.app_metadata?.role as string | undefined);
 
-      if (existingRole && roleParam && existingRole !== roleParam) {
+      if (existingRole && safeCookieRole && existingRole !== safeCookieRole) {
         await supabase.auth.signOut();
         return NextResponse.redirect(`${safeBaseUrl}/auth/login?error=role_mismatch&type=${existingRole}`);
       }
 
-      if (!existingRole && !roleParam) {
+      if (!existingRole && !safeCookieRole) {
         await supabase.auth.signOut();
         return NextResponse.redirect(`${safeBaseUrl}/auth/login?error=missing_login_role`);
       }
 
-      const userRole = existingRole || roleParam;
-
-      if (!sessionUser.user_metadata?.role && userRole) {
-        await supabase.auth.updateUser({ data: { role: userRole } });
-      }
+      const userRole = (existingRole || safeCookieRole) as "student" | "owner" | "staff" | "admin";
 
       if (!existingProfile) {
         try {
           const { getServiceRoleClient } = await import("@/lib/supabase/admin");
           const adminSupabase = getServiceRoleClient();
+          const insertRole =
+            userRole === "owner" || userRole === "student" ? userRole : "student";
           const { error: insertError } = await adminSupabase.from("profiles").insert({
             id: sessionUser.id,
-            role: userRole,
+            role: insertRole,
             full_name:
               sessionUser.user_metadata?.full_name || sessionUser.email?.split("@")[0] || "User",
             avatar_url: sessionUser.user_metadata?.avatar_url || null,

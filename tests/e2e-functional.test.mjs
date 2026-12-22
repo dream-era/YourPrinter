@@ -36,7 +36,7 @@ function createE2EHarness() {
   const shopBWebhook = encryptionMod.encryptSecret("whsec_test_shop_b_67890");
 
   let currentUser = null;
-  let b2Files = new Set();
+  let b2Files = new Map();
   let rzpOrderCounter = 1;
   let rzpRefundCounter = 1;
   let forceRazorpayCreateFailure = false;
@@ -357,6 +357,19 @@ function createE2EHarness() {
         },
       };
       this.payments = {
+        fetch: async (paymentId) => {
+          const ord =
+            db.orders.find((o) => o.razorpay_payment_id === paymentId) ||
+            [...db.orders].reverse().find((o) => o.razorpay_order_id);
+          return {
+            id: paymentId,
+            entity: "payment",
+            status: "captured",
+            currency: "INR",
+            amount: ord?.amount_paise ?? 100,
+            order_id: ord?.razorpay_order_id,
+          };
+        },
         refund: async (_paymentId, { amount }) => ({
           id: `rfnd_test_${rzpRefundCounter++}`,
           amount,
@@ -391,6 +404,19 @@ function createE2EHarness() {
       getSignedUploadUrl: async (key) => `https://b2.test.local/upload/${key}`,
       getSignedDownloadUrl: async (key) => `https://b2.test.local/download/${key}`,
       exists: async (key) => b2Files.has(key),
+      headFile: async (key) => (b2Files.has(key) ? { ContentLength: b2Files.get(key).length } : null),
+      readFileHeaderBytes: async (key, count = 16) => {
+        const buf = b2Files.get(key);
+        return buf ? new Uint8Array(buf.subarray(0, count)) : null;
+      },
+      readFileBuffer: async (key) => {
+        const buf = b2Files.get(key);
+        if (!buf) throw new Error("Missing object in mock B2");
+        return buf;
+      },
+      deleteFile: async (key) => {
+        b2Files.delete(key);
+      },
     },
     "@/lib/notifications/email": {
       isSyntheticEmail: (email) => email.endsWith("@printq.internal"),
@@ -543,8 +569,11 @@ test("Phase 1-5 E2E happy path: upload -> server price -> order -> payment verif
   );
   assert.equal(missingProcessRes.status, 409);
 
-  // File lands in B2 -> /process marks ready
-  h.b2Files.add(upJson.path);
+  // File lands in B2 (real 10-page PDF buffer) -> /process extracts 10 pages & marks ready
+  const { PDFDocument } = await import("pdf-lib");
+  const pdfDoc = await PDFDocument.create();
+  for (let i = 0; i < 10; i++) pdfDoc.addPage();
+  h.b2Files.set(upJson.path, Buffer.from(await pdfDoc.save()));
   const procRes = await h.routes.processDoc.POST(
     makeJsonReq(`http://localhost/api/documents/${upJson.documentId}/process`, "POST"),
     { params: Promise.resolve({ documentId: upJson.documentId }) }
