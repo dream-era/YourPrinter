@@ -51,12 +51,13 @@ export function normalizeProfile(
     profile?.full_name ||
     fallbackName;
 
-  const avatarUrl =
-    profile?.avatarUrl ||
-    profile?.avatar_url ||
-    authUser?.user_metadata?.avatar_url ||
-    authUser?.user_metadata?.picture ||
-    "";
+  const hasExplicitProfileAvatarKey = Boolean(
+    profile && ("avatar_url" in profile || "avatarUrl" in profile)
+  );
+  const explicitAvatar = profile?.avatarUrl ?? profile?.avatar_url;
+  const avatarUrl = hasExplicitProfileAvatarKey
+    ? explicitAvatar || ""
+    : authUser?.user_metadata?.avatar_url || authUser?.user_metadata?.picture || "";
 
   const phone =
     profile?.phone ||

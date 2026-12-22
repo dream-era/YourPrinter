@@ -1,33 +1,48 @@
 /**
- * GET /api/shops/nearby?lat=..&lng=..&radius=3000
- * Calls the shops_nearby() Postgres function (defined in
- * 0009_core_schema.sql) which does the PostGIS distance filter AND the
- * live crowd-level calculation in one query — this is the endpoint that
- * powers the "Find YourPrinter" map screen.
+ * GET /api/shops/nearby?lat=..&lng=..&radius=10000&q=..&filter=..&page=1&limit=20
+ * Also supports browse-all mode when lat & lng are omitted (returns all active
+ * eligible print shops with pricing, services, and real business hours).
  */
 
 import { NextRequest, NextResponse } from "next/server";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { evaluateShopEligibility } from "@/lib/shops/eligibility";
+import { evaluateBusinessHours } from "@/lib/shops/hours";
+import { summarizeShopPricingAndServices } from "@/lib/shops/services-summary";
 
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
-  const lat = Number(searchParams.get("lat"));
-  const lng = Number(searchParams.get("lng"));
-  const radius = Number(searchParams.get("radius") ?? 3000);
+  const latRaw = searchParams.get("lat");
+  const lngRaw = searchParams.get("lng");
+  const hasCoords = latRaw !== null && lngRaw !== null && latRaw !== "" && lngRaw !== "";
 
-  const q = searchParams.get("q") || "";
-  const filter = searchParams.get("filter") || "";
+  const lat = hasCoords ? Number(latRaw) : NaN;
+  const lng = hasCoords ? Number(lngRaw) : NaN;
+  const radius = Number(searchParams.get("radius") ?? 10000);
+
+  const q = (searchParams.get("q") || "").trim();
+  const filter = (searchParams.get("filter") || "").trim();
   const includeUnavailable = searchParams.get("includeUnavailable") === "true";
+  const page = Math.max(1, parseInt(searchParams.get("page") || "1", 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(searchParams.get("limit") || "50", 10) || 50));
 
-  if (Number.isNaN(lat) || Number.isNaN(lng)) {
+  if ((latRaw !== null && lngRaw === null) || (latRaw === null && lngRaw !== null)) {
     return NextResponse.json(
-      { error: "lat and lng query params are required and must be numbers" },
+      { error: "lat and lng query params must be provided together" },
       { status: 400 }
     );
   }
-  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-    return NextResponse.json({ error: "lat/lng out of range" }, { status: 400 });
+
+  if (hasCoords) {
+    if (Number.isNaN(lat) || Number.isNaN(lng)) {
+      return NextResponse.json(
+        { error: "lat and lng query params are required and must be numbers" },
+        { status: 400 }
+      );
+    }
+    if (lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      return NextResponse.json({ error: "lat/lng out of range" }, { status: 400 });
+    }
   }
 
   const supabase = getServiceRoleClient();
@@ -42,99 +57,160 @@ export async function GET(req: NextRequest) {
         .eq("status", "active")
         .limit(500);
 
-  // Execute nearby RPC and eligibility metadata reads concurrently (1 parallel RTT instead of 2 serial RTTs)
-  const [{ data, error }, { data: paymentRows }, { data: pricingRows }] = await Promise.all([
-    supabase.rpc("shops_nearby", {
-      lat,
-      lng,
-      radius_meters: Math.min(radius, 20000), // hard cap so nobody queries the whole state
-    }),
-    paymentQuery,
-    supabase.from("pricing").select("shop_id").limit(500),
-  ]);
+  const pricingQuery = supabase
+    .from("pricing")
+    .select(
+      "shop_id, bw_rate_paise, color_rate_paise, staple_rate_paise, spiral_binding_rate_paise, hardbound_rate_paise, lamination_rate_paise, config"
+    )
+    .limit(500);
 
-  if (error) {
-    return NextResponse.json({ error: "Search failed", details: error.message }, { status: 500 });
+  const shopsMetaQuery = supabase
+    .from("shops")
+    .select(
+      "id, name, slug, address, logo_url, latitude, longitude, business_hours, status, crowd_threshold_medium, crowd_threshold_high"
+    )
+    .eq("status", "active")
+    .limit(500);
+
+  const [primaryRes, { data: paymentRows }, { data: pricingRows }, { data: shopMetaRows }] =
+    await Promise.all([
+      hasCoords
+        ? supabase.rpc("shops_nearby", {
+            lat,
+            lng,
+            radius_meters: Math.min(Math.max(radius, 500), 25000),
+          })
+        : Promise.resolve({ data: null, error: null }),
+      paymentQuery,
+      pricingQuery,
+      shopsMetaQuery,
+    ]);
+
+  if (hasCoords && primaryRes.error) {
+    return NextResponse.json(
+      { error: "Search failed", details: primaryRes.error.message },
+      { status: 500 }
+    );
   }
 
-  // Fallback to in-memory filtering since the remote Supabase function hasn't been migrated
-  // to support search_query and filter_val arguments yet.
-  let filteredData = data || [];
+  const rawRows: any[] = hasCoords ? primaryRes.data || [] : shopMetaRows || [];
+  const shopMetaById = new Map<string, any>(
+    (shopMetaRows || []).map((row: any) => [row.id, row])
+  );
+  const pricingByShop = new Map<string, any>(
+    (pricingRows || []).map((row: any) => [row.shop_id, row])
+  );
+
+  let resolvedPayRows = paymentRows || [];
+  let resolvedPricingRows = pricingRows || [];
+
+  const needsFallbackLookup =
+    rawRows.length > 0 &&
+    typeof rawRows[0]?.accepting_orders !== "boolean" &&
+    (resolvedPayRows.length >= 500 || resolvedPricingRows.length >= 500);
+
+  if (needsFallbackLookup) {
+    const shopIds = rawRows.map((shop: any) => shop.id).filter(Boolean);
+    const [{ data: scopedPay }, { data: scopedPricing }] = await Promise.all([
+      supabase
+        .from("shop_payment_settings")
+        .select("shop_id, status, razorpay_key_id")
+        .in("shop_id", shopIds),
+      supabase
+        .from("pricing")
+        .select(
+          "shop_id, bw_rate_paise, color_rate_paise, staple_rate_paise, spiral_binding_rate_paise, hardbound_rate_paise, lamination_rate_paise, config"
+        )
+        .in("shop_id", shopIds),
+    ]);
+    resolvedPayRows = scopedPay || resolvedPayRows;
+    resolvedPricingRows = scopedPricing || resolvedPricingRows;
+    for (const pr of resolvedPricingRows) {
+      pricingByShop.set(pr.shop_id, pr);
+    }
+  }
+
+  const paymentByShop = new Map(resolvedPayRows.map((row: any) => [row.shop_id, row]));
+  const pricingShopIds = new Set(resolvedPricingRows.map((row: any) => row.shop_id));
+
+  let enriched = rawRows.map((shop: any) => {
+    const meta = shopMetaById.get(shop.id);
+    const pricingRow = pricingByShop.get(shop.id);
+    const hoursStatus = evaluateBusinessHours(shop.business_hours ?? meta?.business_hours);
+    const { startingPricePaise, services } = summarizeShopPricingAndServices(pricingRow);
+
+    if (typeof shop.accepting_orders === "boolean") {
+      return {
+        ...shop,
+        address: shop.address ?? meta?.address ?? "",
+        is_open_now: hoursStatus.isOpenNow,
+        is_24_7: hoursStatus.is247,
+        hours_label: hoursStatus.hoursLabel,
+        starting_price_paise: startingPricePaise,
+        services,
+      };
+    }
+
+    const paymentRow = paymentByShop.get(shop.id);
+    const eligibility = evaluateShopEligibility({
+      shopStatus: meta?.status || shop.status || "active",
+      paymentStatus: paymentRow?.status ?? "not_configured",
+      razorpayKeyId: paymentRow ? (paymentRow.razorpay_key_id ?? null) : undefined,
+      pricingConfigured: pricingShopIds.has(shop.id),
+    });
+
+    return {
+      ...shop,
+      distance_meters: typeof shop.distance_meters === "number" ? shop.distance_meters : null,
+      crowd_level: shop.crowd_level || "low",
+      payment_ready: eligibility.paymentReady,
+      payment_status: eligibility.paymentStatus,
+      payment_mode: eligibility.paymentMode,
+      pricing_ready: eligibility.pricingReady,
+      accepting_orders: eligibility.orderReady,
+      unavailable_reason: eligibility.unavailableReason,
+      is_open_now: hoursStatus.isOpenNow,
+      is_24_7: hoursStatus.is247,
+      hours_label: hoursStatus.hoursLabel,
+      starting_price_paise: startingPricePaise,
+      services,
+    };
+  });
+
+  enriched = enriched.filter((shop: any) => includeUnavailable || shop.accepting_orders);
 
   if (q) {
     const qLower = q.toLowerCase();
-    filteredData = filteredData.filter((shop: any) =>
-      shop.name?.toLowerCase().includes(qLower) ||
-      shop.address?.toLowerCase().includes(qLower)
+    enriched = enriched.filter(
+      (shop: any) =>
+        shop.name?.toLowerCase().includes(qLower) ||
+        shop.address?.toLowerCase().includes(qLower) ||
+        shop.slug?.toLowerCase().includes(qLower)
     );
   }
 
   if (filter) {
-    filteredData = filteredData.filter((shop: any) => {
-      if (filter === "Quiet") return shop.crowd_level === "low";
-      if (filter === "24/7") return true;
-      if (filter === "Open Now") return true;
-      return true;
-    });
-  }
-
-  if (filteredData.length > 0) {
-    // Forward-compatible: if SQL RPC already computed eligibility flags natively, skip extra mapping
-    const rpcHasEligibility = typeof filteredData[0]?.accepting_orders === "boolean";
-    if (rpcHasEligibility) {
-      filteredData = filteredData.filter(
-        (shop: any) => includeUnavailable || shop.accepting_orders
-      );
-    } else {
-      let resolvedPayRows = paymentRows || [];
-      let resolvedPricingRows = pricingRows || [];
-
-      // Safety fallback if table size ever exceeds initial concurrent batch cap
-      if (resolvedPayRows.length >= 500 || resolvedPricingRows.length >= 500) {
-        const shopIds = filteredData.map((shop: any) => shop.id).filter(Boolean);
-        const [{ data: scopedPay }, { data: scopedPricing }] = await Promise.all([
-          supabase
-            .from("shop_payment_settings")
-            .select("shop_id, status, razorpay_key_id")
-            .in("shop_id", shopIds),
-          supabase.from("pricing").select("shop_id").in("shop_id", shopIds),
-        ]);
-        resolvedPayRows = scopedPay || resolvedPayRows;
-        resolvedPricingRows = scopedPricing || resolvedPricingRows;
-      }
-
-      const paymentByShop = new Map(
-        resolvedPayRows.map((row: any) => [row.shop_id, row])
-      );
-      const pricingShopIds = new Set(
-        resolvedPricingRows.map((row: any) => row.shop_id)
-      );
-
-      filteredData = filteredData
-        .map((shop: any) => {
-          const paymentRow = paymentByShop.get(shop.id);
-          const eligibility = evaluateShopEligibility({
-            shopStatus: "active", // shops_nearby RPC only returns s.status = 'active'
-            paymentStatus: paymentRow?.status ?? "not_configured",
-            razorpayKeyId: paymentRow ? (paymentRow.razorpay_key_id ?? null) : undefined,
-            pricingConfigured: pricingShopIds.has(shop.id),
-          });
-          return {
-            ...shop,
-            payment_ready: eligibility.paymentReady,
-            payment_status: eligibility.paymentStatus,
-            payment_mode: eligibility.paymentMode,
-            pricing_ready: eligibility.pricingReady,
-            accepting_orders: eligibility.orderReady,
-            unavailable_reason: eligibility.unavailableReason,
-          };
-        })
-        .filter((shop: any) => includeUnavailable || shop.accepting_orders);
+    if (filter === "Quiet") {
+      enriched = enriched.filter((shop: any) => shop.crowd_level === "low");
+    } else if (filter === "Open Now") {
+      enriched = enriched.filter((shop: any) => shop.is_open_now === true);
+    } else if (filter === "24/7") {
+      enriched = enriched.filter((shop: any) => shop.is_24_7 === true);
+    } else if (filter === "Nearest") {
+      enriched.sort((a: any, b: any) => {
+        const da = typeof a.distance_meters === "number" ? a.distance_meters : Number.MAX_SAFE_INTEGER;
+        const db = typeof b.distance_meters === "number" ? b.distance_meters : Number.MAX_SAFE_INTEGER;
+        return da - db;
+      });
     }
   }
 
+  const total = enriched.length;
+  const start = (page - 1) * limit;
+  const paged = enriched.slice(start, start + limit);
+
   return NextResponse.json(
-    { shops: filteredData },
+    { shops: paged, total, page, limit },
     {
       headers: {
         "Cache-Control": "public, s-maxage=20, stale-while-revalidate=60",

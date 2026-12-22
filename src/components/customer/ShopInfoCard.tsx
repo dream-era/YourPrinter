@@ -81,9 +81,19 @@ export default function ShopInfoCard({ shop, onClose }: ShopInfoCardProps) {
             </div>
 
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1 text-xs sm:text-sm text-slate-500 font-medium">
-              <span className="flex items-center gap-1"><MapPin className="w-3.5 h-3.5 text-[#4B74E5]" /> {shop.distanceKm} km away</span>
+              {shop.distanceKm !== null ? (
+                <span className="flex items-center gap-1"><MapPin className="w-3.5 h-3.5 text-[#4B74E5]" /> {shop.distanceKm} km away</span>
+              ) : shop.address ? (
+                <span className="flex items-center gap-1 truncate max-w-[160px]"><MapPin className="w-3.5 h-3.5 text-[#4B74E5] shrink-0" /> <span className="truncate">{shop.address}</span></span>
+              ) : null}
               <span className="w-1 h-1 rounded-full bg-slate-300" />
               <span className="flex items-center gap-1"><Clock className="w-3.5 h-3.5" /> ~{shop.estimatedWaitMins} min</span>
+              {shop.startingPricePaise !== null && (
+                <>
+                  <span className="w-1 h-1 rounded-full bg-slate-300" />
+                  <span className="font-bold text-slate-900">From ₹{(shop.startingPricePaise / 100).toFixed(2)}</span>
+                </>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2 mt-2.5">
@@ -91,7 +101,7 @@ export default function ShopInfoCard({ shop, onClose }: ShopInfoCardProps) {
                 {shop.queueStatus}
               </span>
               <span className="text-xs font-medium text-slate-500">
-                Open until {shop.openUntil}
+                {shop.openUntil}
               </span>
             </div>
           </div>

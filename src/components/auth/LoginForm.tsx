@@ -5,8 +5,14 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AuthContainer } from "./AuthContainer";
 import { motion, AnimatePresence } from "framer-motion";
-import { Mail, Phone, Eye, EyeOff, Store, GraduationCap, KeyRound } from "lucide-react";
+import { Mail, Phone, Eye, EyeOff, Store, GraduationCap, KeyRound, ShieldCheck, ArrowLeft } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
+import {
+  COUNTRY_DIAL_CODES,
+  DEFAULT_COUNTRY_CODE,
+  mapPhoneAuthError,
+  normalizePhoneToE164,
+} from "@/lib/auth/phone";
 
 type AuthType = "student" | "business";
 type LoginMethod = "email" | "mobile" | "google" | "pin";
@@ -17,6 +23,7 @@ export function LoginForm() {
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [providerDisabled, setProviderDisabled] = useState(false);
   const supabase = createClient();
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -42,8 +49,18 @@ export function LoginForm() {
   }, [searchParams]);
 
   // OTP State
+  const [countryCode, setCountryCode] = useState(DEFAULT_COUNTRY_CODE);
+  const [mobileInput, setMobileInput] = useState("");
+  const [verifiedPhone, setVerifiedPhone] = useState("");
+  const [otpToken, setOtpToken] = useState("");
   const [otpSent, setOtpSent] = useState(false);
-  const [countdown, setCountdown] = useState(60);
+  const [countdown, setCountdown] = useState(0);
+
+  useEffect(() => {
+    if (countdown <= 0) return;
+    const timer = setTimeout(() => setCountdown((prev) => Math.max(0, prev - 1)), 1000);
+    return () => clearTimeout(timer);
+  }, [countdown]);
 
   const isStudent = authType === "student";
   const primaryColor = isStudent ? "bg-[#2563EB]" : "bg-[#7C3AED]";
@@ -95,7 +112,6 @@ export function LoginForm() {
     
     const formData = new FormData(e.currentTarget);
     const email = formData.get("email") as string;
-    const phone = formData.get("phone") as string;
     const password = formData.get("password") as string;
 
     const res = await supabase.auth.signInWithPassword({ email, password });
@@ -119,48 +135,88 @@ export function LoginForm() {
 
   const handleSendOtp = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    setLoading(true);
+    setError(null);
+    setProviderDisabled(false);
+
     if (otpSent) {
-      // verify
-      setLoading(true);
-      setError(null);
-      const formData = new FormData(e.currentTarget);
-      const phone = formData.get("phone") as string;
-      const token = formData.get("token") as string;
-      
-      const res = await supabase.auth.verifyOtp({ phone, token, type: 'sms' });
-      
-      if (res.error) {
-        setError(res.error.message);
+      const cleanToken = otpToken.replace(/\D/g, "");
+      if (cleanToken.length !== 6) {
+        setError("Enter the 6-digit OTP sent to your mobile.");
         setLoading(false);
-      } else {
-        router.push(isStudent ? "/customer/shops" : "/shop/orders");
-        router.refresh();
+        return;
       }
-    } else {
-      // send
-      setLoading(true);
-      setError(null);
-      const formData = new FormData(e.currentTarget);
-      const phone = formData.get("phone") as string;
-      
-      const res = await supabase.auth.signInWithOtp({ phone });
-      
+
+      const res = await supabase.auth.verifyOtp({
+        phone: verifiedPhone,
+        token: cleanToken,
+        type: "sms",
+      });
+
       if (res.error) {
-        setError(res.error.message);
+        const friendly = mapPhoneAuthError(res.error.message);
+        setProviderDisabled(friendly.providerDisabled);
+        setError(friendly.message);
         setLoading(false);
-      } else {
-        setOtpSent(true);
-        setCountdown(60);
-        setLoading(false);
-        // start countdown
-        const interval = setInterval(() => {
-          setCountdown((prev) => {
-            if (prev <= 1) clearInterval(interval);
-            return prev - 1;
-          });
-        }, 1000);
+        return;
       }
+
+      // Ensure a profile row exists if this mobile user is new or lacks a profile
+      await fetch("/api/auth/phone-profile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          phone: verifiedPhone,
+          role: isStudent ? "student" : "owner",
+        }),
+      }).catch(() => {});
+
+      router.push(isStudent ? "/customer/shops" : "/shop/orders");
+      router.refresh();
+      return;
     }
+
+    const normalized = normalizePhoneToE164(mobileInput, countryCode);
+    if (!normalized.ok) {
+      setError(normalized.error);
+      setLoading(false);
+      return;
+    }
+
+    const res = await supabase.auth.signInWithOtp({
+      phone: normalized.e164,
+      options: {
+        data: { role: isStudent ? "student" : "owner" },
+      },
+    });
+
+    if (res.error) {
+      const friendly = mapPhoneAuthError(res.error.message);
+      setProviderDisabled(friendly.providerDisabled);
+      setError(friendly.message);
+      setLoading(false);
+    } else {
+      setVerifiedPhone(normalized.e164);
+      setOtpToken("");
+      setOtpSent(true);
+      setCountdown(60);
+      setLoading(false);
+    }
+  };
+
+  const handleResendOtp = async () => {
+    if (countdown > 0 || !verifiedPhone) return;
+    setLoading(true);
+    setError(null);
+    const res = await supabase.auth.signInWithOtp({ phone: verifiedPhone });
+    if (res.error) {
+      const friendly = mapPhoneAuthError(res.error.message);
+      setProviderDisabled(friendly.providerDisabled);
+      setError(friendly.message);
+    } else {
+      setCountdown(60);
+    }
+    setLoading(false);
   };
 
   const handleGoogleLogin = async () => {
@@ -226,8 +282,26 @@ export function LoginForm() {
 
         <AnimatePresence mode="wait">
           {error && (
-            <motion.div initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -10 }} className="mb-6 p-4 bg-red-50 text-red-600 rounded-xl text-sm font-medium border border-red-100">
-              {error}
+            <motion.div initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -10 }} className="mb-6 p-4 bg-red-50 text-red-700 rounded-xl text-sm font-medium border border-red-200 space-y-2.5">
+              <p>{error}</p>
+              {providerDisabled && (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => { setMethod("email"); setError(null); setProviderDisabled(false); }}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white border border-red-200 text-xs font-bold text-slate-800 hover:bg-slate-50"
+                  >
+                    Use Email Login
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleGoogleLogin}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#2563EB] text-white text-xs font-bold hover:bg-blue-700"
+                  >
+                    Continue with Google
+                  </button>
+                </div>
+              )}
             </motion.div>
           )}
         </AnimatePresence>
@@ -267,34 +341,83 @@ export function LoginForm() {
         {/* Mobile Login Form */}
         {method === "mobile" && (
           <motion.form key="mobile-form" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }} onSubmit={handleSendOtp} className="space-y-5">
-            <div>
-              <label className="block text-sm font-bold text-slate-900 mb-2">Mobile Number</label>
-              <div className="flex gap-2">
-                <div className="w-24 bg-slate-50 border border-slate-200 rounded-[18px] flex items-center justify-center gap-1 shrink-0 text-sm font-bold text-slate-700">
-                  🇮🇳 +91
-                </div>
-                <div className="relative flex-1">
-                  <Phone className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-400" />
-                  <input readOnly={otpSent} required type="tel" name="phone" placeholder="Enter your mobile number" className={`w-full pl-12 pr-4 py-3.5 bg-white border border-slate-200 rounded-[18px] text-sm focus:outline-none focus:ring-2 ${focusRing} focus:border-transparent transition-shadow ${otpSent ? 'opacity-50' : ''}`} />
+            {!otpSent ? (
+              <div>
+                <label htmlFor="login-mobile-phone" className="block text-sm font-bold text-slate-900 mb-2">Mobile Number</label>
+                <div className="flex gap-2">
+                  <select
+                    aria-label="Country code"
+                    value={countryCode}
+                    onChange={(e) => setCountryCode(e.target.value)}
+                    className={`min-h-[48px] px-2.5 bg-slate-50 border border-slate-200 rounded-[18px] text-sm font-bold text-slate-800 focus:outline-none focus:ring-2 ${focusRing} shrink-0`}
+                  >
+                    {COUNTRY_DIAL_CODES.map((c) => (
+                      <option key={c.code} value={c.code}>
+                        {c.flag} {c.code}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="relative flex-1 min-w-0">
+                    <Phone className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-400" />
+                    <input
+                      id="login-mobile-phone"
+                      required
+                      type="tel"
+                      inputMode="numeric"
+                      autoComplete="tel-national"
+                      name="phone"
+                      value={mobileInput}
+                      onChange={(e) => setMobileInput(e.target.value)}
+                      placeholder={countryCode === "+91" ? "10-digit mobile number" : "Mobile number"}
+                      className={`w-full min-h-[48px] pl-12 pr-4 py-3.5 bg-white border border-slate-200 rounded-[18px] text-sm focus:outline-none focus:ring-2 ${focusRing} focus:border-transparent transition-shadow`}
+                    />
+                  </div>
                 </div>
               </div>
-            </div>
-
-            {otpSent && (
-              <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} className="pt-2">
-                <label className="block text-sm font-bold text-slate-900 mb-2">Enter 6-digit OTP</label>
-                <input required type="text" name="token" maxLength={6} placeholder="• • • • • •" className={`w-full px-4 py-3.5 bg-white border border-slate-200 rounded-[18px] text-center text-xl tracking-[0.5em] font-bold focus:outline-none focus:ring-2 ${focusRing} focus:border-transparent transition-shadow`} />
-                <div className="mt-3 text-right">
-                  {countdown > 0 ? (
-                    <span className="text-sm text-slate-500 font-medium">Resend in {countdown}s</span>
-                  ) : (
-                    <button type="button" onClick={() => { setOtpSent(false); setCountdown(60); }} className={`text-sm font-bold ${textColor}`}>Resend OTP</button>
-                  )}
+            ) : (
+              <div className="space-y-4 bg-slate-50/80 border border-slate-200/80 rounded-2xl p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                    <ShieldCheck className={`w-4 h-4 ${textColor}`} />
+                    {verifiedPhone}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => { setOtpSent(false); setOtpToken(""); setError(null); }}
+                    className="inline-flex items-center gap-1 text-xs font-bold text-slate-600 hover:text-slate-900 min-h-[36px] px-2"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" /> Change
+                  </button>
                 </div>
-              </motion.div>
+                <div>
+                  <label htmlFor="login-otp-code" className="block text-sm font-bold text-slate-900 mb-2">Enter 6-digit OTP</label>
+                  <input
+                    id="login-otp-code"
+                    required
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    name="token"
+                    maxLength={6}
+                    value={otpToken}
+                    onChange={(e) => setOtpToken(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                    placeholder="• • • • • •"
+                    className={`w-full min-h-[52px] px-4 py-3.5 bg-white border border-slate-200 rounded-[18px] text-center text-xl tracking-[0.4em] font-bold focus:outline-none focus:ring-2 ${focusRing} focus:border-transparent transition-shadow`}
+                  />
+                  <div className="mt-3 text-right">
+                    {countdown > 0 ? (
+                      <span className="text-sm text-slate-500 font-medium">Resend in {countdown}s</span>
+                    ) : (
+                      <button type="button" onClick={handleResendOtp} className={`text-sm font-bold ${textColor} hover:underline`}>
+                        Resend OTP
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
             )}
 
-            <button disabled={loading} type="submit" className={`w-full py-4 text-white font-bold rounded-2xl shadow-lg transition-all ${primaryColor} ${hoverColor} ${loading ? 'opacity-70 cursor-not-allowed' : 'hover:scale-[1.02]'} flex items-center justify-center`}>
+            <button disabled={loading} type="submit" className={`w-full min-h-[52px] py-4 text-white font-bold rounded-2xl shadow-lg transition-all ${primaryColor} ${hoverColor} ${loading ? 'opacity-70 cursor-not-allowed' : 'hover:scale-[1.02]'} flex items-center justify-center`}>
               {loading ? <Spinner /> : (otpSent ? "Verify & Login" : "Send OTP")}
             </button>
           </motion.form>

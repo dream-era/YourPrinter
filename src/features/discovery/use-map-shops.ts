@@ -9,14 +9,19 @@ export type QueueStatus = "Quiet" | "Moderate" | "Busy" | "24/7";
 export interface MapShop {
   id: string;
   name: string;
+  address: string;
   image: string;
   latitude: number;
   longitude: number;
   rating: number;
-  distanceKm: number;
+  distanceKm: number | null;
   estimatedWaitMins: number;
   queueStatus: QueueStatus;
   openUntil: string;
+  isOpenNow: boolean | null;
+  is247: boolean;
+  startingPricePaise: number | null;
+  services: string[];
   acceptingOrders: boolean;
   paymentReady: boolean;
   pricingReady: boolean;
@@ -28,10 +33,32 @@ export function roundDiscoveryCoord(value?: number): number | undefined {
   return Number(value.toFixed(3));
 }
 
-export function useMapShops(lat?: number, lng?: number, q?: string, filter?: string) {
+export interface UseMapShopsOptions {
+  lat?: number;
+  lng?: number;
+  q?: string;
+  filter?: string;
+  loadAllWhenNoLocation?: boolean;
+  page?: number;
+  limit?: number;
+}
+
+export function useMapShops(
+  lat?: number,
+  lng?: number,
+  q?: string,
+  filter?: string,
+  options?: { loadAllWhenNoLocation?: boolean; page?: number; limit?: number }
+) {
   const queryClient = useQueryClient();
   const roundedLat = roundDiscoveryCoord(lat);
   const roundedLng = roundDiscoveryCoord(lng);
+  const loadAll = options?.loadAllWhenNoLocation !== false;
+  const page = options?.page ?? 1;
+  const limit = options?.limit ?? 50;
+
+  const hasCoords = roundedLat !== undefined && roundedLng !== undefined;
+  const enabled = hasCoords || loadAll;
 
   const queryKey = useMemo(
     () =>
@@ -41,78 +68,103 @@ export function useMapShops(lat?: number, lng?: number, q?: string, filter?: str
         roundedLng ?? null,
         q?.trim() || "",
         filter && filter !== "All" ? filter : "",
+        page,
+        limit,
       ] as const,
-    [roundedLat, roundedLng, q, filter]
+    [roundedLat, roundedLng, q, filter, page, limit]
   );
 
-  const { data: shops = [], isPending } = useQuery<MapShop[]>({
+  const { data, isPending, isError, refetch } = useQuery<{
+    shops: MapShop[];
+    total: number;
+  }>({
     queryKey,
-    enabled: roundedLat !== undefined && roundedLng !== undefined,
+    enabled,
     staleTime: 20_000,
     queryFn: async () => {
-      if (roundedLat === undefined || roundedLng === undefined) return [];
       const url = new URL("/api/shops/nearby", window.location.origin);
-      url.searchParams.set("lat", String(roundedLat));
-      url.searchParams.set("lng", String(roundedLng));
-      url.searchParams.set("radius", "10000");
-      if (q) url.searchParams.set("q", q);
+      if (roundedLat !== undefined && roundedLng !== undefined) {
+        url.searchParams.set("lat", String(roundedLat));
+        url.searchParams.set("lng", String(roundedLng));
+        url.searchParams.set("radius", "25000");
+      }
+      url.searchParams.set("page", String(page));
+      url.searchParams.set("limit", String(limit));
+      if (q?.trim()) url.searchParams.set("q", q.trim());
       if (filter && filter !== "All") url.searchParams.set("filter", filter);
 
       const res = await fetch(url.toString());
       if (!res.ok) throw new Error("Failed to fetch shops");
-      const { shops: nearbyShops } = await res.json();
-      if (!nearbyShops || nearbyShops.length === 0) return [];
+      const json = await res.json();
+      const rawShops = json.shops || [];
 
-      return nearbyShops.map((d: any) => ({
+      const mapped: MapShop[] = rawShops.map((d: any) => ({
         id: d.id,
         name: d.name,
+        address: d.address || "",
         image: d.logo_url || "",
-        latitude: d.latitude,
-        longitude: d.longitude,
+        latitude: Number(d.latitude) || 0,
+        longitude: Number(d.longitude) || 0,
         rating: d.rating || 4.5,
-        distanceKm: parseFloat((d.distance_meters / 1000).toFixed(1)) || 1.0,
-        estimatedWaitMins: d.crowd_level === "high" ? 25 : d.crowd_level === "medium" ? 12 : 5,
-        queueStatus: (d.crowd_level === "high"
-          ? "Busy"
-          : d.crowd_level === "medium"
-            ? "Moderate"
-            : "Quiet") as QueueStatus,
-        openUntil: "10 PM",
+        distanceKm:
+          typeof d.distance_meters === "number"
+            ? Math.max(0.1, parseFloat((d.distance_meters / 1000).toFixed(1)))
+            : null,
+        estimatedWaitMins:
+          d.crowd_level === "high" ? 25 : d.crowd_level === "medium" ? 12 : 5,
+        queueStatus: (d.is_24_7
+          ? "24/7"
+          : d.crowd_level === "high"
+            ? "Busy"
+            : d.crowd_level === "medium"
+              ? "Moderate"
+              : "Quiet") as QueueStatus,
+        openUntil: d.hours_label || "Hours not listed",
+        isOpenNow: typeof d.is_open_now === "boolean" ? d.is_open_now : null,
+        is247: Boolean(d.is_24_7),
+        startingPricePaise:
+          typeof d.starting_price_paise === "number" ? d.starting_price_paise : null,
+        services: Array.isArray(d.services) ? d.services : [],
         acceptingOrders: d.accepting_orders !== false,
         paymentReady: d.payment_ready !== false,
         pricingReady: d.pricing_ready !== false,
         unavailableReason: d.unavailable_reason || null,
       }));
+
+      return { shops: mapped, total: typeof json.total === "number" ? json.total : mapped.length };
     },
   });
 
   useEffect(() => {
-    if (roundedLat === undefined || roundedLng === undefined) return;
+    if (!enabled) return;
     const supabase = createClient();
     const channel = supabase
       .channel("public:shops")
       .on("postgres_changes", { event: "UPDATE", schema: "public", table: "shops" }, (payload) => {
-        queryClient.setQueryData<MapShop[]>(queryKey, (prev) => {
+        queryClient.setQueryData<{ shops: MapShop[]; total: number }>(queryKey, (prev) => {
           if (!prev) return prev;
-          return prev.map((s) =>
-            s.id === payload.new.id
-              ? {
-                  ...s,
-                  queueStatus:
-                    payload.new.crowd_level === "high"
-                      ? "Busy"
-                      : payload.new.crowd_level === "medium"
-                        ? "Moderate"
-                        : "Quiet",
-                  estimatedWaitMins:
-                    payload.new.crowd_level === "high"
-                      ? 25
-                      : payload.new.crowd_level === "medium"
-                        ? 12
-                        : 5,
-                }
-              : s
-          );
+          return {
+            ...prev,
+            shops: prev.shops.map((s) =>
+              s.id === payload.new.id
+                ? {
+                    ...s,
+                    queueStatus:
+                      payload.new.crowd_level === "high"
+                        ? "Busy"
+                        : payload.new.crowd_level === "medium"
+                          ? "Moderate"
+                          : "Quiet",
+                    estimatedWaitMins:
+                      payload.new.crowd_level === "high"
+                        ? 25
+                        : payload.new.crowd_level === "medium"
+                          ? 12
+                          : 5,
+                  }
+                : s
+            ),
+          };
         });
       })
       .subscribe();
@@ -120,8 +172,14 @@ export function useMapShops(lat?: number, lng?: number, q?: string, filter?: str
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [queryClient, roundedLat, roundedLng, queryKey]);
+  }, [enabled, queryClient, queryKey]);
 
-  const loading = roundedLat !== undefined && roundedLng !== undefined ? isPending : false;
-  return { shops, loading };
+  const loading = enabled ? isPending : false;
+  return {
+    shops: data?.shops ?? [],
+    total: data?.total ?? 0,
+    loading,
+    error: isError,
+    refetch,
+  };
 }

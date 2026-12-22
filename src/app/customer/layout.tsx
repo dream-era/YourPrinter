@@ -18,7 +18,7 @@ export default function CustomerLayout({ children }: { children: React.ReactNode
 
   const desktopNav = [
     { name: "Dashboard", href: "/customer/shops", match: "/customer/shops", icon: Home },
-    { name: "Find Shops", href: "/customer/shops#directory", match: "", icon: Store },
+    { name: "Find Shops", href: "/customer/discover", match: "/customer/discover", icon: Store },
     { name: "Order Prints", href: "/customer/shops#order-prints", match: "", icon: Printer },
     { name: "My Orders", href: "/customer/orders", match: "/customer/orders", icon: FileText },
     { name: "Profile", href: "/customer/profile", match: "/customer/profile", icon: User },
@@ -27,7 +27,7 @@ export default function CustomerLayout({ children }: { children: React.ReactNode
 
   const mobileTabs = [
     { name: "Home", href: "/customer/shops", icon: Home },
-    { name: "Shops", href: "/customer/shops#directory", icon: Store },
+    { name: "Shops", href: "/customer/discover", icon: Store },
     { name: "My Orders", href: "/customer/orders", icon: FileText },
     { name: "Profile", href: "/customer/profile", icon: User },
   ];
@@ -97,7 +97,7 @@ export default function CustomerLayout({ children }: { children: React.ReactNode
       {/* Main Content Area */}
       <main
         className={`flex-1 min-w-0 w-full relative overflow-y-auto overflow-x-hidden ${
-          hideBottomNav ? "" : "pb-[84px] lg:pb-0"
+          hideBottomNav ? "" : "pb-[calc(env(safe-area-inset-bottom)+84px)] lg:pb-0"
         }`}
       >
         {children}
@@ -112,8 +112,7 @@ export default function CustomerLayout({ children }: { children: React.ReactNode
           {mobileTabs.map((tab) => {
             const Icon = tab.icon;
             const isActive =
-              tab.name !== "Shops" &&
-              (pathname === tab.href || pathname.startsWith(tab.href + "/"));
+              pathname === tab.href || pathname.startsWith(tab.href + "/");
 
             return (
               <Link

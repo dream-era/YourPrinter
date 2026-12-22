@@ -41,7 +41,7 @@ const DEFAULT_CENTER = {
   zoom: 14,
 };
 
-const FILTERS = ["All", "Open Now", "24/7", "Quiet"];
+const FILTERS = ["All", "Open Now", "24/7", "Nearest", "Quiet"];
 
 interface RecentShopItem {
   id: string;
@@ -130,8 +130,47 @@ export default function MapScreen() {
     userLocation?.latitude,
     userLocation?.longitude,
     searchQuery,
-    activeFilter
+    activeFilter,
+    { loadAllWhenNoLocation: true, limit: 40 }
   );
+
+  // Auto-detect GPS when browser permission was already granted, and center map on
+  // first valid shop coordinate if location isn't shared yet so map never opens blank.
+  useEffect(() => {
+    if (typeof navigator !== "undefined" && navigator.permissions?.query) {
+      navigator.permissions
+        .query({ name: "geolocation" })
+        .then((perm) => {
+          if (perm.state === "granted") {
+            navigator.geolocation.getCurrentPosition(
+              (position) => {
+                const { latitude, longitude } = position.coords;
+                setViewState({ latitude, longitude, zoom: 14 });
+                setUserLocation({ latitude, longitude });
+                setLocationStatus("granted");
+              },
+              () => {}
+            );
+          } else if (perm.state === "denied") {
+            setLocationStatus("denied");
+          }
+        })
+        .catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    if (userLocation || shops.length === 0) return;
+    const firstMappable = shops.find((s) => s.latitude !== 0 && s.longitude !== 0);
+    if (firstMappable) {
+      setViewState((prev) => ({
+        ...prev,
+        latitude: firstMappable.latitude,
+        longitude: firstMappable.longitude,
+        zoom: 12,
+      }));
+    }
+  }, [shops, userLocation]);
 
   const getDistance = (lat1: number, lon1: number, lat2: number, lon2: number) => {
     const R = 6371;
@@ -206,9 +245,10 @@ export default function MapScreen() {
     }
 
     let closestShop: MapShop | null = null;
-    let minDistance = 10;
+    let minDistance = 25;
 
     for (const shop of shops) {
+      if (shop.latitude === 0 && shop.longitude === 0) continue;
       const dist = getDistance(userLocation.latitude, userLocation.longitude, shop.latitude, shop.longitude);
       if (dist < minDistance) {
         minDistance = dist;
@@ -225,8 +265,28 @@ export default function MapScreen() {
       });
       toast.success(`Found ${closestShop.name} nearby!`);
     } else {
-      toast.info("No nearby print shops found within 10km.");
+      toast.info("No nearby print shops found within 25km.");
     }
+  };
+
+  const handleRecenterMap = () => {
+    if (userLocation) {
+      setViewState({
+        latitude: userLocation.latitude,
+        longitude: userLocation.longitude,
+        zoom: 14,
+      });
+      return;
+    }
+    const firstMappable = shops.find((s) => s.latitude !== 0 && s.longitude !== 0);
+    if (firstMappable) {
+      setViewState({
+        latitude: firstMappable.latitude,
+        longitude: firstMappable.longitude,
+        zoom: 12,
+      });
+    }
+    handleUseMyLocation();
   };
 
   const filteredShops = shops;
@@ -395,32 +455,35 @@ export default function MapScreen() {
           </div>
 
           {/* Filter Chips */}
-          {userLocation && (
-            <div className="flex gap-2 overflow-x-auto pb-1 no-scrollbar">
-              {FILTERS.map((filter) => (
-                <button
-                  key={filter}
-                  type="button"
-                  onClick={() => setActiveFilter(filter)}
-                  className={`min-h-[40px] flex items-center gap-1.5 px-3.5 rounded-full text-xs font-bold whitespace-nowrap transition-all border shrink-0 ${
-                    activeFilter === filter
-                      ? "bg-[#2A5BE9] text-white border-[#2A5BE9] shadow-xs"
-                      : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
-                  }`}
-                >
-                  {filter === "All" && <MapPin className="w-3.5 h-3.5" />}
-                  {filter === "Open Now" && (
-                    <span
-                      className={`w-2 h-2 rounded-full ${
-                        activeFilter === filter ? "bg-white" : "bg-emerald-500"
-                      }`}
-                    />
-                  )}
-                  {filter}
-                </button>
-              ))}
-            </div>
-          )}
+          <div className="flex gap-2 overflow-x-auto pb-1 no-scrollbar">
+            {FILTERS.map((filter) => (
+              <button
+                key={filter}
+                type="button"
+                onClick={() => {
+                  if (filter === "Nearest" && !userLocation && locationStatus !== "denied") {
+                    handleUseMyLocation();
+                  }
+                  setActiveFilter(filter);
+                }}
+                className={`min-h-[40px] flex items-center gap-1.5 px-3.5 rounded-full text-xs font-bold whitespace-nowrap transition-all border shrink-0 ${
+                  activeFilter === filter
+                    ? "bg-[#2A5BE9] text-white border-[#2A5BE9] shadow-xs"
+                    : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
+                }`}
+              >
+                {filter === "All" && <MapPin className="w-3.5 h-3.5" />}
+                {filter === "Open Now" && (
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      activeFilter === filter ? "bg-white" : "bg-emerald-500"
+                    }`}
+                  />
+                )}
+                {filter}
+              </button>
+            ))}
+          </div>
         </div>
 
         {/* Discovery Body (Hidden on mobile when Map tab is selected) */}
@@ -534,50 +597,29 @@ export default function MapScreen() {
           <div>
             <div className="flex items-center justify-between mb-3">
               <h2 className="text-sm font-black text-slate-900 uppercase tracking-wider">
-                Nearby Print Shops {userLocation ? `(${filteredShops.length})` : ""}
+                {userLocation ? `Nearby Print Shops (${filteredShops.length})` : `Available Print Shops (${filteredShops.length})`}
               </h2>
-              {userLocation && filteredShops.length > 0 && (
+              {filteredShops.length > 0 && (
                 <button
                   type="button"
                   onClick={handleFindNearest}
                   className="text-xs font-bold text-[#2A5BE9] hover:underline"
                 >
-                  Highlight Nearest
+                  {userLocation ? "Highlight Nearest" : "Find Nearest"}
                 </button>
               )}
             </div>
 
-            {!userLocation ? (
-              <div className="bg-white rounded-3xl p-6 border border-slate-200/80 text-center space-y-4 shadow-xs">
-                <div className="w-14 h-14 bg-[#E9F0FF] rounded-2xl flex items-center justify-center mx-auto">
-                  <MapPin className="w-7 h-7 text-[#2A5BE9]" />
-                </div>
-                <div>
-                  <h3 className="text-base font-bold text-slate-900">Find printing shops near you</h3>
-                  <p className="text-xs sm:text-sm text-slate-500 mt-1 max-w-sm mx-auto leading-relaxed">
-                    Share your GPS location or search an area above to load verified nearby shops with live wait times.
-                  </p>
-                </div>
-                <div className="flex flex-col sm:flex-row gap-2.5 justify-center">
-                  <button
-                    type="button"
-                    onClick={handleUseMyLocation}
-                    className="min-h-[44px] px-5 bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white font-bold text-sm rounded-2xl flex items-center justify-center gap-2 transition-colors shadow-md shadow-[#2A5BE9]/20"
-                  >
-                    <LocateFixed className="w-4 h-4" />
-                    Use My Location
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setMobileView("map")}
-                    className="lg:hidden min-h-[44px] px-5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm rounded-2xl flex items-center justify-center gap-2 transition-colors"
-                  >
-                    <MapIcon className="w-4 h-4" />
-                    Browse Map
-                  </button>
-                </div>
+            {!userLocation && locationStatus === "denied" && (
+              <div className="mb-3 rounded-2xl bg-blue-50/90 border border-blue-200/80 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-slate-700">
+                <span>Location off — showing all active shops. Search an area above or enable GPS.</span>
+                <button type="button" onClick={handleUseMyLocation} className="font-bold text-[#2A5BE9] shrink-0">
+                  Retry
+                </button>
               </div>
-            ) : loading ? (
+            )}
+
+            {loading ? (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-1 gap-3 animate-pulse">
                 {[1, 2, 3].map((i) => (
                   <div key={i} className="h-36 bg-white rounded-3xl border border-slate-200/70" />
@@ -630,18 +672,40 @@ export default function MapScreen() {
                           </span>
                         </div>
 
+                        {shop.address && (
+                          <p className="text-xs text-slate-500 truncate mt-0.5">{shop.address}</p>
+                        )}
+
                         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500 font-medium mt-1">
-                          <span className="inline-flex items-center gap-1">
-                            <MapPin className="w-3.5 h-3.5 text-[#4B74E5]" />
-                            {shop.distanceKm} km away
-                          </span>
+                          {shop.distanceKm !== null && (
+                            <span className="inline-flex items-center gap-1">
+                              <MapPin className="w-3.5 h-3.5 text-[#4B74E5]" />
+                              {shop.distanceKm} km away
+                            </span>
+                          )}
                           <span className="inline-flex items-center gap-1">
                             <Clock className="w-3.5 h-3.5" />
                             ~{shop.estimatedWaitMins} min
                           </span>
+                          {shop.startingPricePaise !== null && (
+                            <span className="font-bold text-slate-900">
+                              From ₹{(shop.startingPricePaise / 100).toFixed(2)}/pg
+                            </span>
+                          )}
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2 mt-2">
+                          {shop.isOpenNow !== null && (
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${
+                                shop.isOpenNow
+                                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                  : "bg-rose-50 text-rose-700 border-rose-200"
+                              }`}
+                            >
+                              {shop.isOpenNow ? "Open" : "Closed"}
+                            </span>
+                          )}
                           <span
                             className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${getBadgeStyle(
                               shop.queueStatus
@@ -650,7 +714,7 @@ export default function MapScreen() {
                             {shop.queueStatus}
                           </span>
                           <span className="text-[11px] font-medium text-slate-500">
-                            Open until {shop.openUntil}
+                            {shop.openUntil}
                           </span>
                         </div>
                       </div>
@@ -661,7 +725,7 @@ export default function MapScreen() {
                         href={`/customer/shops/${shop.id}`}
                         className="min-h-[44px] px-3 rounded-2xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-bold text-xs sm:text-sm flex items-center justify-center transition-colors"
                       >
-                        Shop Details
+                        View Shop
                       </Link>
                       {shop.acceptingOrders ? (
                         <Link
@@ -690,17 +754,23 @@ export default function MapScreen() {
 
       {/* Map Canvas Container */}
       <div
-        className={`relative flex-1 min-h-[60dvh] lg:min-h-full lg:h-full ${
-          mobileView === "map" ? "block h-[calc(100dvh-230px)] min-h-[420px]" : "hidden lg:block"
+        className={`relative w-full lg:flex-1 ${
+          mobileView === "map"
+            ? "block h-[calc(100dvh-285px)] min-h-[380px] lg:h-full"
+            : "hidden lg:block lg:h-full"
         }`}
       >
-        {/* Desktop Floating Map Onboarding Prompt when no GPS yet */}
-        {locationStatus === "idle" && (
-          <div className="hidden lg:flex absolute top-5 left-1/2 -translate-x-1/2 z-20 bg-white/95 backdrop-blur-md rounded-2xl px-4 py-3 shadow-lg border border-slate-200 items-center gap-3 max-w-md">
-            <MapPin className="w-5 h-5 text-[#2A5BE9] shrink-0" />
-            <p className="text-xs font-semibold text-slate-700">
-              Enable location or search an area to view nearby shops on the map.
-            </p>
+        {/* Map Onboarding / Denied Fallback Banner */}
+        {(locationStatus === "idle" || locationStatus === "denied") && (
+          <div className="flex absolute top-3 left-3 right-14 lg:right-auto lg:top-5 lg:left-1/2 lg:-translate-x-1/2 z-20 bg-white/95 backdrop-blur-md rounded-2xl px-3.5 py-2.5 shadow-lg border border-slate-200 items-center justify-between gap-3 max-w-md">
+            <div className="flex items-center gap-2 min-w-0">
+              <MapPin className="w-4 h-4 text-[#2A5BE9] shrink-0" />
+              <p className="text-[11px] sm:text-xs font-semibold text-slate-700 truncate">
+                {locationStatus === "denied"
+                  ? "GPS off — showing active shops."
+                  : "Enable GPS or search an area to sort nearby shops."}
+              </p>
+            </div>
             <button
               type="button"
               onClick={handleUseMyLocation}
@@ -721,11 +791,13 @@ export default function MapScreen() {
             selectedShopId={selectedShopId}
             onMarkerClick={handleMarkerClick}
             getMarkerColor={getMarkerColor}
+            onRecenter={handleRecenterMap}
+            onFallbackToList={() => setMobileView("list")}
           />
         )}
 
-        {userLocation && !selectedShop && (
-          <div className="absolute bottom-[92px] lg:bottom-6 left-1/2 -translate-x-1/2 z-10 pointer-events-auto">
+        {!selectedShop && filteredShops.length > 0 && (
+          <div className="absolute bottom-4 lg:bottom-6 left-1/2 -translate-x-1/2 z-10 pointer-events-auto">
             <motion.button
               type="button"
               initial={{ opacity: 0, scale: 0.9 }}

@@ -90,7 +90,14 @@ export async function POST(req: NextRequest) {
 const updateProfileSchema = z.object({
   fullName: z.string().min(1).max(120).optional(),
   phone: z.string().min(6).max(20).optional(),
-  avatarUrl: z.string().url().optional(),
+  avatarUrl: z
+    .string()
+    .refine(
+      (v) => v.startsWith("/api/profile/avatar") || v.startsWith("https://"),
+      "Invalid avatar URL"
+    )
+    .nullable()
+    .optional(),
 });
 
 export async function PATCH(req: NextRequest) {
@@ -109,9 +116,13 @@ export async function PATCH(req: NextRequest) {
   }
 
   const update: Record<string, unknown> = {};
-  if (parsed.data.fullName) update.full_name = parsed.data.fullName;
-  if (parsed.data.phone) update.phone = parsed.data.phone;
-  if (parsed.data.avatarUrl) update.avatar_url = parsed.data.avatarUrl;
+  if (parsed.data.fullName !== undefined) update.full_name = parsed.data.fullName;
+  if (parsed.data.phone !== undefined) update.phone = parsed.data.phone;
+  if (parsed.data.avatarUrl !== undefined) update.avatar_url = parsed.data.avatarUrl;
+
+  if (Object.keys(update).length === 0) {
+    return NextResponse.json({ error: "No fields to update" }, { status: 400 });
+  }
 
   const supabase = getServiceRoleClient();
   const { data: profile, error } = await supabase
