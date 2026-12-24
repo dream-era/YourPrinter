@@ -20,7 +20,7 @@ export interface PrintFlowState {
   copies: number;
   pageRangeText: string;
   paperSize: "A4" | "A3";
-  paperThickness: PaperThicknessOption;
+  paperThickness?: PaperThicknessOption;
   paperQuality: "Standard" | "High" | "Premium" | "Glossy";
   orientation: "portrait" | "landscape";
   binding: BindingOption;
@@ -64,7 +64,7 @@ export function buildPrintOptionsPayload(state: PrintFlowState) {
     sides: state.duplex ? ("double" as const) : ("single" as const),
     copies: Math.max(1, state.copies || 1),
     paperSize: state.paperSize,
-    paperThickness: state.paperThickness || "80 GSM",
+    ...(state.paperThickness ? { paperThickness: state.paperThickness } : {}),
     paperQuality: state.paperQuality,
     orientation: state.orientation,
     binding: state.binding,
@@ -129,7 +129,7 @@ export function serializePrintFlowParams(state: PrintFlowState): URLSearchParams
     duplex: String(state.duplex),
     binding: state.binding,
     paperSize: state.paperSize,
-    paperThickness: state.paperThickness || "80 GSM",
+    ...(state.paperThickness ? { paperThickness: state.paperThickness } : {}),
     paperQuality: state.paperQuality,
     orientation: state.orientation,
     lamination: String(state.lamination),
@@ -198,10 +198,10 @@ export function parsePrintFlowParams(searchParams: URLSearchParams): PrintFlowSt
   const pages = Math.max(1, parseInt(searchParams.get("pages") || "1", 10) || 1);
 
   const rawThickness = searchParams.get("paperThickness") as PaperThicknessOption | null;
-  const paperThickness: PaperThicknessOption =
+  const paperThickness: PaperThicknessOption | undefined =
     rawThickness && (PAPER_THICKNESS_OPTIONS as readonly string[]).includes(rawThickness)
       ? rawThickness
-      : "80 GSM";
+      : undefined;
 
   const rawSpiralColor = searchParams.get("spiralColor") as SpiralColorOption | null;
   const spiralColor: SpiralColorOption =

@@ -67,6 +67,7 @@ export const connectRazorpaySchema = z
   });
 
 export const updateWebhookSecretSchema = z.object({
+  action: z.enum(["disable", "enable", "disconnect"]).optional(),
   webhookSecret: optionalWebhookSecretSchema,
   clearWebhookSecret: z.boolean().optional().default(false),
 });
@@ -108,7 +109,7 @@ export const printOptionsSchema = z.object({
   pageRanges: z.array(pageRangeTupleSchema).max(25).optional(),
   paperSize: z.enum(["A4", "A3"]).default("A4"),
   paperQuality: z.enum(["Standard", "High", "Premium", "Glossy"]).optional().default("Standard"),
-  paperThickness: z.enum(PAPER_THICKNESS_OPTIONS).optional().default("80 GSM"),
+  paperThickness: z.enum(PAPER_THICKNESS_OPTIONS).optional(),
   orientation: z.enum(["portrait", "landscape"]).optional().default("portrait"),
   binding: z.enum(["none", "staple", "spiral", "soft", "hard", "hardbound"]).default("none"),
   spiralBinding: z.boolean().optional().default(false),

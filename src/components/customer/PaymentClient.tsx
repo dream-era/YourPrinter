@@ -10,6 +10,7 @@ import { formatBindingLabel } from "@/lib/validations/payment";
 import {
   buildPrintOptionsPayload,
   parsePrintFlowParams,
+  serializePrintFlowParams,
 } from "@/lib/orders/print-options-params";
 import PaymentReceiptCard from "@/components/customer/PaymentReceiptCard";
 import {
@@ -50,6 +51,11 @@ export default function PaymentClient() {
   const [scriptError, setScriptError] = useState(false);
   const [confirmStatus, setConfirmStatus] = useState<string | null>(null);
   const [confirmError, setConfirmError] = useState<{ orderId: string; message: string } | null>(null);
+  const [paymentNotice, setPaymentNotice] = useState<{
+    type: "cancelled" | "failed";
+    title: string;
+    message: string;
+  } | null>(null);
   const [clientRequestId, setClientRequestId] = useState<string>("");
   const [serverAmountPaise, setServerAmountPaise] = useState<number | null>(null);
   const [serverPages, setServerPages] = useState<number>(pages);
@@ -63,7 +69,7 @@ export default function PaymentClient() {
   useEffect(() => {
     if (!shopId || !documentId) {
       toast.error("Missing shop or document. Please start from shop selection.");
-      router.push(shopId ? `/customer/upload?shopId=${shopId}` : "/customer/shops");
+      router.replace(shopId ? `/customer/upload?shopId=${shopId}` : "/customer/shops");
       return;
     }
 
@@ -194,7 +200,7 @@ export default function PaymentClient() {
             color: colorMode,
             sides: duplex ? "double" : "single",
             paper_size: paperSize,
-            paperThickness: flow.paperThickness,
+            ...(flow.paperThickness ? { paperThickness: flow.paperThickness } : {}),
             binding,
             ...(binding === "spiral" ? { spiralColor: flow.spiralColor } : {}),
             lamination,
@@ -242,6 +248,14 @@ export default function PaymentClient() {
   };
 
   useEffect(() => {
+    if (!paymentNotice) return;
+    const timer = setTimeout(() => {
+      setPaymentNotice(null);
+    }, 4500);
+    return () => clearTimeout(timer);
+  }, [paymentNotice]);
+
+  useEffect(() => {
     if (typeof window !== "undefined" && window.Razorpay) {
       setScriptLoaded(true);
       return;
@@ -284,13 +298,19 @@ export default function PaymentClient() {
 
     setIsProcessing(true);
     setConfirmError(null);
+    setPaymentNotice(null);
 
-    const activeRequestId = clientRequestId || (typeof window !== "undefined" && window.crypto?.randomUUID ? window.crypto.randomUUID() : String(Date.now()));
+    const makeUuid = () =>
+      typeof window !== "undefined" && window.crypto?.randomUUID
+        ? window.crypto.randomUUID()
+        : `${Math.random().toString(36).substring(2)}-${Date.now().toString(36)}`;
+
+    let activeRequestId = clientRequestId || makeUuid();
     if (!clientRequestId) setClientRequestId(activeRequestId);
 
     try {
-      // 1. Create Order on Backend with Idempotency Key
-      const res = await fetch("/api/orders", {
+      // 1. Create (or reuse existing eligible) Order on Backend with Idempotency Key
+      let res = await fetch("/api/orders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -300,6 +320,23 @@ export default function PaymentClient() {
           printOptions: buildPrintOptionsPayload(flow),
         }),
       });
+
+      // If previous attempt reached terminal 'failed', allocate one fresh request ID and retry cleanly;
+      // otherwise pending_payment orders reuse the exact same order without duplicate creation.
+      if (res.status === 502) {
+        activeRequestId = makeUuid();
+        setClientRequestId(activeRequestId);
+        res = await fetch("/api/orders", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shopId,
+            documentId,
+            clientRequestId: activeRequestId,
+            printOptions: buildPrintOptionsPayload(flow),
+          }),
+        });
+      }
 
       const data = await res.json();
       if (!res.ok) {
@@ -410,7 +447,11 @@ export default function PaymentClient() {
         modal: {
           ondismiss: function () {
             setIsProcessing(false);
-            toast.error("Payment Cancelled");
+            setPaymentNotice({
+              type: "cancelled",
+              title: "Payment Cancelled",
+              message: "Your document and print options are still saved. You can retry payment or go back.",
+            });
           },
         },
       };
@@ -418,7 +459,11 @@ export default function PaymentClient() {
       const paymentObject = new window.Razorpay(options);
       paymentObject.on("payment.failed", function (resp: any) {
         setIsProcessing(false);
-        toast.error(resp?.error?.description || "Payment failed. Please try again.");
+        setPaymentNotice({
+          type: "failed",
+          title: "Payment Failed",
+          message: resp?.error?.description || "Payment was not completed. Please try again.",
+        });
       });
       paymentObject.open();
     } catch (error: any) {
@@ -428,11 +473,53 @@ export default function PaymentClient() {
   };
 
   const paymentMethods = [
-    { id: "gpay", label: "GPay", icon: "https://upload.wikimedia.org/wikipedia/commons/f/f2/Google_Pay_Logo.svg", type: "upi" },
-    { id: "phonepe", label: "PhonePe", icon: "https://upload.wikimedia.org/wikipedia/commons/7/71/PhonePe_Logo.svg", type: "upi" },
-    { id: "paytm", label: "Paytm", icon: "https://upload.wikimedia.org/wikipedia/commons/c/cd/Paytm_logo.svg", type: "upi" },
-    { id: "upi_qr", label: "UPI ID / QR", icon: null, type: "upi" },
-  ];
+    { id: "gpay", label: "GPay", type: "upi" },
+    { id: "phonepe", label: "PhonePe", type: "upi" },
+    { id: "paytm", label: "Paytm", type: "upi" },
+    { id: "upi_qr", label: "UPI ID / QR", type: "upi" },
+  ] as const;
+
+  const renderPaymentMethodIcon = (id: (typeof paymentMethods)[number]["id"]) => {
+    switch (id) {
+      case "gpay":
+        return (
+          <div className="w-9 h-9 rounded-xl bg-white border border-slate-200 flex items-center justify-center shrink-0 shadow-2xs">
+            <svg className="w-5 h-5" viewBox="0 0 24 24" aria-hidden="true">
+              <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z" />
+              <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z" />
+              <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z" />
+              <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z" />
+            </svg>
+          </div>
+        );
+      case "phonepe":
+        return (
+          <div className="w-9 h-9 rounded-xl bg-[#5F259F] flex items-center justify-center shrink-0">
+            <span className="text-white font-extrabold text-sm tracking-tight">Pe</span>
+          </div>
+        );
+      case "paytm":
+        return (
+          <div className="w-9 h-9 rounded-xl bg-[#00BAF2]/12 border border-[#002970]/15 flex items-center justify-center shrink-0">
+            <span className="font-extrabold text-[10px] tracking-tight">
+              <span className="text-[#002970]">Pay</span>
+              <span className="text-[#00BAF2]">tm</span>
+            </span>
+          </div>
+        );
+      case "upi_qr":
+        return (
+          <div className="w-9 h-9 bg-slate-100 rounded-xl flex items-center justify-center shrink-0">
+            <svg className="w-5 h-5 text-slate-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <rect x="3" y="3" width="7" height="7" rx="1" />
+              <rect x="14" y="3" width="7" height="7" rx="1" />
+              <rect x="3" y="14" width="7" height="7" rx="1" />
+              <path d="M14 14h3v3h-3zM19 14h2v2h-2zM14 19h2v2h-2zM18 18h3v3h-3z" />
+            </svg>
+          </div>
+        );
+    }
+  };
 
   if (confirmedReceipt) {
     return (
@@ -448,7 +535,15 @@ export default function PaymentClient() {
       {/* Header */}
       <header className="bg-slate-50 px-4 pt-6 pb-4 flex items-center sticky top-0 z-40 max-w-3xl mx-auto w-full">
         <button 
-          onClick={() => router.back()} 
+          type="button"
+          aria-label="Back to review"
+          onClick={() => {
+            const params = serializePrintFlowParams({
+              ...flow,
+              pages: serverPages,
+            });
+            router.replace(`/customer/review?${params.toString()}`);
+          }}
           className="w-10 h-10 flex items-center justify-center rounded-full hover:bg-slate-200 transition -ml-2"
         >
           <ArrowLeft className="w-6 h-6 text-slate-900" />
@@ -457,7 +552,44 @@ export default function PaymentClient() {
       </header>
 
       <div className="px-5 space-y-6 max-w-3xl mx-auto w-full">
-        
+        {/* Compact, non-blocking transient notice for cancelled/failed Razorpay checkout */}
+        <AnimatePresence>
+          {paymentNotice && (
+            <motion.div
+              role="status"
+              aria-live="polite"
+              initial={{ opacity: 0, y: -8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              className={`rounded-2xl border px-4 py-3 flex items-start justify-between gap-3 shadow-xs ${
+                paymentNotice.type === "failed"
+                  ? "bg-red-50 border-red-200 text-red-900"
+                  : "bg-amber-50 border-amber-200 text-amber-950"
+              }`}
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertCircle
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    paymentNotice.type === "failed" ? "text-red-600" : "text-amber-600"
+                  }`}
+                />
+                <div className="min-w-0">
+                  <p className="text-xs sm:text-sm font-bold leading-snug">{paymentNotice.title}</p>
+                  <p className="text-xs opacity-90 mt-0.5 leading-snug">{paymentNotice.message}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss payment notification"
+                onClick={() => setPaymentNotice(null)}
+                className="min-w-[36px] min-h-[36px] -mr-1 -mt-1 rounded-full hover:bg-black/5 flex items-center justify-center shrink-0 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         {/* Total Amount Card */}
         <div className="bg-[#F8FAFC] border border-slate-200 rounded-3xl p-6 flex flex-col justify-between shadow-sm">
           <p className="text-slate-500 text-sm font-medium mb-1">Total Amount</p>
@@ -497,15 +629,7 @@ export default function PaymentClient() {
                 } ${isSelected ? "bg-blue-50/50" : "hover:bg-slate-50"}`}
               >
                 <div className="flex items-center gap-4">
-                  <div className="w-8 h-8 flex items-center justify-center">
-                    {method.icon ? (
-                      <img src={method.icon} alt={method.label} className="max-w-full max-h-full object-contain" />
-                    ) : (
-                      <div className="w-8 h-8 bg-slate-100 rounded-lg flex items-center justify-center">
-                        <svg className="w-5 h-5 text-slate-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path><path d="M22 6l-10 7L2 6"></path></svg>
-                      </div>
-                    )}
-                  </div>
+                  {renderPaymentMethodIcon(method.id)}
                   <span className="font-semibold text-slate-800">{method.label}</span>
                 </div>
                 <div className={`w-6 h-6 rounded-full border-2 flex items-center justify-center transition-colors ${
@@ -690,10 +814,6 @@ export default function PaymentClient() {
                 <div className="flex justify-between border-b border-slate-100 pb-3">
                   <span className="text-slate-500">Paper Size</span>
                   <span className="font-semibold text-slate-900 uppercase">{paperSize}</span>
-                </div>
-                <div className="flex justify-between border-b border-slate-100 pb-3">
-                  <span className="text-slate-500">Paper Thickness</span>
-                  <span className="font-semibold text-slate-900">{flow.paperThickness}</span>
                 </div>
                 <div className="flex justify-between border-b border-slate-100 pb-3">
                   <span className="text-slate-500">Spiral Binding</span>

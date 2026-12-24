@@ -20,13 +20,18 @@ type Order = {
   copies: number;
   createdAt: string | Date;
   status: string;
-  document: {
-    fileName: string;
-  };
-  shop: {
-    name: string;
-  };
+  document?: {
+    fileName?: string | null;
+    original_filename?: string | null;
+  } | null;
+  shop?: {
+    name?: string | null;
+  } | null;
 };
+
+function getOrderFileName(order: Order): string {
+  return order.document?.original_filename || order.document?.fileName || "";
+}
 
 export default function OrdersListClient({
   initialOrders,
@@ -152,10 +157,11 @@ export default function OrdersListClient({
       // Search Filter
       if (searchQuery) {
         const query = searchQuery.trim().replace(/^#+/, "").toLowerCase();
+        const fileName = getOrderFileName(order);
         return (
           order.orderNumber?.toLowerCase().includes(query) ||
           order.id?.toLowerCase().includes(query) ||
-          order.document?.fileName?.toLowerCase().includes(query) ||
+          fileName.toLowerCase().includes(query) ||
           order.shop?.name?.toLowerCase().includes(query)
         );
       }
@@ -168,6 +174,11 @@ export default function OrdersListClient({
   const getCardStyle = (status: string) => {
     switch (status) {
       case "pending_payment":
+        return {
+          iconBg: "bg-amber-50 text-amber-600",
+          badgeBg: "bg-amber-50 text-amber-700",
+          label: "Payment Pending",
+        };
       case "pending":
       case "accepted":
       case "printing":
@@ -181,6 +192,12 @@ export default function OrdersListClient({
               : status === "accepted"
               ? "Accepted"
               : "In Progress",
+        };
+      case "failed":
+        return {
+          iconBg: "bg-red-50 text-red-500",
+          badgeBg: "bg-red-50 text-red-600",
+          label: "Payment Failed",
         };
       case "ready":
       case "ready_for_pickup":
@@ -243,7 +260,7 @@ export default function OrdersListClient({
       {/* Top App Bar */}
       <header className="sticky top-0 z-40 bg-[#F8FAFC]/90 backdrop-blur-xl border-b border-transparent">
         <div className="max-w-[700px] mx-auto px-4 h-16 flex items-center justify-between">
-          <button onClick={() => router.back()} className="p-2 -ml-2 rounded-full hover:bg-gray-100 transition-colors text-slate-800">
+          <button onClick={() => router.replace("/customer/shops")} aria-label="Back to dashboard" className="p-2 -ml-2 rounded-full hover:bg-gray-100 transition-colors text-slate-800">
             <ArrowLeft className="w-6 h-6" />
           </button>
           <h1 className="text-xl font-bold text-slate-900">My Orders</h1>
@@ -319,7 +336,7 @@ export default function OrdersListClient({
                         <div className="flex items-start gap-4">
                           {/* File Icon */}
                           <div className={`w-[52px] h-[52px] rounded-[16px] flex items-center justify-center shrink-0 ${style.iconBg}`}>
-                            {getFileIcon(order.document?.fileName || "Unknown")}
+                            {getFileIcon(getOrderFileName(order) || "Document")}
                           </div>
                           
                           {/* Details */}

@@ -338,10 +338,12 @@ export function buildReceiptDataFromOrder(
         }`
       : null;
 
-  const thicknessLabel = String(opts.paperThickness || "80 GSM");
+  const sizeSummary = opts.paperThickness
+    ? `${sizeLabel} (${String(opts.paperThickness)})`
+    : sizeLabel;
   const optionParts = opts.passportPhotoOnly
     ? []
-    : [colorLabel, sidesLabel, `${sizeLabel} (${thicknessLabel})`];
+    : [colorLabel, sidesLabel, sizeSummary];
   if (!opts.passportPhotoOnly && opts.pageRangeText) {
     optionParts.push(`Pages: ${opts.pageRangeText}`);
   }

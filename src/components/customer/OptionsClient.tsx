@@ -29,9 +29,7 @@ import {
   type ShopServicesConfig,
 } from "@/lib/validations/pricing";
 import {
-  PAPER_THICKNESS_OPTIONS,
   parsePageRangeExpression,
-  type PaperThicknessOption,
   type SpiralColorOption,
 } from "@/lib/validations/payment";
 import { SPIRAL_SWATCHES } from "@/lib/orders/spiral-swatches";
@@ -226,7 +224,6 @@ export default function OptionsClient() {
   const [copies, setCopies] = useState(1);
   const [pageRangeText, setPageRangeText] = useState("");
   const [paperSize, setPaperSize] = useState<"A4" | "A3">("A4");
-  const [paperThickness, setPaperThickness] = useState<PaperThicknessOption>("80 GSM");
   const [orientation, setOrientation] = useState<"portrait" | "landscape">("portrait");
 
   // Binding state
@@ -430,7 +427,6 @@ export default function OptionsClient() {
       copies,
       pageRangeText,
       paperSize,
-      paperThickness,
       paperQuality: "Standard",
       orientation,
       binding,
@@ -468,7 +464,6 @@ export default function OptionsClient() {
       copies,
       pageRangeText,
       paperSize,
-      paperThickness,
       orientation,
       binding,
       spiralColor,
@@ -670,7 +665,9 @@ export default function OptionsClient() {
           <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={() => router.push(`/customer/upload?shopId=${shopId}`)}
+              onClick={() =>
+                router.replace(shopId ? `/customer/upload?shopId=${shopId}` : "/customer/shops")
+              }
               className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center transition-colors shrink-0"
               aria-label="Back to upload"
             >
@@ -748,7 +745,7 @@ export default function OptionsClient() {
         {!passportOnlyMode && (
           <CollapsibleSection
             title="Basic Printing"
-            subtitle={`${colorMode === "bw" ? "B&W" : "Color"} · ${duplex ? "Double" : "Single"} · ${copies} ${copies === 1 ? "copy" : "copies"} · ${paperSize} · ${paperThickness}`}
+            subtitle={`${colorMode === "bw" ? "B&W" : "Color"} · ${duplex ? "Double" : "Single"} · ${copies} ${copies === 1 ? "copy" : "copies"} · ${paperSize}`}
             icon={<Printer className="w-5 h-5" />}
             isOpen={openBasic}
             onToggle={() => setOpenBasic((o) => !o)}
@@ -902,30 +899,7 @@ export default function OptionsClient() {
               </div>
             </div>
 
-            {/* 6. Paper Thickness (GSM) */}
-            <div>
-              <p className="text-[12px] font-extrabold uppercase tracking-wider text-slate-500 mb-2">
-                Paper Thickness (GSM)
-              </p>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                {PAPER_THICKNESS_OPTIONS.map((gsm) => (
-                  <button
-                    key={gsm}
-                    type="button"
-                    onClick={() => setPaperThickness(gsm)}
-                    className={`min-h-[46px] px-3 rounded-xl border-2 font-bold text-[13px] transition-all ${
-                      paperThickness === gsm
-                        ? "border-[#2A5BE9] bg-[#E9F0FF]/70 text-[#2A5BE9]"
-                        : "border-[#E5EAF5] bg-slate-50 text-slate-700"
-                    }`}
-                  >
-                    {gsm}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* 7. Orientation */}
+            {/* 6. Orientation */}
             <div>
               <p className="text-[12px] font-extrabold uppercase tracking-wider text-slate-500 mb-2">
                 Orientation

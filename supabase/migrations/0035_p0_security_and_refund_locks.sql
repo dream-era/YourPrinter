@@ -96,7 +96,7 @@ create policy "update own profile"
 create or replace function public.prevent_profile_role_self_escalation()
 returns trigger
 language plpgsql
-security definer
+security invoker
 set search_path = pg_catalog, public, pg_temp
 as $$
 declare
@@ -238,5 +238,7 @@ revoke all on function public.reserve_order_refund(uuid, uuid, integer, text, uu
   from public, anon, authenticated;
 grant execute on function public.reserve_order_refund(uuid, uuid, integer, text, uuid, uuid)
   to service_role;
+
+notify pgrst, 'reload schema';
 
 commit;

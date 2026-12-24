@@ -27,27 +27,75 @@ const ALGORITHM = "aes-256-gcm";
 const IV_LENGTH_BYTES = 12; // recommended for GCM
 const KEY_LENGTH_BYTES = 32; // AES-256
 
-function getKey(): Buffer {
-  const key = process.env.ENCRYPTION_KEY;
-  if (!key) {
-    throw new Error(
-      "ENCRYPTION_KEY is not set. Generate one with `openssl rand -hex 32` and add it to your environment."
-    );
+export class EncryptionConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EncryptionConfigurationError";
   }
+}
 
+export class SecretDecryptionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SecretDecryptionError";
+  }
+}
+
+function parseHexKey(rawKey: string, varName: string): Buffer {
+  const key = rawKey.trim().replace(/^["']|["']$/g, "");
   if (!/^[0-9a-fA-F]{64}$/.test(key)) {
-    throw new Error(
-      `ENCRYPTION_KEY must be a 64-character hex string (32 bytes). Got ${key.length} characters. Regenerate with \`openssl rand -hex 32\`.`
+    throw new EncryptionConfigurationError(
+      `${varName} must be a 64-character hex string (32 bytes). Got ${key.length} characters. Regenerate with \`openssl rand -hex 32\`.`
     );
   }
 
   const buf = Buffer.from(key, "hex");
   if (buf.length !== KEY_LENGTH_BYTES) {
-    throw new Error(
-      `ENCRYPTION_KEY decoded to ${buf.length} bytes, expected ${KEY_LENGTH_BYTES}. Regenerate with \`openssl rand -hex 32\`.`
+    throw new EncryptionConfigurationError(
+      `${varName} decoded to ${buf.length} bytes, expected ${KEY_LENGTH_BYTES}. Regenerate with \`openssl rand -hex 32\`.`
     );
   }
   return buf;
+}
+
+function getKey(): Buffer {
+  const rawKey = process.env.ENCRYPTION_KEY;
+  const trimmed = rawKey ? rawKey.trim().replace(/^["']|["']$/g, "") : "";
+  if (!trimmed) {
+    throw new EncryptionConfigurationError(
+      "ENCRYPTION_KEY is not set. Generate one with `openssl rand -hex 32` and add it to your environment."
+    );
+  }
+  return parseHexKey(trimmed, "ENCRYPTION_KEY");
+}
+
+/**
+ * Optional comma-separated list of previous 64-char hex keys used ONLY as a
+ * decryption fallback during planned zero-downtime key rotation.
+ * Primary encryption always uses ENCRYPTION_KEY.
+ */
+function getPreviousKeys(): Buffer[] {
+  const rawPrev = process.env.ENCRYPTION_KEY_PREVIOUS;
+  if (!rawPrev || !rawPrev.trim()) return [];
+  const entries = rawPrev
+    .split(",")
+    .map((k) => k.trim().replace(/^["']|["']$/g, ""))
+    .filter(Boolean);
+  return entries.map((entry, idx) =>
+    parseHexKey(entry, `ENCRYPTION_KEY_PREVIOUS[${idx}]`)
+  );
+}
+
+/** Masks a public Razorpay Key ID (e.g. rzp_test_••••1234) for UI display. */
+export function maskKeyId(keyId: string | null | undefined): string | null {
+  if (!keyId || typeof keyId !== "string") return null;
+  const trimmed = keyId.trim();
+  if (!trimmed) return null;
+  const prefixMatch = trimmed.match(/^(rzp_(?:test|live)_)/);
+  const prefix = prefixMatch ? prefixMatch[1] : "";
+  const suffix = trimmed.slice(-4);
+  if (trimmed.length <= prefix.length + 4) return trimmed;
+  return `${prefix}••••${suffix}`;
 }
 
 export interface EncryptedPayload {
@@ -84,8 +132,7 @@ export function encryptSecret(plaintext: string): EncryptedPayload {
  * should treat any thrown error here as "these credentials are unusable",
  * not retry with fallback logic.
  */
-export function decryptSecret(payload: EncryptedPayload): string {
-  const key = getKey();
+function decryptWithKey(payload: EncryptedPayload, key: Buffer): string {
   const iv = Buffer.from(payload.iv, "base64");
   const authTag = Buffer.from(payload.authTag, "base64");
   const ciphertext = Buffer.from(payload.ciphertext, "base64");
@@ -99,6 +146,34 @@ export function decryptSecret(payload: EncryptedPayload): string {
   ]);
 
   return decrypted.toString("utf8");
+}
+
+/**
+ * Decrypts a secret previously encrypted with encryptSecret(). Throws
+ * EncryptionConfigurationError if ENCRYPTION_KEY / ENCRYPTION_KEY_PREVIOUS is
+ * missing or invalid, and SecretDecryptionError if the auth tag doesn't match
+ * across the primary key and any configured rotation keys.
+ */
+export function decryptSecret(payload: EncryptedPayload): string {
+  const primaryKey = getKey();
+  const previousKeys = getPreviousKeys();
+
+  try {
+    return decryptWithKey(payload, primaryKey);
+  } catch (primaryErr: unknown) {
+    for (const oldKey of previousKeys) {
+      try {
+        return decryptWithKey(payload, oldKey);
+      } catch {
+        // Try next rotated key
+      }
+    }
+    const reason =
+      primaryErr instanceof Error ? primaryErr.message : "Authentication tag verification failed";
+    throw new SecretDecryptionError(
+      `Stored payment credentials could not be decrypted (${reason}).`
+    );
+  }
 }
 
 /**

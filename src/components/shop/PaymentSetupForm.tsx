@@ -11,8 +11,12 @@ import {
   Copy,
   Info,
   Trash2,
+  AlertTriangle,
+  Power,
+  X,
 } from "lucide-react";
 import { PaymentStatusWidget } from "./PaymentStatusWidget";
+import { dispatchPaymentStatusChanged } from "./PaymentBanner";
 
 function formatApiError(data: any, fallback: string): string {
   if (data?.details && typeof data.details === "object") {
@@ -46,15 +50,20 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
   const [showSecret, setShowSecret] = useState(false);
   const [showWebhook, setShowWebhook] = useState(false);
 
-  const [status, setStatus] = useState<"pending" | "active" | "failed" | "not_configured">(
-    "not_configured"
-  );
+  const [status, setStatus] = useState<
+    "pending" | "active" | "failed" | "disabled" | "not_configured"
+  >("not_configured");
   const [shopStatus, setShopStatus] = useState<string>("active");
   const [mode, setMode] = useState<"test" | "live">("test");
+  const [savedMode, setSavedMode] = useState<"test" | "live" | null>(null);
+  const [maskedKeyId, setMaskedKeyId] = useState<string | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [webhookConfigured, setWebhookConfigured] = useState(false);
   const [webhookPath, setWebhookPath] = useState(`/api/webhooks/razorpay/${shopId}`);
+  const [confirmAction, setConfirmAction] = useState<
+    null | "live_switch" | "disable" | "clear_webhook" | "disconnect"
+  >(null);
 
   const [formData, setFormData] = useState({
     merchantName: "",
@@ -79,6 +88,8 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
           setStatus(loadedStatus);
           setShopStatus(data.shopStatus || "active");
           setMode(loadedMode);
+          setSavedMode(loadedKeyId ? loadedMode : null);
+          setMaskedKeyId(data.maskedKeyId || null);
           setLastError(data.lastVerificationError || data.last_verification_error || null);
           setWebhookConfigured(loadedWebhook);
           if (data.webhookPath) setWebhookPath(data.webhookPath);
@@ -96,6 +107,7 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
               razorpayKeyId: loadedKeyId,
             }));
           }
+          dispatchPaymentStatusChanged(shopId, loadedStatus);
         }
       } catch (e) {
         console.error("Failed to load payment settings", e);
@@ -118,9 +130,7 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
     }
   };
 
-  async function onSubmit(e: React.FormEvent) {
-    e.preventDefault();
-
+  async function submitCredentials(confirmedLiveSwitch = false) {
     const trimmedKeyId = formData.razorpayKeyId.trim();
     const trimmedKeySecret = formData.razorpayKeySecret.trim();
     const trimmedWebhook = formData.webhookSecret.trim();
@@ -131,6 +141,11 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
     }
     if (mode === "live" && trimmedKeyId && !trimmedKeyId.startsWith("rzp_live_")) {
       toast.error("Live Mode requires a Key ID starting with rzp_live_.");
+      return;
+    }
+
+    if (savedMode === "test" && mode === "live" && !confirmedLiveSwitch) {
+      setConfirmAction("live_switch");
       return;
     }
 
@@ -153,7 +168,11 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
       if (res.ok) {
         toast.success("Payment settings saved and verified successfully!");
         setStatus("active");
+        dispatchPaymentStatusChanged(shopId, "active");
+        setSavedMode(mode);
         if (data.shopStatus) setShopStatus(data.shopStatus);
+        const prefix = trimmedKeyId.startsWith("rzp_live_") ? "rzp_live_" : "rzp_test_";
+        setMaskedKeyId(trimmedKeyId.length > 13 ? `${prefix}••••${trimmedKeyId.slice(-4)}` : trimmedKeyId);
         setLastError(null);
         setNote(data.note || null);
         setWebhookConfigured(Boolean(data.webhookConfigured));
@@ -163,6 +182,7 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
         toast.error(errorMsg);
         if (res.status === 422) {
           setStatus("failed");
+          dispatchPaymentStatusChanged(shopId, "failed");
           setLastError(errorMsg);
         }
       }
@@ -170,6 +190,59 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
       toast.error("Network error. Please try again.");
     } finally {
       setIsSaving(false);
+    }
+  }
+
+  async function onSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    await submitCredentials(false);
+  }
+
+  async function handlePaymentLifecycleAction(action: "disable" | "enable" | "disconnect") {
+    setIsSavingWebhook(true);
+    try {
+      const res = await fetch(`/api/shops/${shopId}/payment-settings`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(formatApiError(data, "Failed to update payment status."));
+      }
+
+      if (action === "disconnect") {
+        setStatus("not_configured");
+        dispatchPaymentStatusChanged(shopId, "not_configured");
+        setSavedMode(null);
+        setMaskedKeyId(null);
+        setWebhookConfigured(false);
+        setLastError(null);
+        setNote(data.note || null);
+        setFormData({
+          merchantName: formData.merchantName,
+          razorpayKeyId: "",
+          razorpayKeySecret: "",
+          webhookSecret: "",
+        });
+        toast.success("Razorpay credentials disconnected.");
+      } else if (action === "disable") {
+        setStatus("disabled");
+        dispatchPaymentStatusChanged(shopId, "disabled");
+        setNote(data.note || null);
+        toast.success("Online payments paused.");
+      } else {
+        setStatus("active");
+        dispatchPaymentStatusChanged(shopId, "active");
+        setLastError(null);
+        setNote(data.note || null);
+        toast.success("Online payments re-enabled!");
+      }
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Failed to update payment status");
+    } finally {
+      setIsSavingWebhook(false);
+      setConfirmAction(null);
     }
   }
 
@@ -247,7 +320,18 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
         status={status}
         lastError={lastError}
         webhookConfigured={webhookConfigured}
+        maskedKeyId={maskedKeyId}
+        mode={mode}
       />
+
+      {savedMode === "test" && mode === "live" && (
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-3 text-xs sm:text-sm text-amber-900">
+          <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+          <p className="font-medium leading-relaxed">
+            <strong>Switching from Test Mode to Live Mode:</strong> Student checkouts at this shop will charge real money directly to your Live Razorpay merchant account.
+          </p>
+        </div>
+      )}
 
       {status === "active" && shopStatus === "pending" && (
         <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-3 text-xs sm:text-sm text-amber-900">
@@ -445,27 +529,59 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
         </div>
 
         <div className="pt-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-          {status === "active" && (
+          {(status === "active" || status === "disabled") && (
             <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={isSavingWebhook || !formData.webhookSecret.trim()}
-                onClick={() => handleWebhookAction(false)}
-                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#A5B4DE] bg-[#E9F0FF]/70 hover:bg-[#E9F0FF] text-[#2A5BE9] font-bold text-xs disabled:opacity-50"
-              >
-                {isSavingWebhook ? "Saving..." : "Save Webhook Secret Only"}
-              </button>
+              {status === "active" ? (
+                <button
+                  type="button"
+                  disabled={isSavingWebhook}
+                  onClick={() => setConfirmAction("disable")}
+                  className="min-h-[44px] px-3 py-2 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <Power className="w-3.5 h-3.5" />
+                  Pause Payments
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isSavingWebhook}
+                  onClick={() => handlePaymentLifecycleAction("enable")}
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <Power className="w-3.5 h-3.5" />
+                  Enable Online Payments
+                </button>
+              )}
+              {status === "active" && (
+                <button
+                  type="button"
+                  disabled={isSavingWebhook || !formData.webhookSecret.trim()}
+                  onClick={() => handleWebhookAction(false)}
+                  className="min-h-[44px] px-4 py-2 rounded-xl border border-[#A5B4DE] bg-[#E9F0FF]/70 hover:bg-[#E9F0FF] text-[#2A5BE9] font-bold text-xs disabled:opacity-50"
+                >
+                  {isSavingWebhook ? "Saving..." : "Save Webhook Secret Only"}
+                </button>
+              )}
               {webhookConfigured && (
                 <button
                   type="button"
                   disabled={isSavingWebhook}
-                  onClick={() => handleWebhookAction(true)}
+                  onClick={() => setConfirmAction("clear_webhook")}
                   className="min-h-[44px] px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs inline-flex items-center gap-1 disabled:opacity-50"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   Remove Webhook
                 </button>
               )}
+              <button
+                type="button"
+                disabled={isSavingWebhook}
+                onClick={() => setConfirmAction("disconnect")}
+                className="min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 text-slate-600 font-bold text-xs inline-flex items-center gap-1 disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Disconnect Account
+              </button>
             </div>
           )}
 
@@ -484,6 +600,85 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
           </button>
         </div>
       </form>
+
+      {/* Explicit Confirmation Modal */}
+      {confirmAction && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[75] bg-black/40 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md bg-white rounded-3xl p-6 shadow-2xl border border-slate-100 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <h3 className="text-lg font-bold text-slate-900">
+                {confirmAction === "live_switch"
+                  ? "Switch to Live Mode?"
+                  : confirmAction === "disable"
+                  ? "Pause Online Payments?"
+                  : confirmAction === "clear_webhook"
+                  ? "Remove Webhook Secret?"
+                  : "Disconnect Razorpay Account?"}
+              </h3>
+              <button
+                type="button"
+                aria-label="Close confirmation"
+                onClick={() => setConfirmAction(null)}
+                className="w-9 h-9 rounded-full bg-slate-100 flex items-center justify-center text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              {confirmAction === "live_switch"
+                ? "You are switching from Test Mode to Live Mode. Real payments will be processed by your Razorpay merchant account."
+                : confirmAction === "disable"
+                ? "Your saved keys remain safely stored, but students will not be able to pay online at this shop until you re-enable payments."
+                : confirmAction === "clear_webhook"
+                ? "Removing your Webhook Secret stops background Razorpay webhook verification until you configure a new secret."
+                : "This permanently removes your stored Razorpay Key ID, Key Secret, and Webhook Secret for this shop. You will need to re-connect to accept online payments."}
+            </p>
+            <div className="flex gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmAction(null)}
+                className="flex-1 min-h-[44px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isSaving || isSavingWebhook}
+                onClick={async () => {
+                  if (confirmAction === "live_switch") {
+                    setConfirmAction(null);
+                    await submitCredentials(true);
+                  } else if (confirmAction === "clear_webhook") {
+                    setConfirmAction(null);
+                    await handleWebhookAction(true);
+                  } else if (confirmAction === "disable" || confirmAction === "disconnect") {
+                    await handlePaymentLifecycleAction(confirmAction);
+                  }
+                }}
+                className={`flex-1 min-h-[44px] rounded-xl text-white font-bold text-sm ${
+                  confirmAction === "live_switch"
+                    ? "bg-[#2A5BE9] hover:bg-[#1f4cd9]"
+                    : confirmAction === "disable"
+                    ? "bg-amber-600 hover:bg-amber-700"
+                    : "bg-rose-600 hover:bg-rose-700"
+                }`}
+              >
+                {confirmAction === "live_switch"
+                  ? "Confirm Live Mode"
+                  : confirmAction === "disable"
+                  ? "Confirm Pause"
+                  : confirmAction === "clear_webhook"
+                  ? "Confirm Removal"
+                  : "Confirm Disconnect"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

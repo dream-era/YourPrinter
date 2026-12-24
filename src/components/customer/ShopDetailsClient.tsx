@@ -109,7 +109,7 @@ export default function ShopDetailsClient({ shopId }: { shopId: string }) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-white">
         <h1 className="text-xl font-bold mb-4">Shop not found</h1>
-        <button onClick={() => router.back()} className="text-blue-600 font-medium">Go Back</button>
+        <button onClick={() => router.replace("/customer/shops")} className="text-blue-600 font-medium">Back to Dashboard</button>
       </div>
     );
   }
@@ -140,8 +140,8 @@ export default function ShopDetailsClient({ shopId }: { shopId: string }) {
       <header className="sticky top-0 z-40 bg-white/90 backdrop-blur-md px-4 py-3 flex items-center justify-between max-w-3xl mx-auto">
         <button 
           type="button"
-          onClick={() => router.back()} 
-          aria-label="Go back"
+          onClick={() => router.replace("/customer/shops")} 
+          aria-label="Back to dashboard"
           className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-slate-100 transition"
         >
           <ArrowLeft className="w-6 h-6 text-slate-800" />

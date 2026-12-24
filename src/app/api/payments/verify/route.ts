@@ -12,6 +12,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { getShopRazorpayClient, ShopPaymentNotActiveError } from "@/lib/razorpay/client";
+import {
+  EncryptionConfigurationError,
+  SecretDecryptionError,
+} from "@/lib/security/encryption";
 import { verifyHmacSignature } from "@/lib/security/encryption";
 import { verifyPaymentSchema } from "@/lib/validations/payment";
 import { getAuthenticatedUser } from "@/lib/auth/get-authenticated-user";
@@ -77,6 +81,23 @@ export async function POST(req: NextRequest) {
         { status: 422 }
       );
     }
+    console.error("[POST /api/payments/verify] Failed to load shop payment credentials:", {
+      shopId: order.shop_id,
+      errorName: err instanceof Error ? err.name : typeof err,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    if (err instanceof SecretDecryptionError) {
+      return NextResponse.json(
+        { error: "This shop's saved Razorpay credentials need to be re-connected in Payment Settings." },
+        { status: 422 }
+      );
+    }
+    if (err instanceof EncryptionConfigurationError) {
+      return NextResponse.json(
+        { error: "Server payment encryption is not configured (ENCRYPTION_KEY missing or invalid)." },
+        { status: 500 }
+      );
+    }
     return NextResponse.json({ error: "Unable to load shop payment configuration." }, { status: 500 });
   }
 
@@ -130,8 +151,11 @@ export async function POST(req: NextRequest) {
   if (!fetchedPayment || fetchedPayment.id !== razorpayPaymentId) {
     return NextResponse.json({ error: "Payment record mismatch at Razorpay" }, { status: 400 });
   }
-  if (fetchedPayment.order_id && fetchedPayment.order_id !== order.razorpay_order_id) {
+  if (!fetchedPayment.order_id || fetchedPayment.order_id !== order.razorpay_order_id) {
     return NextResponse.json({ error: "Payment does not belong to this Razorpay order" }, { status: 400 });
+  }
+  if (typeof order.amount_paise !== "number" || order.amount_paise <= 0) {
+    return NextResponse.json({ error: "Invalid stored order amount." }, { status: 400 });
   }
   if (fetchedPayment.status !== "captured") {
     const statusCode = fetchedPayment.status === "authorized" ? 402 : 409;

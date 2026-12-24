@@ -12,13 +12,20 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import Razorpay from "razorpay";
+import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
-import { encryptSecret } from "@/lib/security/encryption";
+import {
+  decryptSecret,
+  encryptSecret,
+  maskKeyId,
+} from "@/lib/security/encryption";
 import { requireShopOwner } from "@/lib/auth/require-shop-owner";
 import {
   connectRazorpaySchema,
   updateWebhookSecretSchema,
 } from "@/lib/validations/payment";
+
+const shopIdSchema = z.string().uuid();
 
 async function verifyRazorpayCredentials(params: {
   keyId: string;
@@ -58,6 +65,9 @@ export async function POST(
 ) {
   const params = await props.params;
   const { shopId } = params;
+  if (!shopIdSchema.safeParse(shopId).success) {
+    return NextResponse.json({ error: "Invalid shop identifier" }, { status: 400 });
+  }
 
   const authResult = await requireShopOwner(req, shopId);
   if (!authResult.ok) {
@@ -202,6 +212,9 @@ export async function PATCH(
 ) {
   const params = await props.params;
   const { shopId } = params;
+  if (!shopIdSchema.safeParse(shopId).success) {
+    return NextResponse.json({ error: "Invalid shop identifier" }, { status: 400 });
+  }
 
   const authResult = await requireShopOwner(req, shopId);
   if (!authResult.ok) {
@@ -212,7 +225,7 @@ export async function PATCH(
   const parsed = updateWebhookSecretSchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json(
-      { error: "Invalid webhook secret", details: parsed.error.flatten() },
+      { error: "Invalid payment settings update", details: parsed.error.flatten() },
       { status: 400 }
     );
   }
@@ -220,9 +233,33 @@ export async function PATCH(
   const supabase = getServiceRoleClient();
   const { data: existing } = await supabase
     .from("shop_payment_settings")
-    .select("id, status")
+    .select(
+      "id, status, razorpay_key_id, razorpay_key_secret_enc, razorpay_key_secret_iv, razorpay_key_secret_tag, razorpay_webhook_secret_enc"
+    )
     .eq("shop_id", shopId)
     .maybeSingle();
+
+  const { action, webhookSecret, clearWebhookSecret } = parsed.data;
+
+  if (action === "disconnect") {
+    if (existing) {
+      const { error: deleteError } = await supabase
+        .from("shop_payment_settings")
+        .delete()
+        .eq("shop_id", shopId);
+      if (deleteError) {
+        return NextResponse.json(
+          { error: "Failed to disconnect payment settings", details: deleteError.message },
+          { status: 500 }
+        );
+      }
+    }
+    return NextResponse.json({
+      status: "not_configured",
+      webhookConfigured: false,
+      note: "Razorpay credentials have been removed. Connect a Razorpay account to accept online payments again.",
+    });
+  }
 
   if (!existing) {
     return NextResponse.json(
@@ -231,7 +268,87 @@ export async function PATCH(
     );
   }
 
-  const { webhookSecret, clearWebhookSecret } = parsed.data;
+  if (action === "disable") {
+    const { error: disableError } = await supabase
+      .from("shop_payment_settings")
+      .update({ status: "disabled" })
+      .eq("shop_id", shopId);
+    if (disableError) {
+      return NextResponse.json(
+        { error: "Failed to pause online payments", details: disableError.message },
+        { status: 500 }
+      );
+    }
+    return NextResponse.json({
+      status: "disabled",
+      webhookConfigured: Boolean(existing.razorpay_webhook_secret_enc),
+      note: "Online payments are paused. Students cannot check out at this shop until you re-enable them.",
+    });
+  }
+
+  if (action === "enable") {
+    let keySecret: string;
+    try {
+      keySecret = decryptSecret({
+        ciphertext: existing.razorpay_key_secret_enc,
+        iv: existing.razorpay_key_secret_iv,
+        authTag: existing.razorpay_key_secret_tag,
+      });
+    } catch (err: unknown) {
+      return NextResponse.json(
+        {
+          error: "Saved credentials could not be decrypted. Please re-enter your Razorpay Key ID and Key Secret.",
+          details: err instanceof Error ? err.message : undefined,
+        },
+        { status: 422 }
+      );
+    }
+
+    const verifyResult = await verifyRazorpayCredentials({
+      keyId: existing.razorpay_key_id,
+      keySecret,
+      shopId,
+    });
+    if (!verifyResult.ok) {
+      await supabase
+        .from("shop_payment_settings")
+        .update({
+          status: "failed",
+          last_verification_error: verifyResult.error,
+        })
+        .eq("shop_id", shopId);
+      return NextResponse.json(
+        {
+          error: "Razorpay credential verification failed",
+          details: verifyResult.error,
+        },
+        { status: 422 }
+      );
+    }
+
+    const verifiedAt = new Date().toISOString();
+    const { error: enableError } = await supabase
+      .from("shop_payment_settings")
+      .update({
+        status: "active",
+        verified_at: verifiedAt,
+        last_verification_error: null,
+      })
+      .eq("shop_id", shopId);
+    if (enableError) {
+      return NextResponse.json(
+        { error: "Failed to re-enable online payments", details: enableError.message },
+        { status: 500 }
+      );
+    }
+    return NextResponse.json({
+      status: "active",
+      verifiedAt,
+      webhookConfigured: Boolean(existing.razorpay_webhook_secret_enc),
+      note: "Online payments are now active for your shop.",
+    });
+  }
+
   if (!webhookSecret && !clearWebhookSecret) {
     return NextResponse.json(
       { error: "Enter a webhook secret to save, or choose remove to clear it." },
@@ -286,6 +403,9 @@ export async function GET(
 ) {
   const params = await props.params;
   const { shopId } = params;
+  if (!shopIdSchema.safeParse(shopId).success) {
+    return NextResponse.json({ error: "Invalid shop identifier" }, { status: 400 });
+  }
   const authResult = await requireShopOwner(req, shopId);
   if (!authResult.ok) {
     return NextResponse.json({ error: authResult.error }, { status: authResult.status });
@@ -323,6 +443,7 @@ export async function GET(
     mode,
     merchantName: data.razorpay_merchant_name,
     keyId: data.razorpay_key_id,
+    maskedKeyId: maskKeyId(data.razorpay_key_id),
     verifiedAt: data.verified_at,
     lastVerificationError: data.last_verification_error,
     webhookConfigured: !!data.razorpay_webhook_secret_enc,

@@ -1206,4 +1206,48 @@ test("11. Spiral binding sheet colours, paper thickness (GSM) validation, pricin
   assert.ok(receipt.printingOptionsSummary.includes("100 GSM"));
   assert.ok(receipt.printingOptionsSummary.includes("Spiral Binding (Transparent)"));
   assert.equal(receipt.printingOptionsSummary.includes("Urgent"), false);
+
+  // New orders without GSM option omit paperThickness completely and do not default to 80 GSM
+  const cleanRes = await ordersRoute.POST(
+    new Request("http://localhost:3000/api/orders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shopId: SHOP_A_ID,
+        documentId: DOC_A_ID,
+        clientRequestId: crypto.randomUUID(),
+        printOptions: {
+          color: "bw",
+          sides: "single",
+          copies: 1,
+          paperSize: "A4",
+          binding: "none",
+        },
+      }),
+    })
+  );
+  assert.equal(cleanRes.status, 200);
+  const cleanJson = await cleanRes.json();
+  const cleanOrder = db.orders.find((o) => o.id === cleanJson.orderId);
+  assert.equal(cleanOrder.print_options.paperThickness, undefined);
+  assert.equal(cleanOrder.print_options.priceSnapshot.lineItems[0].detail.includes("GSM"), false);
+
+  cleanOrder.status = "accepted";
+  cleanOrder.paid_at = "2026-12-23T12:00:00.000Z";
+  cleanOrder.daily_order_number = "13";
+  cleanOrder.document = db.documents[0];
+  cleanOrder.shop = db.shops[0];
+  const cleanReceipt = receiptMod.buildReceiptDataFromOrder(cleanOrder);
+  assert.equal(cleanReceipt.printingOptionsSummary.includes("GSM"), false);
+
+  // UI check: Paper Thickness (GSM) removed from student options, review, payment & pricing UI; Paytm inline icon used
+  const optionsSrc = fs.readFileSync(path.join(ROOT, "src/components/customer/OptionsClient.tsx"), "utf8");
+  const reviewSrc = fs.readFileSync(path.join(ROOT, "src/components/customer/ReviewClient.tsx"), "utf8");
+  const paymentSrc = fs.readFileSync(path.join(ROOT, "src/components/customer/PaymentClient.tsx"), "utf8");
+  const pricingUiSrc = fs.readFileSync(path.join(ROOT, "src/components/shop/PricingClient.tsx"), "utf8");
+  assert.equal(optionsSrc.includes("Paper Thickness (GSM)"), false);
+  assert.equal(reviewSrc.includes("Paper Thickness:"), false);
+  assert.equal(paymentSrc.includes("Paper Thickness"), false);
+  assert.equal(pricingUiSrc.includes("Paper Quality (GSM)"), false);
+  assert.equal(paymentSrc.includes("upload.wikimedia.org"), false);
 });

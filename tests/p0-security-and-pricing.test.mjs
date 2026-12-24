@@ -856,7 +856,10 @@ test("P0.9: Concurrent refund requests cannot double-refund and DB update failur
   });
   h.setForceOrdersUpdateError(true);
   const dbFailRes = await refundRoute.POST(
-    new Request(`http://localhost/api/orders/${orderErrId}/refund`, { method: "POST", body: JSON.stringify({}) }),
+    new Request(`http://localhost/api/orders/${orderErrId}/refund`, {
+      method: "POST",
+      body: JSON.stringify({ fullRefund: true, reason: "Order DB failure probe" }),
+    }),
     { params: Promise.resolve({ orderId: orderErrId }) }
   );
   assert.equal(dbFailRes.status, 500);

@@ -537,29 +537,6 @@ export default function PricingClient({ shopId, isOwner = true }: { shopId: stri
                 </div>
               </div>
 
-              {/* Paper Quality */}
-              <div className="bg-white rounded-[18px] p-6 shadow-sm border border-[#E8EDF8]">
-                <div className="mb-8 pb-4 border-b border-slate-100">
-                  <h2 className="text-[20px] font-bold text-[#111827]">Paper Quality (GSM)</h2>
-                  <p className="text-[14px] text-[#6B7280] mt-1">Extra charge based on paper quality</p>
-                </div>
-                <div className="space-y-4">
-                  {[
-                    { label: "70 GSM", key: "g70" },
-                    { label: "75 GSM", key: "g75" },
-                    { label: "80 GSM", key: "g80" },
-                    { label: "100 GSM", key: "g100" },
-                    { label: "120 GSM", key: "g120" },
-                    { label: "Glossy Paper", key: "glossy" },
-                  ].map(row => (
-                    <div key={row.label} className="flex justify-between items-center px-4 py-2 hover:bg-slate-50 rounded-xl transition-colors">
-                      <div className="font-bold text-[#111827] text-[14px]">{row.label}</div>
-                      <PriceInput value={prices.paper[row.key as keyof typeof prices.paper]} onChange={(v) => updatePrice('paper', null, row.key, v)} />
-                    </div>
-                  ))}
-                </div>
-              </div>
-
             </div>
           )}
 

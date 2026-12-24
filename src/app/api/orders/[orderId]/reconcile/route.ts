@@ -9,8 +9,10 @@
 export const runtime = "nodejs";
 
 import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/server";
 import { getAuthenticatedUser } from "@/lib/auth/get-authenticated-user";
+import { extractStaffTokenFromRequest, verifyStaffToken } from "@/lib/auth/staff-jwt";
 import { requireShopAccess } from "@/lib/auth/require-shop-access";
 import { reconcileOrderPayment } from "@/lib/orders/reconcile";
 
@@ -19,29 +21,47 @@ export async function POST(
   props: { params: Promise<{ orderId: string }> }
 ) {
   const params = await props.params;
+  if (!z.string().uuid().safeParse(params.orderId).success) {
+    return NextResponse.json({ error: "Invalid order ID" }, { status: 400 });
+  }
+
+  // Authenticate caller (student/owner Supabase session or staff PIN JWT) before DB lookup.
   const user = await getAuthenticatedUser(req);
+  const staffToken = !user ? extractStaffTokenFromRequest(req) : null;
+  const staffPayload = staffToken ? verifyStaffToken(staffToken) : null;
+  if (!user && !staffPayload) {
+    return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+  }
 
   const supabase = getServiceRoleClient();
-  const { data: order } = await supabase
+  const { data: order, error: fetchError } = await supabase
     .from("orders")
     .select("id, shop_id, student_id")
     .eq("id", params.orderId)
-    .single();
+    .maybeSingle();
+
+  if (fetchError) {
+    console.error("[POST /api/orders/[orderId]/reconcile] Order lookup failed:", {
+      orderId: params.orderId,
+      code: fetchError.code,
+      message: fetchError.message,
+    });
+    return NextResponse.json({ error: "Unable to load order right now." }, { status: 500 });
+  }
 
   if (!order) {
     return NextResponse.json({ error: "Order not found" }, { status: 404 });
   }
 
-  let allowed = !!user && user.id === order.student_id;
-  if (!allowed) {
+  const isStudentOwner = !!user && user.id === order.student_id;
+  if (!isStudentOwner) {
     const access = await requireShopAccess(req, order.shop_id);
-    allowed = access.ok;
-  }
-  if (!allowed) {
-    return NextResponse.json(
-      { error: "You do not have access to this order" },
-      { status: user ? 403 : 401 }
-    );
+    if (!access.ok) {
+      return NextResponse.json(
+        { error: access.status === 401 ? access.error : "You do not have access to this order" },
+        { status: access.status }
+      );
+    }
   }
 
   const result = await reconcileOrderPayment(order.id);

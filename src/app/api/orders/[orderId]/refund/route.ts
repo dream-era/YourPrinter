@@ -15,6 +15,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
+import { getAuthenticatedUser } from "@/lib/auth/get-authenticated-user";
+import { extractStaffTokenFromRequest, verifyStaffToken } from "@/lib/auth/staff-jwt";
 import { requireShopPermission } from "@/lib/auth/require-shop-access";
 import {
   executeAtomicRefund,
@@ -24,20 +26,66 @@ import {
 } from "@/lib/razorpay/refund";
 import { createNotification } from "@/lib/notifications/create";
 
-const bodySchema = z.object({
-  amountPaise: z.number().int().positive().optional(),
-  reason: z.string().max(500).optional(),
-});
+const bodySchema = z
+  .object({
+    amountPaise: z.number().int().positive().max(10_000_000).optional(),
+    fullRefund: z.boolean().optional(),
+    reason: z
+      .string()
+      .trim()
+      .min(3, "Refund reason must be at least 3 characters")
+      .max(500, "Refund reason cannot exceed 500 characters")
+      .optional(),
+  })
+  .strict()
+  .refine(
+    (data) => {
+      if (data.amountPaise !== undefined) {
+        return data.fullRefund !== true;
+      }
+      if (data.fullRefund === true) {
+        return true;
+      }
+      return typeof data.reason === "string" && data.reason.length >= 3 && data.fullRefund !== false;
+    },
+    {
+      message:
+        "Specify amountPaise for a partial refund or set fullRefund: true with a refund reason.",
+    }
+  );
 
 export async function POST(req: NextRequest, props: { params: Promise<{ orderId: string }> }) {
   const params = await props.params;
-  const body = await req.json().catch(() => ({}));
-  const parsed = bodySchema.safeParse(body);
-  if (!parsed.success) {
-    return NextResponse.json(
-      { error: "Invalid input", details: parsed.error.flatten() },
-      { status: 400 }
-    );
+  if (!z.string().uuid().safeParse(params.orderId).success) {
+    return NextResponse.json({ error: "Invalid order ID" }, { status: 400 });
+  }
+
+  // Authenticate caller before any service-role DB lookup.
+  const user = await getAuthenticatedUser(req);
+  const staffToken = !user ? extractStaffTokenFromRequest(req) : null;
+  const staffPayload = staffToken ? verifyStaffToken(staffToken) : null;
+  if (!user && !staffPayload) {
+    return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+  }
+
+  let rawBodyText = "";
+  try {
+    rawBodyText = await req.text();
+  } catch {
+    return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+  }
+  if (!rawBodyText.trim()) {
+    return NextResponse.json({ error: "Refund request body is required" }, { status: 400 });
+  }
+
+  let rawBody: unknown;
+  try {
+    rawBody = JSON.parse(rawBodyText);
+  } catch {
+    return NextResponse.json({ error: "Malformed JSON payload" }, { status: 400 });
+  }
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+    return NextResponse.json({ error: "Invalid refund payload" }, { status: 400 });
   }
 
   const supabase = getServiceRoleClient();
@@ -45,15 +93,32 @@ export async function POST(req: NextRequest, props: { params: Promise<{ orderId:
     .from("orders")
     .select("id, shop_id")
     .eq("id", params.orderId)
-    .single();
+    .maybeSingle();
 
-  if (fetchError || !order) {
+  if (fetchError) {
+    console.error("[POST /api/orders/[orderId]/refund] Order lookup failed:", {
+      orderId: params.orderId,
+      code: fetchError.code,
+      message: fetchError.message,
+    });
+    return NextResponse.json({ error: "Unable to load order right now." }, { status: 500 });
+  }
+
+  if (!order) {
     return NextResponse.json({ error: "Order not found" }, { status: 404 });
   }
 
   const authResult = await requireShopPermission(req, order.shop_id, "orders:refund");
   if (!authResult.ok) {
     return NextResponse.json({ error: authResult.error }, { status: authResult.status });
+  }
+
+  const parsed = bodySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: "Invalid input", details: parsed.error.flatten() },
+      { status: 400 }
+    );
   }
 
   let refundOutcome;
@@ -76,8 +141,12 @@ export async function POST(req: NextRequest, props: { params: Promise<{ orderId:
     if (err instanceof RefundGatewayError) {
       return NextResponse.json({ error: err.message }, { status: 502 });
     }
+    console.error("[POST /api/orders/[orderId]/refund] Unexpected refund error:", {
+      orderId: order.id,
+      message: err instanceof Error ? err.message : String(err),
+    });
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Failed to complete refund" },
+      { error: "Failed to complete refund" },
       { status: 500 }
     );
   }

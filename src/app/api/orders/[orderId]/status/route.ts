@@ -15,6 +15,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
+import { getAuthenticatedUser } from "@/lib/auth/get-authenticated-user";
+import { extractStaffTokenFromRequest, verifyStaffToken } from "@/lib/auth/staff-jwt";
 import { hasShopPermission, requireShopPermission } from "@/lib/auth/require-shop-access";
 import {
   assertTransition,
@@ -43,8 +45,26 @@ const NOTIFICATION_COPY: Record<string, { type: any; title: string }> = {
   cancelled: { type: "order_cancelled", title: "Your order was cancelled" },
 };
 
+const SAFE_ORDER_SELECT_FULL =
+  "id, shop_id, student_id, document_id, print_options, amount_paise, status, razorpay_order_id, razorpay_payment_id, paid_at, accepted_at, printing_started_at, ready_at, completed_at, cancelled_at, created_at, updated_at, daily_order_date, daily_order_number, refund_status, refunded_amount_paise, shop_notes, customer_notes, assigned_staff_id";
+
+const SAFE_ORDER_SELECT_CORE =
+  "id, shop_id, student_id, document_id, print_options, amount_paise, status, razorpay_order_id, razorpay_payment_id, paid_at, accepted_at, printing_started_at, ready_at, completed_at, cancelled_at, created_at, updated_at";
+
 export async function PATCH(req: NextRequest, props: { params: Promise<{ orderId: string }> }) {
   const params = await props.params;
+  if (!z.string().uuid().safeParse(params.orderId).success) {
+    return NextResponse.json({ error: "Invalid order ID" }, { status: 400 });
+  }
+
+  // Authenticate caller before any service-role DB lookup.
+  const user = await getAuthenticatedUser(req);
+  const staffToken = !user ? extractStaffTokenFromRequest(req) : null;
+  const staffPayload = staffToken ? verifyStaffToken(staffToken) : null;
+  if (!user && !staffPayload) {
+    return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+  }
+
   const body = await req.json().catch(() => null);
   const parsed = bodySchema.safeParse(body);
   if (!parsed.success) {
@@ -63,9 +83,18 @@ export async function PATCH(req: NextRequest, props: { params: Promise<{ orderId
       "id, shop_id, student_id, status, document_id, amount_paise, refunded_amount_paise, razorpay_payment_id, paid_at"
     )
     .eq("id", params.orderId)
-    .single();
+    .maybeSingle();
 
-  if (fetchError || !order) {
+  if (fetchError) {
+    console.error("[PATCH /api/orders/[orderId]/status] Order lookup failed:", {
+      orderId: params.orderId,
+      code: fetchError.code,
+      message: fetchError.message,
+    });
+    return NextResponse.json({ error: "Unable to load order right now." }, { status: 500 });
+  }
+
+  if (!order) {
     return NextResponse.json({ error: "Order not found" }, { status: 404 });
   }
 
@@ -129,31 +158,64 @@ export async function PATCH(req: NextRequest, props: { params: Promise<{ orderId
       if (err instanceof RefundValidationError) {
         return NextResponse.json({ error: err.message }, { status: err.status });
       }
-      const message = err instanceof Error ? err.message : "Refund failed at Razorpay";
-      const status = err instanceof RefundGatewayError ? 502 : 500;
+      if (err instanceof RefundGatewayError) {
+        return NextResponse.json(
+          { error: `Cannot cancel paid order because refund failed: ${err.message}` },
+          { status: 502 }
+        );
+      }
+      console.error("[PATCH /api/orders/[orderId]/status] Unexpected cancel refund error:", {
+        orderId: order.id,
+        message: err instanceof Error ? err.message : String(err),
+      });
       return NextResponse.json(
-        { error: `Cannot cancel paid order because refund failed: ${message}` },
-        { status }
+        { error: "Cannot cancel paid order because refund failed" },
+        { status: 500 }
       );
     }
 
-    const { data: refreshedOrder, error: reloadError } = await supabase
+    let { data: refreshedOrder, error: reloadError } = await supabase
       .from("orders")
-      .select()
+      .select(SAFE_ORDER_SELECT_FULL)
       .eq("id", params.orderId)
-      .single();
+      .eq("shop_id", order.shop_id)
+      .maybeSingle();
+    if (reloadError?.code === "42703") {
+      const fallback = await supabase
+        .from("orders")
+        .select(SAFE_ORDER_SELECT_CORE)
+        .eq("id", params.orderId)
+        .eq("shop_id", order.shop_id)
+        .maybeSingle();
+      refreshedOrder = fallback.data as typeof refreshedOrder;
+      reloadError = fallback.error;
+    }
     if (reloadError || !refreshedOrder) {
       return NextResponse.json({ error: "Failed to load cancelled order" }, { status: 500 });
     }
     updatedOrder = refreshedOrder as Record<string, unknown>;
   } else {
-    const { data: directUpdated, error: updateError } = await supabase
+    let { data: directUpdated, error: updateError } = await supabase
       .from("orders")
       .update(update)
       .eq("id", params.orderId)
+      .eq("shop_id", order.shop_id)
       .eq("status", currentStatus)
-      .select()
+      .select(SAFE_ORDER_SELECT_FULL)
       .maybeSingle();
+
+    if (updateError?.code === "42703") {
+      const fallback = await supabase
+        .from("orders")
+        .update(update)
+        .eq("id", params.orderId)
+        .eq("shop_id", order.shop_id)
+        .eq("status", currentStatus)
+        .select(SAFE_ORDER_SELECT_CORE)
+        .maybeSingle();
+      directUpdated = fallback.data as typeof directUpdated;
+      updateError = fallback.error;
+    }
 
     if (updateError) {
       return NextResponse.json({ error: "Failed to update order" }, { status: 500 });

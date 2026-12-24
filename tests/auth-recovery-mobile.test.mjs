@@ -641,3 +641,36 @@ test("10. Mobile logout modal stacks above fixed bottom navigation with safe-are
   assert.match(profileSource, /Cancel/);
   assert.match(profileSource, /Log Out/);
 });
+
+test("11. Student profile top-right settings button opens Account Settings modal", () => {
+  const profileSource = fs.readFileSync(path.join(ROOT, "src/components/customer/ProfileClient.tsx"), "utf8");
+
+  assert.match(profileSource, /aria-label="Account settings"/);
+  assert.match(profileSource, /onClick=\{\(\)\s*=>\s*setShowSettingsModal\(true\)\}/);
+  assert.match(profileSource, /id="student-settings-modal-title"/);
+  assert.match(profileSource, /\/api\/notifications\/preferences/);
+  assert.match(profileSource, /Reset Account Password/);
+  assert.match(profileSource, /aria-label="Close account settings"/);
+});
+
+test("12. Customer ordering back buttons follow an acyclic path back to /customer/shops dashboard", () => {
+  const uploadSrc = fs.readFileSync(path.join(ROOT, "src/components/customer/UploadClient.tsx"), "utf8");
+  const optionsSrc = fs.readFileSync(path.join(ROOT, "src/components/customer/OptionsClient.tsx"), "utf8");
+  const reviewSrc = fs.readFileSync(path.join(ROOT, "src/components/customer/ReviewClient.tsx"), "utf8");
+  const paymentSrc = fs.readFileSync(path.join(ROOT, "src/components/customer/PaymentClient.tsx"), "utf8");
+  const trackingSrc = fs.readFileSync(path.join(ROOT, "src/components/customer/OrderTrackingClient.tsx"), "utf8");
+
+  // None of the 4 checkout steps or tracking screens may call router.back() cleanly avoiding ping-pong loops
+  assert.equal(uploadSrc.includes("router.back()"), false);
+  assert.equal(optionsSrc.includes("router.back()"), false);
+  assert.equal(reviewSrc.includes("router.back()"), false);
+  assert.equal(paymentSrc.includes("router.back()"), false);
+  assert.equal(trackingSrc.includes("router.back()"), false);
+
+  // Explicit acyclic replace chain: Payment -> Review -> Options -> Upload -> /customer/shops
+  assert.match(uploadSrc, /router\.replace\("\/customer\/shops"\)/);
+  assert.match(optionsSrc, /router\.replace\(shopId\s*\?\s*`\/customer\/upload\?shopId=\$\{shopId\}`\s*:\s*"\/customer\/shops"\)/);
+  assert.match(reviewSrc, /router\.replace\(`\/customer\/options\?\$\{params\.toString\(\)\}`\)/);
+  assert.match(paymentSrc, /router\.replace\(`\/customer\/review\?\$\{params\.toString\(\)\}`\)/);
+  assert.match(trackingSrc, /router\.replace\("\/customer\/orders"\)/);
+});

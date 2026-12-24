@@ -470,8 +470,8 @@ export default function UploadClient() {
       <header className="bg-white px-4 pt-4 pb-3 flex items-center shadow-xs sticky top-0 z-40 max-w-3xl mx-auto w-full border-b border-slate-100">
         <button
           type="button"
-          onClick={() => router.back()}
-          aria-label="Go back"
+          onClick={() => router.replace("/customer/shops")}
+          aria-label="Back to dashboard"
           className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-full hover:bg-slate-100 transition -ml-1"
         >
           <ArrowLeft className="w-6 h-6 text-slate-800" />

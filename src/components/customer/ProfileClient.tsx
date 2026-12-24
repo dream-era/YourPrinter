@@ -3,7 +3,21 @@
 import React, { useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { createClient } from "@/lib/supabase/client";
-import { Camera, LogOut, Settings, Trash2, Upload, X, ZoomIn } from "lucide-react";
+import {
+  Bell,
+  Camera,
+  ChevronRight,
+  HelpCircle,
+  KeyRound,
+  LogOut,
+  ReceiptText,
+  Settings,
+  Trash2,
+  Upload,
+  X,
+  ZoomIn,
+} from "lucide-react";
+import { getPasswordResetRedirectUrl } from "@/lib/config/app-url";
 import {
   normalizeProfile,
   type NormalizedProfile,
@@ -30,6 +44,15 @@ export default function ProfileClient({
   const [loading, setLoading] = useState(!initialUser);
   const [savingProfile, setSavingProfile] = useState(false);
   const [showLogoutModal, setShowLogoutModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [loadingPrefs, setLoadingPrefs] = useState(false);
+  const [savingPrefKey, setSavingPrefKey] = useState<string | null>(null);
+  const [sendingResetEmail, setSendingResetEmail] = useState(false);
+  const [notifPrefs, setNotifPrefs] = useState({
+    browserEnabled: true,
+    notifyOrderStatus: true,
+    soundEnabled: true,
+  });
 
   // Avatar crop/preview modal state
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -74,16 +97,89 @@ export default function ProfileClient({
     };
   }, [previewSrc]);
 
-  // Prevent background scrolling when either modal is open on mobile/desktop
+  // Prevent background scrolling when any modal is open on mobile/desktop
   useEffect(() => {
-    const isModalOpen = showLogoutModal || Boolean(previewSrc);
+    const isModalOpen = showLogoutModal || showSettingsModal || Boolean(previewSrc);
     if (!isModalOpen) return;
     const prevBodyOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     return () => {
       document.body.style.overflow = prevBodyOverflow;
     };
-  }, [showLogoutModal, previewSrc]);
+  }, [showLogoutModal, showSettingsModal, previewSrc]);
+
+  useEffect(() => {
+    if (!showSettingsModal) return;
+    let active = true;
+    const loadPrefs = async () => {
+      setLoadingPrefs(true);
+      try {
+        const res = await fetch("/api/notifications/preferences");
+        if (!res.ok) return;
+        const json = await res.json();
+        if (active && json?.preferences) {
+          setNotifPrefs({
+            browserEnabled: Boolean(json.preferences.browserEnabled ?? true),
+            notifyOrderStatus: Boolean(json.preferences.notifyOrderStatus ?? true),
+            soundEnabled: Boolean(json.preferences.soundEnabled ?? true),
+          });
+        }
+      } catch {
+        // Keep current defaults cleanly
+      } finally {
+        if (active) setLoadingPrefs(false);
+      }
+    };
+    loadPrefs();
+    return () => {
+      active = false;
+    };
+  }, [showSettingsModal]);
+
+  const handleTogglePreference = async (
+    key: "browserEnabled" | "notifyOrderStatus" | "soundEnabled"
+  ) => {
+    const nextValue = !notifPrefs[key];
+    setNotifPrefs((prev) => ({ ...prev, [key]: nextValue }));
+    setSavingPrefKey(key);
+    try {
+      const res = await fetch("/api/notifications/preferences", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ [key]: nextValue }),
+      });
+      if (!res.ok) {
+        throw new Error("Could not update notification preference.");
+      }
+      toast.success("Notification preference saved");
+    } catch (err: unknown) {
+      setNotifPrefs((prev) => ({ ...prev, [key]: !nextValue }));
+      toast.error(err instanceof Error ? err.message : "Failed to save preference");
+    } finally {
+      setSavingPrefKey(null);
+    }
+  };
+
+  const handleSendPasswordReset = async () => {
+    if (!user.email) {
+      toast.error("No email address associated with this account.");
+      return;
+    }
+    setSendingResetEmail(true);
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(user.email, {
+        redirectTo: getPasswordResetRedirectUrl(),
+      });
+      if (error) throw error;
+      toast.success(`Password reset link sent to ${user.email}`);
+    } catch (err: unknown) {
+      toast.error(
+        err instanceof Error ? err.message : "Failed to send password reset email"
+      );
+    } finally {
+      setSendingResetEmail(false);
+    }
+  };
 
   const handleOpenPicker = () => {
     fileInputRef.current?.click();
@@ -294,8 +390,8 @@ export default function ProfileClient({
           <h1 className="text-[26px] font-black text-slate-900 tracking-tight">Profile</h1>
           <button
             type="button"
-            aria-label="Profile settings"
-            onClick={handleOpenPicker}
+            aria-label="Account settings"
+            onClick={() => setShowSettingsModal(true)}
             className="w-11 h-11 bg-white rounded-full flex items-center justify-center shadow-sm border border-slate-100 hover:bg-gray-50 transition-colors"
           >
             <Settings className="w-5 h-5 text-slate-700" />
@@ -568,6 +664,185 @@ export default function ProfileClient({
               </div>
             </motion.div>
           </div>
+        )}
+      </AnimatePresence>
+
+      {/* Account Settings Modal / Bottom Sheet */}
+      <AnimatePresence>
+        {showSettingsModal && (
+          <>
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setShowSettingsModal(false)}
+              className="fixed inset-0 bg-black/40 z-[70] backdrop-blur-sm"
+            />
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="student-settings-modal-title"
+              initial={{ opacity: 0, scale: 0.96, y: 24 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 24 }}
+              className="fixed bottom-0 left-0 right-0 sm:bottom-auto sm:top-1/2 sm:left-1/2 sm:-translate-x-1/2 sm:-translate-y-1/2 bg-white rounded-t-3xl sm:rounded-3xl z-[75] p-6 pb-[max(1.5rem,calc(env(safe-area-inset-bottom)+1.5rem))] sm:pb-6 max-h-[85dvh] overflow-y-auto shadow-2xl sm:w-[440px] sm:max-w-[92vw] space-y-5"
+            >
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3
+                    id="student-settings-modal-title"
+                    className="text-xl font-bold text-slate-900"
+                  >
+                    Account Settings
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">{user.email}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowSettingsModal(false)}
+                  aria-label="Close account settings"
+                  className="min-w-[44px] min-h-[44px] -mr-2 bg-slate-100 hover:bg-slate-200 rounded-full flex items-center justify-center text-slate-500 transition-colors"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Notifications */}
+              <div className="bg-slate-50 rounded-2xl p-4 border border-slate-100 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                    <Bell className="w-3.5 h-3.5 text-[#2563EB]" />
+                    Notifications
+                  </div>
+                  {loadingPrefs && (
+                    <span className="text-[11px] font-medium text-slate-400">Loading…</span>
+                  )}
+                </div>
+
+                {[
+                  {
+                    key: "notifyOrderStatus" as const,
+                    title: "Order Status Updates",
+                    desc: "Alert when prints move to printing or ready",
+                  },
+                  {
+                    key: "soundEnabled" as const,
+                    title: "Notification Sound",
+                    desc: "Play a chime for live status alerts",
+                  },
+                  {
+                    key: "browserEnabled" as const,
+                    title: "Browser Pop-ups",
+                    desc: "Show live browser notifications",
+                  },
+                ].map((item) => {
+                  const enabled = notifPrefs[item.key];
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      disabled={savingPrefKey === item.key}
+                      onClick={() => handleTogglePreference(item.key)}
+                      className="w-full flex items-center justify-between gap-3 py-1.5 text-left"
+                    >
+                      <div>
+                        <p className="text-sm font-bold text-slate-900">{item.title}</p>
+                        <p className="text-xs text-slate-500">{item.desc}</p>
+                      </div>
+                      <span
+                        className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors ${
+                          enabled ? "bg-[#2563EB]" : "bg-slate-300"
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform mt-0.5 ${
+                            enabled ? "translate-x-[22px]" : "translate-x-0.5"
+                          }`}
+                        />
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Account & Security */}
+              <div className="space-y-2">
+                <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500 px-1">
+                  Account &amp; Quick Actions
+                </p>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSettingsModal(false);
+                    handleOpenPicker();
+                  }}
+                  className="w-full min-h-[48px] px-4 py-3 rounded-2xl bg-white border border-slate-200 hover:bg-slate-50 flex items-center justify-between text-left transition-colors"
+                >
+                  <span className="flex items-center gap-3 text-sm font-bold text-slate-800">
+                    <Camera className="w-4 h-4 text-[#2563EB]" />
+                    Change Profile Photo
+                  </span>
+                  <ChevronRight className="w-4 h-4 text-slate-400" />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={sendingResetEmail}
+                  onClick={handleSendPasswordReset}
+                  className="w-full min-h-[48px] px-4 py-3 rounded-2xl bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-60 flex items-center justify-between text-left transition-colors"
+                >
+                  <span className="flex items-center gap-3 text-sm font-bold text-slate-800">
+                    <KeyRound className="w-4 h-4 text-[#2563EB]" />
+                    {sendingResetEmail ? "Sending Reset Link…" : "Reset Account Password"}
+                  </span>
+                  <ChevronRight className="w-4 h-4 text-slate-400" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSettingsModal(false);
+                    router.push("/customer/orders");
+                  }}
+                  className="w-full min-h-[48px] px-4 py-3 rounded-2xl bg-white border border-slate-200 hover:bg-slate-50 flex items-center justify-between text-left transition-colors"
+                >
+                  <span className="flex items-center gap-3 text-sm font-bold text-slate-800">
+                    <ReceiptText className="w-4 h-4 text-[#2563EB]" />
+                    My Orders &amp; Receipts
+                  </span>
+                  <ChevronRight className="w-4 h-4 text-slate-400" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSettingsModal(false);
+                    document.getElementById("help")?.scrollIntoView({ behavior: "smooth" });
+                  }}
+                  className="w-full min-h-[48px] px-4 py-3 rounded-2xl bg-white border border-slate-200 hover:bg-slate-50 flex items-center justify-between text-left transition-colors"
+                >
+                  <span className="flex items-center gap-3 text-sm font-bold text-slate-800">
+                    <HelpCircle className="w-4 h-4 text-[#2563EB]" />
+                    Help &amp; Pickup Guide
+                  </span>
+                  <ChevronRight className="w-4 h-4 text-slate-400" />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSettingsModal(false);
+                  setShowLogoutModal(true);
+                }}
+                className="w-full min-h-[48px] rounded-2xl bg-[#FEF2F2] border border-[#FECACA] text-[#DC2626] font-bold text-sm flex items-center justify-center gap-2 hover:bg-[#FEE2E2] transition-colors"
+              >
+                <LogOut className="w-4 h-4" />
+                Log Out
+              </button>
+            </motion.div>
+          </>
         )}
       </AnimatePresence>
 

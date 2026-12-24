@@ -230,7 +230,7 @@ export async function calculateOrderPrice(
         {
           key: "printing",
           label: `Printing (${options.paperSize}, ${options.color === "color" ? "Color" : "B&W"}, ${options.sides === "double" ? "Double Side" : "Single Side"})`,
-          detail: `${options.paperThickness || "80 GSM"} · ${pageCount} pages × ${options.copies} copies`,
+          detail: `${pageCount} ${pageCount === 1 ? "page" : "pages"} × ${options.copies} ${options.copies === 1 ? "copy" : "copies"}`,
           quantity: options.copies,
           amountPaise: baseAmountPaise,
         },

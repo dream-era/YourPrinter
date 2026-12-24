@@ -126,11 +126,45 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
   }
 
   if (error || !order) {
-    return <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center text-red-500">{error || "Order not found"}</div>;
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-5 font-sans">
+        <div className="w-full max-w-md bg-white rounded-3xl border border-slate-200 p-6 text-center shadow-sm space-y-4">
+          <div className="w-12 h-12 rounded-2xl bg-red-50 text-red-600 flex items-center justify-center mx-auto">
+            <AlertTriangle className="w-6 h-6" />
+          </div>
+          <div>
+            <h1 className="text-lg font-extrabold text-slate-900">
+              {error || "Order not found"}
+            </h1>
+            <p className="text-sm text-slate-500 mt-1">
+              We could not load this order right now. Please check your orders list or retry.
+            </p>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => router.replace("/customer/orders")}
+              className="flex-1 min-h-[44px] rounded-2xl bg-[#2A5BE9] hover:bg-blue-700 text-white font-bold text-sm"
+            >
+              My Orders
+            </button>
+            <button
+              type="button"
+              onClick={() => router.replace("/customer/shops")}
+              className="flex-1 min-h-[44px] rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm"
+            >
+              Dashboard
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   // Derived state
   const isCancelled = order.status === "cancelled";
+  const isFailed = order.status === "failed";
+  const isPendingPayment = order.status === "pending_payment";
   
   const stepReceived = ["accepted", "printing", "ready", "completed"].includes(order.status);
   const stepPrinting = ["printing", "ready", "completed"].includes(order.status);
@@ -271,7 +305,7 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
         {/* Top App Bar */}
         <header className="sticky top-0 z-50 bg-[#F8FAFC]/90 backdrop-blur-xl border-b border-transparent shadow-sm">
           <div className="max-w-[650px] mx-auto px-4 h-16 flex items-center justify-between">
-            <button onClick={() => router.back()} className="p-2 -ml-2 rounded-full hover:bg-gray-100 transition-colors text-slate-800">
+            <button onClick={() => router.replace("/customer/orders")} aria-label="Back to orders" className="p-2 -ml-2 rounded-full hover:bg-gray-100 transition-colors text-slate-800">
               <ArrowLeft className="w-6 h-6" />
             </button>
             <h1 className="text-lg font-bold text-slate-900">Order Status</h1>
@@ -402,7 +436,7 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
             <div className="bg-white rounded-[24px] p-5 shadow-[0_4px_24px_rgb(0,0,0,0.04)] border border-gray-100/50">
               <div className="flex gap-4 items-center mb-5">
                 <div className="w-20 h-20 bg-gray-100 rounded-[18px] overflow-hidden shrink-0 border border-gray-200 relative">
-                  {order.shop.logo_url ? (
+                  {order.shop?.logo_url ? (
                     <img src={order.shop.logo_url} alt="Shop" className="w-full h-full object-cover" />
                   ) : (
                     <div className="w-full h-full bg-slate-200 flex items-center justify-center text-slate-400 font-bold text-xs">Shop</div>
@@ -410,8 +444,8 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
                   <div className="absolute inset-0 bg-black/10"></div>
                 </div>
                 <div>
-                  <h4 className="font-bold text-slate-900 text-lg leading-tight">{order.shop.name}</h4>
-                  <p className="text-slate-500 text-[14px] mt-1 leading-snug pr-2">{order.shop.address}</p>
+                  <h4 className="font-bold text-slate-900 text-lg leading-tight">{order.shop?.name || "Print Shop"}</h4>
+                  <p className="text-slate-500 text-[14px] mt-1 leading-snug pr-2">{order.shop?.address || "Print shop"}</p>
                 </div>
               </div>
               
@@ -439,7 +473,7 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
       {/* Top App Bar */}
       <header className="sticky top-0 z-50 bg-[#F8FAFC]/90 backdrop-blur-xl border-b border-transparent shadow-sm">
         <div className="max-w-[700px] mx-auto px-4 h-16 flex items-center justify-between">
-          <button onClick={() => router.back()} className="p-2 -ml-2 rounded-full hover:bg-gray-100 transition-colors text-slate-800">
+          <button onClick={() => router.replace("/customer/orders")} aria-label="Back to orders" className="p-2 -ml-2 rounded-full hover:bg-gray-100 transition-colors text-slate-800">
             <ArrowLeft className="w-6 h-6" />
           </button>
           <h1 className="text-lg font-bold">Order Status</h1>
@@ -453,7 +487,7 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
         
         {/* Live Queue Banner */}
         <AnimatePresence mode="popLayout">
-          {!isCancelled && !stepCompleted && (
+          {!isCancelled && !isFailed && !isPendingPayment && !stepCompleted && (
             <motion.div 
               initial={{ opacity: 0, y: -20, height: 0 }}
               animate={{ opacity: 1, y: 0, height: "auto" }}
@@ -520,8 +554,18 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
             </div>
           )}
 
-          {/* Timeline: Horizontal on Tablet/Desktop, Vertical on Mobile */}
-          {!isCancelled ? (
+          {/* Timeline or Payment/Cancelled Status Card */}
+          {isFailed ? (
+            <div className="p-4 bg-red-50 text-red-700 rounded-2xl font-bold flex items-center gap-3">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              Payment failed or expired before completion. Place a new order from the shop page to retry.
+            </div>
+          ) : isPendingPayment ? (
+            <div className="p-4 bg-amber-50 text-amber-800 rounded-2xl font-semibold text-sm flex items-center gap-3">
+              <AlertTriangle className="w-5 h-5 shrink-0 text-amber-600" />
+              Payment is still pending confirmation. If amount was debited, tap Refresh above in a few seconds.
+            </div>
+          ) : !isCancelled ? (
             <>
               {/* Desktop & Tablet Horizontal Progress Tracker */}
               <div className="hidden md:block mb-6">
@@ -664,15 +708,15 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
           <h3 className="font-bold text-lg mb-4">Shop Details</h3>
           <div className="flex gap-4 items-center mb-5">
             <div className="w-16 h-16 bg-gray-100 rounded-2xl overflow-hidden shrink-0 border border-gray-200">
-              {order.shop.logo_url ? (
+              {order.shop?.logo_url ? (
                 <img src={order.shop.logo_url} alt="Shop" className="w-full h-full object-cover" />
               ) : (
                 <div className="w-full h-full bg-slate-200 flex items-center justify-center text-slate-400 font-bold text-xs">Shop</div>
               )}
             </div>
             <div>
-              <h4 className="font-bold text-slate-900">{order.shop.name}</h4>
-              <p className="text-slate-500 text-sm mt-0.5 leading-snug">{order.shop.address}</p>
+              <h4 className="font-bold text-slate-900">{order.shop?.name || "Print Shop"}</h4>
+              <p className="text-slate-500 text-sm mt-0.5 leading-snug">{order.shop?.address || "Print shop"}</p>
             </div>
           </div>
           
@@ -733,7 +777,7 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
                   <span className="font-bold">
                     {(order.print_options?.sides === 'double' || order.duplex) ? 'Double Sided' : 'Single Sided'}
                     {order.print_options?.paperSize ? ` · ${String(order.print_options.paperSize).toUpperCase()}` : ''}
-                    {order.print_options?.paperThickness ? ` · ${order.print_options.paperThickness}` : ' · 80 GSM'}
+                    {order.print_options?.paperThickness ? ` · ${order.print_options.paperThickness}` : ''}
                   </span>
                 </div>
                 <div className="flex justify-between text-sm">

@@ -329,10 +329,12 @@ export default function OrderDetailsPanel({
                     <p className="text-[11px] text-slate-500">Paper Size</p>
                     <p className="font-bold text-[13px] text-slate-900 uppercase">{pOpts.paperSize || 'A4'}</p>
                   </div>
-                  <div>
-                    <p className="text-[11px] text-slate-500">Paper Thickness</p>
-                    <p className="font-bold text-[13px] text-slate-900">{pOpts.paperThickness || '80 GSM'}</p>
-                  </div>
+                  {pOpts.paperThickness && (
+                    <div>
+                      <p className="text-[11px] text-slate-500">Paper Thickness</p>
+                      <p className="font-bold text-[13px] text-slate-900">{pOpts.paperThickness}</p>
+                    </div>
+                  )}
                   <div>
                     <p className="text-[11px] text-slate-500">Spiral Binding</p>
                     <p className="font-bold text-[13px] text-slate-900">

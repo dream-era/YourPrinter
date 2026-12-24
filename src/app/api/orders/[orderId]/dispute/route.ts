@@ -20,6 +20,10 @@ const bodySchema = z.object({
 
 export async function POST(req: NextRequest, props: { params: Promise<{ orderId: string }> }) {
   const params = await props.params;
+  if (!z.string().uuid().safeParse(params.orderId).success) {
+    return NextResponse.json({ error: "Invalid order ID" }, { status: 400 });
+  }
+
   const user = await getAuthenticatedUser(req);
   if (!user) {
     return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
@@ -39,9 +43,18 @@ export async function POST(req: NextRequest, props: { params: Promise<{ orderId:
     .from("orders")
     .select("id, shop_id, student_id, status")
     .eq("id", params.orderId)
-    .single();
+    .maybeSingle();
 
-  if (fetchError || !order) {
+  if (fetchError) {
+    console.error("[POST /api/orders/[orderId]/dispute] Order lookup failed:", {
+      orderId: params.orderId,
+      code: fetchError.code,
+      message: fetchError.message,
+    });
+    return NextResponse.json({ error: "Unable to load order right now." }, { status: 500 });
+  }
+
+  if (!order) {
     return NextResponse.json({ error: "Order not found" }, { status: 404 });
   }
   if (order.student_id !== user.id) {
@@ -54,12 +67,16 @@ export async function POST(req: NextRequest, props: { params: Promise<{ orderId:
     );
   }
 
-  const { data: existingOpen } = await supabase
+  const { data: existingOpen, error: existingError } = await supabase
     .from("disputes")
     .select("id")
     .eq("order_id", order.id)
     .eq("status", "open")
-    .single();
+    .maybeSingle();
+
+  if (existingError) {
+    return NextResponse.json({ error: "Unable to check existing disputes right now." }, { status: 500 });
+  }
   if (existingOpen) {
     return NextResponse.json({ error: "A dispute is already open for this order" }, { status: 409 });
   }

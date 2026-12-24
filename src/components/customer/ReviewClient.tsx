@@ -120,7 +120,7 @@ export default function ReviewClient() {
     if (flow.passportPhotoOnly) {
       params.set("mode", "passport_only");
     }
-    router.push(`/customer/options?${params.toString()}`);
+    router.replace(`/customer/options?${params.toString()}`);
   };
 
   const handleProceedToPayment = () => {
@@ -263,10 +263,6 @@ export default function ReviewClient() {
                 <div>
                   <span className="text-slate-500">Paper Size:</span>{" "}
                   <strong className="text-[#111827]">{flow.paperSize}</strong>
-                </div>
-                <div>
-                  <span className="text-slate-500">Paper Thickness:</span>{" "}
-                  <strong className="text-[#111827]">{flow.paperThickness}</strong>
                 </div>
                 <div>
                   <span className="text-slate-500">Number of Copies:</span>{" "}

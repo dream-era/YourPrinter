@@ -51,3 +51,5 @@ Thumbs.db
 
 # Supabase Local
 supabase/.temp/
+.vercel
+.env*

@@ -499,3 +499,45 @@ test("Test 11, 12, 13: Independent webhook update/preserve, webhook HMAC verify,
   );
   assert.equal(goodWh.status, 200);
 });
+
+test("13. Encryption key trimming, configuration error, and decryption mismatch classification", () => {
+  const h = createPaymentSetupHarness();
+  const enc = h.loadTsModule("src/lib/security/encryption.ts");
+  const originalKey = process.env.ENCRYPTION_KEY;
+
+  try {
+    // Handles leading/trailing whitespace and quotes safely
+    process.env.ENCRYPTION_KEY = `  "${originalKey}"\n`;
+    const payload = enc.encryptSecret("rzp_secret_trim_check");
+    assert.equal(enc.decryptSecret(payload), "rzp_secret_trim_check");
+
+    // Missing ENCRYPTION_KEY raises EncryptionConfigurationError
+    delete process.env.ENCRYPTION_KEY;
+    assert.throws(
+      () => enc.decryptSecret(payload),
+      (err) => err instanceof enc.EncryptionConfigurationError && err.message.includes("ENCRYPTION_KEY is not set")
+    );
+
+    // Wrong 64-char hex key raises SecretDecryptionError
+    process.env.ENCRYPTION_KEY = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    assert.throws(
+      () => enc.decryptSecret(payload),
+      (err) => err instanceof enc.SecretDecryptionError
+    );
+  } finally {
+    process.env.ENCRYPTION_KEY = originalKey;
+  }
+});
+
+test("14. PaymentBanner clears immediately when Razorpay credentials become active and re-checks on navigation", () => {
+  const bannerSrc = fs.readFileSync(path.join(ROOT, "src/components/shop/PaymentBanner.tsx"), "utf8");
+  const formSrc = fs.readFileSync(path.join(ROOT, "src/components/shop/PaymentSetupForm.tsx"), "utf8");
+
+  assert.match(bannerSrc, /usePathname/);
+  assert.match(bannerSrc, /cache:\s*"no-store"/);
+  assert.match(bannerSrc, /PAYMENT_STATUS_CHANGED_EVENT/);
+  assert.match(bannerSrc, /if\s*\(paymentStatus\s*===\s*"active"\)\s*return\s*null;/);
+  assert.match(formSrc, /dispatchPaymentStatusChanged\(shopId,\s*"active"\)/);
+  assert.match(formSrc, /dispatchPaymentStatusChanged\(shopId,\s*"disabled"\)/);
+  assert.match(formSrc, /dispatchPaymentStatusChanged\(shopId,\s*"not_configured"\)/);
+});

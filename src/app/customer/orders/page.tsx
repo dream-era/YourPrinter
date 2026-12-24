@@ -1,4 +1,5 @@
 import React from "react";
+import { redirect } from "next/navigation";
 import OrdersListClient from "@/components/customer/OrdersListClient";
 import { createClient } from "@/lib/supabase/server";
 import { getDisplayOrderNumber } from "@/lib/orders/order-number";
@@ -10,9 +11,7 @@ export default async function OrdersPage() {
   const { data: { user } } = await supabase.auth.getUser();
 
   if (!user) {
-    // If not authenticated, redirect or show error
-    // (Assuming middleware might also catch this, but safe to check)
-    throw new Error("You must be logged in to view your orders.");
+    redirect("/auth/login");
   }
 
   let allOrders: any[] = [];

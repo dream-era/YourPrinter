@@ -10,6 +10,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { getShopRazorpayClient, ShopPaymentNotActiveError } from "@/lib/razorpay/client";
+import {
+  EncryptionConfigurationError,
+  SecretDecryptionError,
+} from "@/lib/security/encryption";
 import { calculateOrderPrice } from "@/lib/pricing/calculate";
 import { createOrderSchema } from "@/lib/validations/payment";
 import { getAuthenticatedUser } from "@/lib/auth/get-authenticated-user"; // see companion file
@@ -28,6 +32,21 @@ export async function POST(req: NextRequest) {
   }
 
   const body = await req.json().catch(() => null);
+  if (body && typeof body === "object" && !Array.isArray(body)) {
+    const forbiddenCredentialKeys = [
+      "keyId",
+      "keySecret",
+      "razorpayKeyId",
+      "razorpayKeySecret",
+      "webhookSecret",
+    ];
+    if (forbiddenCredentialKeys.some((k) => k in body)) {
+      return NextResponse.json(
+        { error: "Merchant payment credentials cannot be supplied by client requests." },
+        { status: 400 }
+      );
+    }
+  }
   const parsed = createOrderSchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json(
@@ -131,15 +150,42 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: priceResult.error?.message || "Pricing failed" }, { status: 400 });
   }
   const price = priceResult.value;
+  if (!Number.isInteger(price.totalAmountPaise) || price.totalAmountPaise < 100) {
+    return NextResponse.json(
+      { error: "Order total must be at least ₹1.00 for online payment." },
+      { status: 400 }
+    );
+  }
 
   if (!razorpayResult.ok) {
-    if (razorpayResult.error instanceof ShopPaymentNotActiveError) {
+    const err = razorpayResult.error;
+    if (err instanceof ShopPaymentNotActiveError) {
       return NextResponse.json(
         { error: "This shop cannot accept payments yet. Please try another shop." },
         { status: 422 }
       );
     }
-    return NextResponse.json({ error: "Payment setup error" }, { status: 500 });
+    console.error("[POST /api/orders] Payment setup failed:", {
+      shopId,
+      errorName: err instanceof Error ? err.name : typeof err,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    if (err instanceof SecretDecryptionError) {
+      return NextResponse.json(
+        { error: "This shop's saved Razorpay credentials need to be re-connected in Payment Settings." },
+        { status: 422 }
+      );
+    }
+    if (err instanceof EncryptionConfigurationError) {
+      return NextResponse.json(
+        { error: "Server payment encryption is not configured (ENCRYPTION_KEY missing or invalid)." },
+        { status: 500 }
+      );
+    }
+    return NextResponse.json(
+      { error: "Unable to initialize Razorpay payment for this shop." },
+      { status: 500 }
+    );
   }
   const { client: razorpay, credentials } = razorpayResult.value;
 
