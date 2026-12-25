@@ -24,7 +24,8 @@ import {
   timestampColumnFor,
   type OrderStatus,
 } from "@/lib/orders/state-machine";
-import { getDisplayOrderNumber } from "@/lib/orders/order-number";
+import { formatSimpleOrderLabel } from "@/lib/orders/order-number";
+import { ensureActivePrintJob } from "@/lib/orders/print-jobs";
 import { createNotification, notifyShopTeam } from "@/lib/notifications/create";
 import {
   executeAtomicRefund,
@@ -240,22 +241,31 @@ export async function PATCH(req: NextRequest, props: { params: Promise<{ orderId
     // because the physical print can still fail for hardware reasons after
     // the order has already moved to 'printing'.
     if (nextStatus === "printing") {
-      await supabase.from("print_jobs").insert({
-        order_id: order.id,
-        shop_id: order.shop_id,
-        document_id: order.document_id,
-        status: "queued",
+      const jobResult = await ensureActivePrintJob(supabase, {
+        orderId: order.id,
+        shopId: order.shop_id,
+        documentId: order.document_id,
       });
+      if (jobResult.error) {
+        console.error("[PATCH /api/orders/[orderId]/status] Failed to queue print job:", {
+          orderId: order.id,
+          error: jobResult.error,
+        });
+      }
     }
 
     const copy = NOTIFICATION_COPY[nextStatus];
     if (copy) {
-      const displayOrderNumber = getDisplayOrderNumber({
+      const orderLabel = formatSimpleOrderLabel({
         id: order.id,
         daily_order_number: (updatedOrder as { daily_order_number?: string | null }).daily_order_number,
+        status: nextStatus,
       });
+      const displayOrderNumber = orderLabel.isSequential
+        ? (updatedOrder as { daily_order_number?: string | null }).daily_order_number || orderLabel.label.replace(/^#/, "")
+        : null;
 
-      await Promise.all([
+      await Promise.allSettled([
         createNotification({
           userId: order.student_id,
           orderId: order.id,
@@ -263,11 +273,11 @@ export async function PATCH(req: NextRequest, props: { params: Promise<{ orderId
           title: copy.title,
           body:
             nextStatus === "ready"
-              ? `Order #${displayOrderNumber} is ready. Show your order number or receipt at the counter.`
+              ? `${orderLabel.isSequential ? `Order ${orderLabel.label}` : "Your order"} is ready. Show your order number or receipt at the counter.`
               : undefined,
           data: {
             orderId: order.id,
-            orderNumber: displayOrderNumber,
+            ...(displayOrderNumber ? { orderNumber: displayOrderNumber } : {}),
             status: nextStatus,
             url: `/customer/order/${order.id}`,
           },
@@ -276,12 +286,12 @@ export async function PATCH(req: NextRequest, props: { params: Promise<{ orderId
           shopId: order.shop_id,
           orderId: order.id,
           type: copy.type,
-          title: `Order #${displayOrderNumber} moved to ${nextStatus}`,
+          title: `${orderLabel.isSequential ? `Order ${orderLabel.label}` : "Order"} moved to ${nextStatus}`,
           body: `Status updated from ${currentStatus} to ${nextStatus}.`,
           excludeUserId: authResult.userId,
           data: {
             orderId: order.id,
-            orderNumber: displayOrderNumber,
+            ...(displayOrderNumber ? { orderNumber: displayOrderNumber } : {}),
             shopId: order.shop_id,
             status: nextStatus,
             shopNotification: true,

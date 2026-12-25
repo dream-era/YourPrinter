@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { toast } from "sonner";
 import {
   Eye,
@@ -13,10 +13,17 @@ import {
   Trash2,
   AlertTriangle,
   Power,
+  RefreshCw,
   X,
 } from "lucide-react";
 import { PaymentStatusWidget } from "./PaymentStatusWidget";
 import { dispatchPaymentStatusChanged } from "./PaymentBanner";
+import {
+  fetchWithTimeout,
+  getNetworkErrorMessage,
+  isAbortError,
+  RequestTimeoutError,
+} from "@/lib/net/fetch-with-timeout";
 
 function formatApiError(data: any, fallback: string): string {
   if (data?.details && typeof data.details === "object") {
@@ -45,6 +52,7 @@ function formatApiError(data: any, fallback: string): string {
 
 export function PaymentSetupForm({ shopId }: { shopId: string }) {
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isSavingWebhook, setIsSavingWebhook] = useState(false);
   const [showSecret, setShowSecret] = useState(false);
@@ -72,51 +80,112 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
     webhookSecret: "",
   });
 
-  useEffect(() => {
-    async function fetchSettings() {
-      try {
-        const res = await fetch(`/api/shops/${shopId}/payment-settings`);
-        if (res.ok) {
-          const data = await res.json();
-          const loadedStatus = data.status || "not_configured";
-          const loadedWebhook = Boolean(data.webhookConfigured);
-          const loadedKeyId = data.keyId || data.razorpay_key_id || "";
-          const loadedMerchant = data.merchantName || data.razorpay_merchant_name || "";
-          const loadedMode =
-            data.mode || (loadedKeyId.startsWith("rzp_live_") ? "live" : "test");
+  const mountedRef = useRef(true);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
+  const hasLoadedRef = useRef(false);
 
-          setStatus(loadedStatus);
-          setShopStatus(data.shopStatus || "active");
-          setMode(loadedMode);
-          setSavedMode(loadedKeyId ? loadedMode : null);
-          setMaskedKeyId(data.maskedKeyId || null);
-          setLastError(data.lastVerificationError || data.last_verification_error || null);
-          setWebhookConfigured(loadedWebhook);
-          if (data.webhookPath) setWebhookPath(data.webhookPath);
+  const fetchSettings = useCallback(async ({ preserveFormInputs = false }: { preserveFormInputs?: boolean } = {}) => {
+    if (inFlightRef.current) return;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    inFlightRef.current = true;
 
-          if (loadedStatus === "active" && !loadedWebhook) {
-            setNote(
-              "Webhook secret is missing. You can configure it later in your Razorpay webhook settings."
-            );
-          }
+    if (!hasLoadedRef.current && mountedRef.current) {
+      setIsLoading(true);
+      setLoadError(null);
+    }
 
-          if (loadedMerchant || loadedKeyId) {
-            setFormData((prev) => ({
-              ...prev,
-              merchantName: loadedMerchant,
-              razorpayKeyId: loadedKeyId,
-            }));
-          }
-          dispatchPaymentStatusChanged(shopId, loadedStatus);
-        }
-      } catch (e) {
-        console.error("Failed to load payment settings", e);
-      } finally {
+    try {
+      const res = await fetchWithTimeout(`/api/shops/${shopId}/payment-settings`, {
+        cache: "no-store",
+        signal: controller.signal,
+        timeoutMs: 10_000,
+        timeoutMessage: "Payment setup details took too long to load. Please retry.",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current || controller.signal.aborted) return;
+
+      if (!res.ok) {
+        throw new Error(formatApiError(data, "Failed to load payment settings."));
+      }
+
+      hasLoadedRef.current = true;
+      setLoadError(null);
+
+      const loadedStatus = data.status || "not_configured";
+      const loadedWebhook = Boolean(data.webhookConfigured);
+      const loadedKeyId = data.keyId || data.razorpay_key_id || "";
+      const loadedMerchant = data.merchantName || data.razorpay_merchant_name || "";
+      const loadedMode =
+        data.mode || (loadedKeyId.startsWith("rzp_live_") ? "live" : "test");
+
+      setStatus(loadedStatus);
+      setShopStatus(data.shopStatus || "active");
+      setMode(loadedMode);
+      setSavedMode(loadedKeyId ? loadedMode : null);
+      setMaskedKeyId(data.maskedKeyId || null);
+      setLastError(data.lastVerificationError || data.last_verification_error || null);
+      setWebhookConfigured(loadedWebhook);
+      if (data.webhookPath) setWebhookPath(data.webhookPath);
+
+      if (loadedStatus === "active" && !loadedWebhook) {
+        setNote(
+          "Webhook secret is missing. You can configure it later in your Razorpay webhook settings."
+        );
+      }
+
+      if (!preserveFormInputs && (loadedMerchant || loadedKeyId)) {
+        setFormData((prev) => ({
+          ...prev,
+          merchantName: loadedMerchant,
+          razorpayKeyId: loadedKeyId,
+        }));
+      }
+      dispatchPaymentStatusChanged(shopId, loadedStatus);
+    } catch (err) {
+      if (isAbortError(err) || !mountedRef.current) return;
+      console.error("Failed to load payment settings", err);
+      const msg = getNetworkErrorMessage(err, "Failed to load payment settings.");
+      if (!hasLoadedRef.current) {
+        setLoadError(msg);
+      }
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      inFlightRef.current = false;
+      if (mountedRef.current) {
         setIsLoading(false);
       }
     }
-    fetchSettings();
   }, [shopId]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    fetchSettings();
+
+    const handleResumeRecovery = () => {
+      if (!mountedRef.current || inFlightRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (!hasLoadedRef.current) {
+        fetchSettings();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleResumeRecovery);
+    window.addEventListener("pageshow", handleResumeRecovery);
+
+    return () => {
+      mountedRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      inFlightRef.current = false;
+      document.removeEventListener("visibilitychange", handleResumeRecovery);
+      window.removeEventListener("pageshow", handleResumeRecovery);
+    };
+  }, [fetchSettings]);
 
   const fullWebhookUrl =
     typeof window !== "undefined" ? `${window.location.origin}${webhookPath}` : webhookPath;
@@ -149,9 +218,10 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
       return;
     }
 
+    if (isSaving) return;
     setIsSaving(true);
     try {
-      const res = await fetch(`/api/shops/${shopId}/payment-settings`, {
+      const res = await fetchWithTimeout(`/api/shops/${shopId}/payment-settings`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -161,9 +231,12 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
           keySecret: trimmedKeySecret,
           webhookSecret: trimmedWebhook ? trimmedWebhook : null,
         }),
+        timeoutMs: 12_000,
+        timeoutMessage: "Credential verification timed out. Checking server status...",
       });
 
       const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current) return;
 
       if (res.ok) {
         toast.success("Payment settings saved and verified successfully!");
@@ -186,10 +259,17 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
           setLastError(errorMsg);
         }
       }
-    } catch {
-      toast.error("Network error. Please try again.");
+    } catch (err) {
+      if (!mountedRef.current) return;
+      toast.error(getNetworkErrorMessage(err, "Network error. Please try again."));
+      if (err instanceof RequestTimeoutError) {
+        // Reload authoritative server state while keeping entered secret fields untouched
+        await fetchSettings({ preserveFormInputs: true });
+      }
     } finally {
-      setIsSaving(false);
+      if (mountedRef.current) {
+        setIsSaving(false);
+      }
     }
   }
 
@@ -199,14 +279,18 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
   }
 
   async function handlePaymentLifecycleAction(action: "disable" | "enable" | "disconnect") {
+    if (isSavingWebhook) return;
     setIsSavingWebhook(true);
     try {
-      const res = await fetch(`/api/shops/${shopId}/payment-settings`, {
+      const res = await fetchWithTimeout(`/api/shops/${shopId}/payment-settings`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action }),
+        timeoutMs: 10_000,
+        timeoutMessage: "Action timed out. Reloading current payment status...",
       });
       const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current) return;
       if (!res.ok) {
         throw new Error(formatApiError(data, "Failed to update payment status."));
       }
@@ -239,14 +323,21 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
         toast.success("Online payments re-enabled!");
       }
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "Failed to update payment status");
+      if (!mountedRef.current) return;
+      toast.error(getNetworkErrorMessage(err, "Failed to update payment status"));
+      if (err instanceof RequestTimeoutError) {
+        await fetchSettings({ preserveFormInputs: true });
+      }
     } finally {
-      setIsSavingWebhook(false);
-      setConfirmAction(null);
+      if (mountedRef.current) {
+        setIsSavingWebhook(false);
+        setConfirmAction(null);
+      }
     }
   }
 
   async function handleWebhookAction(clear = false) {
+    if (isSavingWebhook) return;
     const trimmedWebhook = formData.webhookSecret.trim();
     if (!clear && !trimmedWebhook) {
       toast.error("Enter your Razorpay Webhook Secret first.");
@@ -255,7 +346,7 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
 
     setIsSavingWebhook(true);
     try {
-      const res = await fetch(`/api/shops/${shopId}/payment-settings`, {
+      const res = await fetchWithTimeout(`/api/shops/${shopId}/payment-settings`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(
@@ -263,8 +354,11 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
             ? { webhookSecret: null, clearWebhookSecret: true }
             : { webhookSecret: trimmedWebhook, clearWebhookSecret: false }
         ),
+        timeoutMs: 10_000,
+        timeoutMessage: "Webhook update timed out. Reloading status...",
       });
       const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current) return;
       if (!res.ok) {
         throw new Error(formatApiError(data, "Failed to update webhook secret."));
       }
@@ -284,28 +378,53 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
           : "Webhook secret removed."
       );
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "Failed to update webhook secret");
+      if (!mountedRef.current) return;
+      toast.error(getNetworkErrorMessage(err, "Failed to update webhook secret"));
+      if (err instanceof RequestTimeoutError) {
+        await fetchSettings({ preserveFormInputs: true });
+      }
     } finally {
-      setIsSavingWebhook(false);
+      if (mountedRef.current) {
+        setIsSavingWebhook(false);
+      }
     }
   }
 
   if (isLoading) {
     return (
-      <div className="flex justify-center p-10">
-        <Loader2 className="w-8 h-8 animate-spin text-[#2A5BE9]" />
+      <div className="space-y-5 max-w-3xl animate-pulse">
+        <div className="h-24 bg-[#E9F0FF]/60 rounded-2xl border border-[#A5B4DE]/30" />
+        <div className="h-20 bg-white rounded-2xl border border-slate-200" />
+        <div className="h-72 bg-white rounded-2xl border border-slate-200" />
+      </div>
+    );
+  }
+
+  if (loadError && !hasLoadedRef.current) {
+    return (
+      <div className="max-w-xl bg-red-50 border border-red-200 rounded-2xl p-6 text-center space-y-3">
+        <AlertTriangle className="w-8 h-8 text-red-500 mx-auto" />
+        <p className="text-sm font-semibold text-red-700">{loadError}</p>
+        <button
+          type="button"
+          onClick={() => fetchSettings()}
+          className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#2A5BE9] hover:bg-[#1E4AD1] text-white font-bold text-sm"
+        >
+          <RefreshCw className="w-4 h-4" />
+          Retry
+        </button>
       </div>
     );
   }
 
   return (
-    <div className="space-y-6 max-w-3xl">
+    <div className="space-y-6 w-full min-w-0 max-w-3xl">
       {/* Information Card */}
-      <div className="bg-[#E9F0FF] border border-[#A5B4DE]/50 rounded-2xl p-5 flex gap-4">
-        <div className="bg-white p-2.5 rounded-xl h-fit shadow-xs">
+      <div className="bg-[#E9F0FF] border border-[#A5B4DE]/50 rounded-2xl p-4 sm:p-5 flex items-start gap-3 sm:gap-4 min-w-0">
+        <div className="bg-white p-2.5 rounded-xl h-fit shadow-xs shrink-0">
           <ShieldCheck className="w-6 h-6 text-[#2A5BE9]" />
         </div>
-        <div>
+        <div className="min-w-0 flex-1">
           <h3 className="text-slate-900 font-bold text-base mb-1">Direct Payments to You</h3>
           <p className="text-slate-700 text-sm font-medium leading-relaxed">
             YourPrinter never stores your money. Payments go directly into your own Razorpay
@@ -352,7 +471,7 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
       {/* Primary API Credentials Form */}
       <form
         onSubmit={onSubmit}
-        className="bg-white border border-slate-200 rounded-3xl p-5 md:p-8 shadow-xs space-y-6"
+        className="w-full min-w-0 bg-white border border-slate-200 rounded-3xl p-4 sm:p-6 md:p-8 shadow-xs space-y-6"
       >
         <div className="border-b border-slate-100 pb-5">
           <h2 className="text-xl font-bold text-slate-900">1. Razorpay API Credentials</h2>
@@ -368,7 +487,7 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
           <label className="block text-sm font-bold text-slate-700 mb-2">
             Razorpay Environment Mode
           </label>
-          <div className="grid grid-cols-2 gap-2.5 p-1 bg-slate-100 rounded-2xl">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-1 bg-slate-100 rounded-2xl">
             <button
               type="button"
               onClick={() => setMode("test")}
@@ -404,7 +523,7 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
               type="text"
               value={formData.merchantName}
               onChange={(e) => setFormData({ ...formData, merchantName: e.target.value })}
-              className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#2A5BE9]/20 focus:border-[#2A5BE9] transition-all font-medium"
+              className="w-full min-w-0 h-12 px-4 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#2A5BE9]/20 focus:border-[#2A5BE9] transition-all font-medium"
               placeholder="e.g. Campus Print Hub"
             />
           </div>
@@ -423,7 +542,7 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
                 if (val.trim().startsWith("rzp_live_")) setMode("live");
                 if (val.trim().startsWith("rzp_test_")) setMode("test");
               }}
-              className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#2A5BE9]/20 focus:border-[#2A5BE9] transition-all font-mono text-sm"
+              className="w-full min-w-0 h-12 px-4 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#2A5BE9]/20 focus:border-[#2A5BE9] transition-all font-mono text-sm"
               placeholder={mode === "test" ? "rzp_test_xxxxxxxxxxxx" : "rzp_live_xxxxxxxxxxxx"}
             />
           </div>
@@ -438,7 +557,7 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
                 type={showSecret ? "text" : "password"}
                 value={formData.razorpayKeySecret}
                 onChange={(e) => setFormData({ ...formData, razorpayKeySecret: e.target.value })}
-                className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#2A5BE9]/20 focus:border-[#2A5BE9] transition-all font-mono text-sm pr-12"
+                className="w-full min-w-0 h-12 px-4 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#2A5BE9]/20 focus:border-[#2A5BE9] transition-all font-mono text-sm pr-12"
                 placeholder={
                   status === "active"
                     ? "Stored securely (enter new Key Secret only to update)"
@@ -479,25 +598,25 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
             )}
           </div>
 
-          <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-3.5 space-y-2 text-xs text-slate-600">
+          <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-3.5 space-y-2 text-xs text-slate-600 min-w-0 break-words">
             <p className="font-semibold text-slate-800">
               Where to get your Webhook Secret in Razorpay Dashboard:
             </p>
-            <p>
+            <p className="leading-relaxed">
               Go to <strong>Account &amp; Settings &rarr; Webhooks &rarr; Add New Webhook</strong>,
               enable events <code className="bg-white px-1 rounded">payment.captured</code> and{" "}
               <code className="bg-white px-1 rounded">payment.failed</code>, set a secret phrase,
               and paste this endpoint URL:
             </p>
-            <div className="flex items-center gap-2 pt-1">
-              <code className="flex-1 bg-white border border-slate-200 rounded-xl px-3 py-2 text-[11px] font-mono text-slate-800 truncate">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-1 min-w-0">
+              <code className="w-full min-w-0 bg-white border border-slate-200 rounded-xl px-3 py-2 text-[11px] font-mono text-slate-800 break-all sm:truncate">
                 {fullWebhookUrl}
               </code>
               <button
                 type="button"
                 onClick={handleCopyWebhookUrl}
                 aria-label="Copy webhook URL"
-                className="min-w-[44px] min-h-[44px] px-3 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 font-bold flex items-center gap-1.5 shrink-0"
+                className="w-full sm:w-auto min-w-[44px] min-h-[44px] px-3 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 font-bold flex items-center justify-center gap-1.5 shrink-0"
               >
                 <Copy className="w-4 h-4" />
                 Copy
@@ -510,7 +629,7 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
               type={showWebhook ? "text" : "password"}
               value={formData.webhookSecret}
               onChange={(e) => setFormData({ ...formData, webhookSecret: e.target.value })}
-              className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#2A5BE9]/20 focus:border-[#2A5BE9] transition-all font-mono text-sm pr-12"
+              className="w-full min-w-0 h-12 px-4 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#2A5BE9]/20 focus:border-[#2A5BE9] transition-all font-mono text-sm pr-12"
               placeholder={
                 webhookConfigured
                   ? "Webhook secret configured (leave blank to keep existing, or enter new to update)"
@@ -528,15 +647,15 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
           </div>
         </div>
 
-        <div className="pt-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+        <div className="pt-4 flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center justify-between gap-3">
           {(status === "active" || status === "disabled") && (
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap gap-2 w-full sm:w-auto">
               {status === "active" ? (
                 <button
                   type="button"
                   disabled={isSavingWebhook}
                   onClick={() => setConfirmAction("disable")}
-                  className="min-h-[44px] px-3 py-2 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+                  className="w-full sm:w-auto min-h-[44px] px-3 py-2 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                 >
                   <Power className="w-3.5 h-3.5" />
                   Pause Payments
@@ -546,7 +665,7 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
                   type="button"
                   disabled={isSavingWebhook}
                   onClick={() => handlePaymentLifecycleAction("enable")}
-                  className="min-h-[44px] px-3.5 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+                  className="w-full sm:w-auto min-h-[44px] px-3.5 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                 >
                   <Power className="w-3.5 h-3.5" />
                   Enable Online Payments
@@ -557,7 +676,7 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
                   type="button"
                   disabled={isSavingWebhook || !formData.webhookSecret.trim()}
                   onClick={() => handleWebhookAction(false)}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-[#A5B4DE] bg-[#E9F0FF]/70 hover:bg-[#E9F0FF] text-[#2A5BE9] font-bold text-xs disabled:opacity-50"
+                  className="w-full sm:w-auto min-h-[44px] px-4 py-2 rounded-xl border border-[#A5B4DE] bg-[#E9F0FF]/70 hover:bg-[#E9F0FF] text-[#2A5BE9] font-bold text-xs inline-flex items-center justify-center disabled:opacity-50"
                 >
                   {isSavingWebhook ? "Saving..." : "Save Webhook Secret Only"}
                 </button>
@@ -567,7 +686,7 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
                   type="button"
                   disabled={isSavingWebhook}
                   onClick={() => setConfirmAction("clear_webhook")}
-                  className="min-h-[44px] px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs inline-flex items-center gap-1 disabled:opacity-50"
+                  className="w-full sm:w-auto min-h-[44px] px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs inline-flex items-center justify-center gap-1 disabled:opacity-50"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   Remove Webhook
@@ -577,7 +696,7 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
                 type="button"
                 disabled={isSavingWebhook}
                 onClick={() => setConfirmAction("disconnect")}
-                className="min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 text-slate-600 font-bold text-xs inline-flex items-center gap-1 disabled:opacity-50"
+                className="w-full sm:w-auto min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 text-slate-600 font-bold text-xs inline-flex items-center justify-center gap-1 disabled:opacity-50"
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 Disconnect Account
@@ -588,7 +707,7 @@ export function PaymentSetupForm({ shopId }: { shopId: string }) {
           <button
             type="submit"
             disabled={isSaving}
-            className="w-full sm:w-auto min-h-[48px] justify-center bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white font-bold px-8 py-3 rounded-xl transition-all flex items-center gap-2 disabled:opacity-70 shadow-sm shadow-[#2A5BE9]/20 ml-auto"
+            className="w-full sm:w-auto min-h-[48px] justify-center bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white font-bold px-8 py-3 rounded-xl transition-all flex items-center gap-2 disabled:opacity-70 shadow-sm shadow-[#2A5BE9]/20 sm:ml-auto"
           >
             {isSaving ? (
               <>

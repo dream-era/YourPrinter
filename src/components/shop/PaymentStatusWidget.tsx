@@ -18,13 +18,13 @@ export function PaymentStatusWidget({
   mode,
 }: PaymentStatusWidgetProps) {
   return (
-    <div className={`border rounded-2xl p-5 flex flex-col md:flex-row gap-4 items-start md:items-center justify-between ${
+    <div className={`w-full min-w-0 border rounded-2xl p-4 sm:p-5 flex flex-col md:flex-row gap-4 items-start md:items-center justify-between ${
       status === "active" ? "bg-green-50 border-green-200" : 
       status === "failed" ? "bg-red-50 border-red-200" : 
       status === "disabled" ? "bg-amber-50 border-amber-200" :
       "bg-slate-50 border-slate-200"
     }`}>
-      <div className="flex items-center gap-4">
+      <div className="flex items-start sm:items-center gap-3 sm:gap-4 min-w-0 w-full">
         <div className={`p-3 rounded-full shrink-0 ${
           status === "active" ? "bg-green-100 text-green-600" : 
           status === "failed" ? "bg-red-100 text-red-600" : 
@@ -35,7 +35,7 @@ export function PaymentStatusWidget({
            status === "failed" || status === "disabled" ? <AlertTriangle className="w-6 h-6" /> : 
            <IndianRupee className="w-6 h-6" />}
         </div>
-        <div>
+        <div className="min-w-0 flex-1">
           <p className="text-sm font-semibold text-slate-500 mb-0.5">Connection Status</p>
           <div className="flex items-center gap-2 flex-wrap">
             <h4 className={`text-lg font-bold ${
@@ -70,18 +70,18 @@ export function PaymentStatusWidget({
               )
             )}
             {maskedKeyId && (
-              <span className="text-[11px] font-mono font-semibold text-slate-600 bg-white px-2 py-0.5 rounded border border-slate-200">
+              <span className="text-[11px] font-mono font-semibold text-slate-600 bg-white px-2 py-0.5 rounded border border-slate-200 break-all">
                 {maskedKeyId}
               </span>
             )}
           </div>
           {status === "disabled" && (
-            <p className="text-xs text-amber-800 mt-1 max-w-md">
+            <p className="text-xs text-amber-800 mt-1 max-w-md break-words">
               Online payments are paused for your shop. Students cannot place new orders until you re-enable them.
             </p>
           )}
           {status === "failed" && lastError && (
-            <p className="text-xs text-red-600 mt-1 max-w-md">{lastError}</p>
+            <p className="text-xs text-red-600 mt-1 max-w-md break-words">{lastError}</p>
           )}
         </div>
       </div>

@@ -1,8 +1,13 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { createClient } from "@/lib/supabase/client";
+import {
+  fetchWithTimeout,
+  getNetworkErrorMessage,
+  isAbortError,
+} from "@/lib/net/fetch-with-timeout";
 import {
   ArrowLeft, Share, Users, CheckCircle2,
   Map, Phone, MessageCircle, AlertTriangle,
@@ -11,7 +16,7 @@ import {
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import OrderChat from "@/components/chat/OrderChat";
-import { getDisplayOrderNumber } from "@/lib/orders/order-number";
+import { formatSimpleOrderLabel } from "@/lib/orders/order-number";
 import {
   buildReceiptDataFromOrder,
   downloadReceiptPdf,
@@ -36,27 +41,98 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
   const supabase = createClient();
   const confettiFired = useRef(false);
   const chatSectionRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
+  const inFlightFetchRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const lastFetchAtRef = useRef(0);
+  const orderRef = useRef<any>(null);
 
   useEffect(() => {
-    let mounted = true;
+    orderRef.current = order;
+  }, [order]);
 
-    const fetchOrder = async () => {
+  const fetchOrder = useCallback(
+    async ({
+      isManualRefresh = false,
+      showInitialLoader = false,
+    }: {
+      isManualRefresh?: boolean;
+      showInitialLoader?: boolean;
+    } = {}) => {
+      if (inFlightFetchRef.current && !isManualRefresh) {
+        return;
+      }
+
+      if (isManualRefresh && abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      inFlightFetchRef.current = true;
+
+      if (showInitialLoader && mountedRef.current) {
+        setIsLoading(true);
+        setError(null);
+      }
+      if (isManualRefresh && mountedRef.current) {
+        setIsRefreshing(true);
+      }
+
       try {
-        const res = await fetch(`/api/orders/${orderId}`);
-        const data = await res.json();
+        const res = await fetchWithTimeout(`/api/orders/${orderId}`, {
+          cache: "no-store",
+          signal: controller.signal,
+          timeoutMs: 10_000,
+          timeoutMessage: "Order details took too long to load. Please retry.",
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!mountedRef.current || controller.signal.aborted) return;
+
         if (res.ok && data.order) {
-          if (mounted) setOrder(data.order);
+          orderRef.current = data.order;
+          lastFetchAtRef.current = Date.now();
+          setOrder(data.order);
+          setError(null);
         } else {
-          if (mounted) setError(data.error || "Failed to load order");
+          const message =
+            typeof data?.error === "string" && data.error.trim().length > 0
+              ? data.error
+              : "Failed to load order";
+          if (!orderRef.current || showInitialLoader) {
+            setError(message);
+          } else if (isManualRefresh) {
+            toast.error(message);
+          }
         }
       } catch (err) {
-        if (mounted) setError("An error occurred");
+        if (isAbortError(err) || !mountedRef.current) return;
+        const message = getNetworkErrorMessage(
+          err,
+          "Unable to load order details right now."
+        );
+        if (!orderRef.current || showInitialLoader) {
+          setError(message);
+        } else if (isManualRefresh) {
+          toast.error(message);
+        }
       } finally {
-        if (mounted) setIsLoading(false);
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
+        inFlightFetchRef.current = false;
+        if (mountedRef.current) {
+          setIsLoading(false);
+          setIsRefreshing(false);
+        }
       }
-    };
+    },
+    [orderId]
+  );
 
-    fetchOrder();
+  useEffect(() => {
+    mountedRef.current = true;
+    fetchOrder({ showInitialLoader: true });
 
     // Subscribe to realtime order updates
     const channel = supabase
@@ -69,32 +145,54 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
           table: "orders",
           filter: `id=eq.${orderId}`,
         },
-        async (payload) => {
-          // Re-fetch from API to keep joined relations intact
-          try {
-            const res = await fetch(`/api/orders/${orderId}`);
-            if (res.ok) {
-              const data = await res.json();
-              if (mounted && data.order) {
-                setOrder(data.order);
-                return;
-              }
-            }
-          } catch {}
-          if (mounted) setOrder((prev: any) => ({ ...prev, ...payload.new }));
+        (payload) => {
+          if (!mountedRef.current) return;
+          setOrder((prev: any) => (prev ? { ...prev, ...payload.new } : prev));
+          fetchOrder();
         }
       )
       .subscribe((status) => {
-        if (status === "SUBSCRIBED" && mounted) {
+        if (
+          status === "SUBSCRIBED" &&
+          mountedRef.current &&
+          Date.now() - lastFetchAtRef.current > 2_000
+        ) {
           fetchOrder();
         }
       });
 
+    const handleResumeRecovery = () => {
+      if (!mountedRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      if (Date.now() - lastFetchAtRef.current < 4_000) {
+        return;
+      }
+      fetchOrder();
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleResumeRecovery);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("pageshow", handleResumeRecovery);
+    }
+
     return () => {
-      mounted = false;
+      mountedRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      inFlightFetchRef.current = false;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleResumeRecovery);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pageshow", handleResumeRecovery);
+      }
       supabase.removeChannel(channel);
     };
-  }, [orderId, supabase]);
+  }, [orderId, supabase, fetchOrder]);
 
   // Fire confetti when order becomes ready (dynamically loaded to slim initial bundle)
   const orderStatus = order?.status;
@@ -118,9 +216,24 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
 
   if (isLoading) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] flex flex-col items-center justify-center">
-        <div className="w-12 h-12 rounded-full border-4 border-slate-200 border-t-blue-600 animate-spin mb-4" />
-        <p className="text-slate-500 font-medium">Loading tracking details...</p>
+      <div className="min-h-screen bg-[#F8FAFC] p-5 font-sans">
+        <div className="max-w-lg mx-auto space-y-4 pt-3 animate-pulse">
+          <div className="flex items-center justify-between">
+            <div className="w-10 h-10 rounded-full bg-slate-200" />
+            <div className="w-36 h-6 rounded-lg bg-slate-200" />
+            <div className="w-10 h-10 rounded-full bg-slate-200" />
+          </div>
+          <div className="bg-white rounded-3xl border border-slate-100 p-6 space-y-4 shadow-sm">
+            <div className="w-24 h-24 rounded-full bg-slate-100 mx-auto" />
+            <div className="h-6 w-48 bg-slate-200 rounded-lg mx-auto" />
+            <div className="h-4 w-64 bg-slate-100 rounded-lg mx-auto" />
+          </div>
+          <div className="bg-white rounded-3xl border border-slate-100 p-5 space-y-3 shadow-sm">
+            <div className="h-4 w-32 bg-slate-200 rounded" />
+            <div className="h-12 w-full bg-slate-100 rounded-xl" />
+            <div className="h-12 w-full bg-slate-100 rounded-xl" />
+          </div>
+        </div>
       </div>
     );
   }
@@ -143,8 +256,16 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
           <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
             <button
               type="button"
+              onClick={() => fetchOrder({ showInitialLoader: true })}
+              className="flex-1 min-h-[44px] rounded-2xl bg-[#2A5BE9] hover:bg-blue-700 text-white font-bold text-sm flex items-center justify-center gap-1.5"
+            >
+              <RefreshCw className="w-4 h-4" />
+              Retry
+            </button>
+            <button
+              type="button"
               onClick={() => router.replace("/customer/orders")}
-              className="flex-1 min-h-[44px] rounded-2xl bg-[#2A5BE9] hover:bg-blue-700 text-white font-bold text-sm"
+              className="flex-1 min-h-[44px] rounded-2xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-bold text-sm"
             >
               My Orders
             </button>
@@ -185,25 +306,18 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
   };
 
   const handleRefresh = async () => {
-    setIsRefreshing(true);
-    try {
-      const res = await fetch(`/api/orders/${orderId}`);
-      if (res.ok) {
-        const data = await res.json();
-        if (data.order) setOrder(data.order);
-      }
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setIsRefreshing(false);
-    }
+    await fetchOrder({ isManualRefresh: true });
   };
 
-  const shortOrderId = getDisplayOrderNumber({
+  const simpleLabel = formatSimpleOrderLabel({
     id: String(order.id || orderId),
     daily_order_number: order.daily_order_number,
     order_number: order.order_number || order.orderNumber,
+    status: order.status,
   });
+  const displayOrderTag = simpleLabel.isSequential
+    ? `Order ${simpleLabel.label}`
+    : `${simpleLabel.label} Order`;
   const isPaidOrder =
     Boolean(order.paid_at || order.razorpay_payment_id) ||
     ["accepted", "printing", "ready", "completed"].includes(order.status);
@@ -340,7 +454,7 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
               </div>
               <div>
                 <h2 className="text-[22px] font-bold leading-tight">Your order is ready!</h2>
-                <p className="text-white/90 text-[15px] font-medium mt-0.5">Order #{shortOrderId}</p>
+                <p className="text-white/90 text-[15px] font-medium mt-0.5">{displayOrderTag}</p>
               </div>
             </div>
           </motion.div>
@@ -364,10 +478,10 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
 
             <div className="w-full rounded-3xl bg-[#E9F0FF]/70 border-2 border-[#2A5BE9]/25 py-6 px-4 mb-5">
               <span className="block text-xs font-extrabold uppercase tracking-[0.2em] text-[#2A5BE9]">
-                ORDER NUMBER
+                {simpleLabel.isSequential ? "ORDER NUMBER" : "ORDER STATUS"}
               </span>
               <span className="block text-6xl font-black text-slate-900 tracking-tight mt-1 leading-none">
-                {shortOrderId}
+                {simpleLabel.label}
               </span>
               <p className="text-xs text-slate-600 font-medium mt-3">
                 Show this order number or your receipt at the {order.shop?.name || "shop"} counter to collect your printout.
@@ -514,10 +628,16 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
           <div className="flex items-start justify-between gap-3 mb-6">
             <div>
               <span className="block text-[11px] font-extrabold uppercase tracking-wider text-[#2A5BE9]">
-                Order Number
+                {simpleLabel.isSequential ? "Order Number" : "Order Status"}
               </span>
-              <h2 className="text-3xl font-black text-slate-900 tracking-tight">#{shortOrderId}</h2>
-              <p className="text-slate-500 text-sm font-medium mt-1">Placed today at {formattedTime}</p>
+              <h2 className="text-3xl font-black text-slate-900 tracking-tight">
+                {simpleLabel.isSequential ? simpleLabel.label : `${simpleLabel.label} Order`}
+              </h2>
+              <p className="text-slate-500 text-sm font-medium mt-1">
+                {simpleLabel.isUnpaid
+                  ? "Your #01, #02... counter number is assigned right after payment confirms."
+                  : `Placed today at ${formattedTime}`}
+              </p>
             </div>
             <div className="flex flex-col items-end gap-1.5">
               <motion.div
@@ -573,7 +693,7 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
                   {[
                     { key: "accepted", title: "Order Received", desc: "Confirmed by shop", done: stepReceived, active: order.status === "accepted" || order.status === "pending_payment" },
                     { key: "printing", title: "Printing", desc: order.status === "printing" ? "Currently printing" : stepReady ? "Print done" : "In queue", done: stepPrinting, active: order.status === "printing" },
-                    { key: "ready", title: "Ready for Counter", desc: stepReady ? `Show Order #${shortOrderId}` : "Pending finish", done: stepReady, active: order.status === "ready" },
+                    { key: "ready", title: "Ready for Counter", desc: stepReady ? (simpleLabel.isSequential ? `Show Order ${simpleLabel.label}` : "Show Receipt at Counter") : "Pending finish", done: stepReady, active: order.status === "ready" },
                     { key: "completed", title: "Collected", desc: stepCompleted ? "Delivered" : "At counter", done: stepCompleted, active: order.status === "completed" },
                   ].map((stage, idx) => (
                     <div key={stage.key} className="relative flex flex-col items-center text-center">
@@ -892,7 +1012,7 @@ export default function OrderTrackingClient({ orderId }: OrderTrackingClientProp
             <div>
               <h3 className="text-lg font-bold text-slate-900">Report an Issue</h3>
               <p className="text-xs text-slate-500 mt-1">
-                Describe what went wrong with Order #{shortOrderId}. The shop will review your report for resolution or refund.
+                Describe what went wrong with {displayOrderTag}. The shop will review your report for resolution or refund.
               </p>
             </div>
             <textarea

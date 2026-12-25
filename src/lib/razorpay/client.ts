@@ -17,6 +17,70 @@ export class ShopPaymentNotActiveError extends Error {
   }
 }
 
+export class RazorpayTimeoutError extends Error {
+  readonly operation: string;
+  readonly timeoutMs: number;
+  readonly code = "ETIMEDOUT";
+  readonly isTimeout = true;
+
+  constructor(operation: string, timeoutMs: number) {
+    super(`Razorpay request timed out during ${operation} after ${timeoutMs}ms`);
+    this.name = "RazorpayTimeoutError";
+    this.operation = operation;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+/**
+ * Returns true if an error represents a bounded timeout or transport timeout
+ * where the remote Razorpay outcome may still be uncertain.
+ */
+export function isRazorpayTimeoutError(error: unknown): boolean {
+  if (error instanceof RazorpayTimeoutError) return true;
+  if (!error || typeof error !== "object") return false;
+  const err = error as { name?: string; code?: string; message?: string; isTimeout?: boolean };
+  if (err.isTimeout === true) return true;
+  const code = typeof err.code === "string" ? err.code.toUpperCase() : "";
+  if (
+    code === "ETIMEDOUT" ||
+    code === "ESOCKETTIMEDOUT" ||
+    code === "ECONNABORTED" ||
+    code === "UND_ERR_CONNECT_TIMEOUT" ||
+    code === "UND_ERR_HEADERS_TIMEOUT"
+  ) {
+    return true;
+  }
+  if (err.name === "AbortError" || err.name === "TimeoutError") return true;
+  const msg = typeof err.message === "string" ? err.message.toLowerCase() : "";
+  return msg.includes("timed out") || msg.includes("timeout");
+}
+
+/**
+ * Bounds any Razorpay SDK request so serverless routes never hang until Vercel
+ * platform timeout; rejects with RazorpayTimeoutError on expiry.
+ */
+export async function withRazorpayTimeout<T>(
+  promise: Promise<T>,
+  operation: string,
+  timeoutMs = 8000
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new RazorpayTimeoutError(operation, timeoutMs));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export interface ShopPaymentCredentials {
   keyId: string;
   keySecret: string;

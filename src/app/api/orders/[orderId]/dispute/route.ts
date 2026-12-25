@@ -12,6 +12,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser } from "@/lib/auth/get-authenticated-user";
+import { formatSimpleOrderLabel } from "@/lib/orders/order-number";
 import { notifyShopTeam } from "@/lib/notifications/create";
 
 const bodySchema = z.object({
@@ -41,7 +42,7 @@ export async function POST(req: NextRequest, props: { params: Promise<{ orderId:
   const supabase = getServiceRoleClient();
   const { data: order, error: fetchError } = await supabase
     .from("orders")
-    .select("id, shop_id, student_id, status")
+    .select("id, shop_id, student_id, status, daily_order_number")
     .eq("id", params.orderId)
     .maybeSingle();
 
@@ -96,11 +97,12 @@ export async function POST(req: NextRequest, props: { params: Promise<{ orderId:
     return NextResponse.json({ error: "Failed to create dispute" }, { status: 500 });
   }
 
+  const orderLabel = formatSimpleOrderLabel(order);
   await notifyShopTeam({
     shopId: order.shop_id,
     orderId: order.id,
     type: "order_cancelled",
-    title: `Dispute opened on order #${order.id.slice(0, 8).toUpperCase()}`,
+    title: `Dispute opened on ${orderLabel.isSequential ? `order ${orderLabel.label}` : "an order"}`,
     body: "A customer raised an issue requiring shop review.",
     requiredPermission: "disputes:view",
     data: {

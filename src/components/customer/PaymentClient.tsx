@@ -1,11 +1,19 @@
 "use client";
 
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
-import { ArrowLeft, Loader2, X, Check, CreditCard, Building, AlertCircle } from "lucide-react";
+import { ArrowLeft, Loader2, X, Check, CreditCard, Building, AlertCircle, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { createClient } from "@/lib/supabase/client";
+import {
+  fetchWithTimeout,
+  getNetworkErrorMessage,
+  isAbortError,
+  OfflineNetworkError,
+  promiseWithTimeout,
+  RequestTimeoutError,
+} from "@/lib/net/fetch-with-timeout";
 import { formatBindingLabel } from "@/lib/validations/payment";
 import {
   buildPrintOptionsPayload,
@@ -17,6 +25,13 @@ import {
   buildReceiptDataFromOrder,
   type ReceiptData,
 } from "@/lib/receipt/generate-receipt-pdf";
+import {
+  clearPaymentRecovery,
+  isUnresolvedPaymentState,
+  loadPaymentRecovery,
+  savePaymentRecovery,
+  type PaymentState,
+} from "@/lib/payments/payment-state-machine";
 
 declare global {
   interface Window {
@@ -63,83 +78,190 @@ export default function PaymentClient() {
   const [priceError, setPriceError] = useState<string | null>(null);
   const [userPrefill, setUserPrefill] = useState<{ name?: string; email?: string; contact?: string }>({});
   const [confirmedReceipt, setConfirmedReceipt] = useState<ReceiptData | null>(null);
+  const [paymentState, setPaymentState] = useState<PaymentState>("initializing");
+  const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
 
   const ACCEPTED_OR_LATER = ["accepted", "printing", "ready", "completed"];
 
-  useEffect(() => {
-    if (!shopId || !documentId) {
-      toast.error("Missing shop or document. Please start from shop selection.");
-      router.replace(shopId ? `/customer/upload?shopId=${shopId}` : "/customer/shops");
-      return;
-    }
+  const initMountedRef = useRef(true);
+  const initAbortRef = useRef<AbortController | null>(null);
+  const initInFlightRef = useRef(false);
+  const reconcileInFlightRef = useRef(false);
+  const lastForegroundReconcileAtRef = useRef(0);
+  const serverAmountRef = useRef<number | null>(serverAmountPaise);
+  serverAmountRef.current = serverAmountPaise;
+  const priceErrorRef = useRef<string | null>(priceError);
+  priceErrorRef.current = priceError;
+  const serverPagesRef = useRef<number>(serverPages);
+  serverPagesRef.current = serverPages;
+  const selectedMethodRef = useRef<string>(selectedMethod);
+  selectedMethodRef.current = selectedMethod;
+  const paymentStateRef = useRef<PaymentState>(paymentState);
+  paymentStateRef.current = paymentState;
+  const activeOrderIdRef = useRef<string | null>(activeOrderId);
+  activeOrderIdRef.current = activeOrderId;
+  const clientRequestIdRef = useRef<string>(clientRequestId);
+  clientRequestIdRef.current = clientRequestId;
 
-    if (typeof window !== "undefined" && window.crypto?.randomUUID) {
-      setClientRequestId(window.crypto.randomUUID());
-    } else {
-      setClientRequestId(Math.random().toString(36).substring(2) + Date.now().toString(36));
+  const formatSafeInitHttpError = useCallback((status: number, serverMessage?: unknown) => {
+    if (status >= 500) {
+      return "Server is temporarily unable to verify your order total. Please retry.";
     }
+    if (
+      typeof serverMessage === "string" &&
+      serverMessage.trim().length > 0 &&
+      !/postgres|sql|rzp_|key_secret|webhook_secret|stack|supabase/i.test(serverMessage)
+    ) {
+      return serverMessage;
+    }
+    if (status === 400 || status === 404) {
+      return "Missing or invalid order details. Please review your order and retry.";
+    }
+    return "Unable to verify order total right now. Please retry.";
+  }, []);
 
-    let active = true;
-    const loadServerPriceAndProfile = async () => {
-      setIsLoadingPrice(true);
-      setPriceError(null);
+  const formatSafeInitException = useCallback((error: unknown) => {
+    if (error instanceof OfflineNetworkError) {
+      return error.message;
+    }
+    if (error instanceof RequestTimeoutError) {
+      return "Order price verification timed out. Please retry.";
+    }
+    const rawMsg = getNetworkErrorMessage(
+      error,
+      "Unable to verify order total right now. Please retry."
+    );
+    if (/postgres|sql|rzp_|key_secret|webhook_secret|stack|supabase/i.test(rawMsg)) {
+      return "Unable to verify order total right now. Please retry.";
+    }
+    return rawMsg;
+  }, []);
+
+  const loadServerPriceAndProfile = useCallback(
+    async ({ force = false }: { force?: boolean } = {}) => {
+      if (!shopId || !documentId) return;
+      if (initInFlightRef.current && !force) return;
+
+      if (force && initAbortRef.current) {
+        initAbortRef.current.abort();
+      }
+
+      const controller = new AbortController();
+      initAbortRef.current = controller;
+      initInFlightRef.current = true;
+
+      if (initMountedRef.current) {
+        if (serverAmountRef.current === null) {
+          setIsLoadingPrice(true);
+        }
+        setPriceError(null);
+      }
+
       try {
         const supabase = createClient();
-        const [priceRes, authRes, profileRes] = await Promise.all([
-          fetch("/api/pricing/calculate", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              shopId,
-              documentId,
-              printOptions: buildPrintOptionsPayload(flow),
-            }),
+
+        // Non-critical user prefill lookups run independently and never stall price verification
+        Promise.allSettled([
+          promiseWithTimeout(
+            supabase.auth.getUser(),
+            6_000,
+            "User session prefill timed out."
+          ),
+          fetchWithTimeout("/api/profile", {
+            cache: "no-store",
+            signal: controller.signal,
+            timeoutMs: 6_000,
+            timeoutMessage: "Profile prefill timed out.",
+          }).then((r) => (r.ok ? r.json().catch(() => ({})) : {})),
+        ])
+          .then(([authSettled, profileSettled]) => {
+            if (!initMountedRef.current || controller.signal.aborted) return;
+
+            const authUser =
+              authSettled.status === "fulfilled" ? authSettled.value?.data?.user : null;
+            const profileData = (
+              profileSettled.status === "fulfilled" ? profileSettled.value : {}
+            ) as { profile?: { full_name?: string | null; phone?: string | null } };
+
+            if (authUser || profileData?.profile) {
+              setUserPrefill((prev) => ({
+                name:
+                  profileData?.profile?.full_name ||
+                  authUser?.user_metadata?.full_name ||
+                  prev.name,
+                email: authUser?.email || prev.email,
+                contact:
+                  profileData?.profile?.phone || authUser?.phone || prev.contact,
+              }));
+            }
+          })
+          .catch(() => {});
+
+        const priceRes = await fetchWithTimeout("/api/pricing/calculate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shopId,
+            documentId,
+            printOptions: buildPrintOptionsPayload(flow),
           }),
-          supabase.auth.getUser(),
-          fetch("/api/profile"),
-        ]);
+          signal: controller.signal,
+          timeoutMs: 10_000,
+          timeoutMessage: "Order price verification timed out. Please retry.",
+        });
 
         const priceData = await priceRes.json().catch(() => ({}));
+        if (!initMountedRef.current || controller.signal.aborted) return;
+
         if (!priceRes.ok) {
-          if (active) setPriceError(priceData.error || "Unable to verify order total");
-        } else if (active) {
+          setPriceError(formatSafeInitHttpError(priceRes.status, priceData?.error));
+        } else if (typeof priceData?.totalAmountPaise !== "number") {
+          setPriceError("Invalid order price received from server. Please retry.");
+        } else {
+          serverAmountRef.current = priceData.totalAmountPaise;
           setServerAmountPaise(priceData.totalAmountPaise);
           if (priceData.pageCount) setServerPages(priceData.pageCount);
+          setPriceError(null);
+          if (
+            paymentStateRef.current === "initializing" ||
+            paymentStateRef.current === "payment_failed"
+          ) {
+            setPaymentState("ready_to_pay");
+          }
         }
-
-        const profileData = profileRes.ok ? await profileRes.json().catch(() => ({})) : {};
-        const authUser = authRes?.data?.user;
-        if (active) {
-          setUserPrefill({
-            name: profileData?.profile?.full_name || authUser?.user_metadata?.full_name || undefined,
-            email: authUser?.email || undefined,
-            contact: profileData?.profile?.phone || authUser?.phone || undefined,
-          });
+      } catch (err) {
+        if (isAbortError(err) || !initMountedRef.current || controller.signal.aborted) {
+          return;
         }
-      } catch {
-        if (active) setPriceError("Failed to verify order price from server.");
+        setPriceError(formatSafeInitException(err));
       } finally {
-        if (active) setIsLoadingPrice(false);
+        if (initAbortRef.current === controller) {
+          initAbortRef.current = null;
+        }
+        initInFlightRef.current = false;
+        if (initMountedRef.current) {
+          setIsLoadingPrice(false);
+        }
       }
-    };
-
-    loadServerPriceAndProfile();
-    return () => {
-      active = false;
-    };
-  }, [shopId, documentId, flow, router]);
+    },
+    [shopId, documentId, flow, formatSafeInitHttpError, formatSafeInitException]
+  );
 
   const pollForConfirmation = async (orderId: string): Promise<boolean> => {
     const maxDurationMs = 30000;
     const intervalMs = 2500;
     const start = Date.now();
 
-    while (Date.now() - start < maxDurationMs) {
+    while (Date.now() - start < maxDurationMs && initMountedRef.current) {
       await new Promise((res) => setTimeout(res, intervalMs));
+      if (!initMountedRef.current) return false;
       try {
-        const res = await fetch(`/api/orders/${orderId}`);
+        const res = await fetchWithTimeout(`/api/orders/${orderId}`, {
+          cache: "no-store",
+          timeoutMs: 6_000,
+        });
         if (res.ok) {
-          const json = await res.json();
+          const json = await res.json().catch(() => ({}));
           if (json.order && ACCEPTED_OR_LATER.includes(json.order.status)) {
             return true;
           }
@@ -160,25 +282,33 @@ export default function PaymentClient() {
     netbanking: "Net Banking (Razorpay)",
   };
 
-  const loadAndShowReceipt = async (
+  const loadAndShowReceipt = useCallback(async (
     orderId: string,
     fallbackDailyOrderNumber?: string | null,
     fallbackPaymentId?: string | null,
     fallbackRazorpayOrderId?: string | null
   ) => {
-    const label = methodLabels[selectedMethod] || "Razorpay (Online)";
+    const label = methodLabels[selectedMethodRef.current] || "Razorpay (Online)";
     try {
-      const res = await fetch(`/api/orders/${orderId}`);
+      const res = await fetchWithTimeout(`/api/orders/${orderId}`, {
+        cache: "no-store",
+        timeoutMs: 8_000,
+      });
       if (res.ok) {
-        const json = await res.json();
+        const json = await res.json().catch(() => ({}));
         if (json.order) {
           const patched = {
             ...json.order,
             daily_order_number:
               json.order.daily_order_number || fallbackDailyOrderNumber || undefined,
           };
-          setConfirmedReceipt(buildReceiptDataFromOrder(patched, label));
-          setConfirmStatus(null);
+          if (initMountedRef.current) {
+            setPaymentState("payment_confirmed");
+            clearPaymentRecovery(shopId, documentId);
+            setConfirmedReceipt(buildReceiptDataFromOrder(patched, label));
+            setConfirmStatus(null);
+            setConfirmError(null);
+          }
           return;
         }
       }
@@ -186,13 +316,17 @@ export default function PaymentClient() {
       // Fallback receipt construction if fetch fails after verified confirmation
     }
 
+    if (!initMountedRef.current) return;
+    setPaymentState("payment_confirmed");
+    clearPaymentRecovery(shopId, documentId);
+    setConfirmError(null);
     setConfirmedReceipt(
       buildReceiptDataFromOrder(
         {
           id: orderId,
           daily_order_number: fallbackDailyOrderNumber || undefined,
           status: "accepted",
-          amount_paise: serverAmountPaise ?? 0,
+          amount_paise: serverAmountRef.current ?? 0,
           paid_at: new Date().toISOString(),
           razorpay_payment_id: fallbackPaymentId || null,
           razorpay_order_id: fallbackRazorpayOrderId || null,
@@ -205,11 +339,11 @@ export default function PaymentClient() {
             ...(binding === "spiral" ? { spiralColor: flow.spiralColor } : {}),
             lamination,
             copies,
-            pages: serverPages,
+            pages: serverPagesRef.current,
           },
           document: {
             original_filename: fileName,
-            page_count: serverPages,
+            page_count: serverPagesRef.current,
           },
           shop: {
             name: "Print Shop",
@@ -219,30 +353,236 @@ export default function PaymentClient() {
       )
     );
     setConfirmStatus(null);
-  };
+  }, [shopId, documentId, colorMode, duplex, paperSize, flow.paperThickness, flow.spiralColor, binding, lamination, copies, fileName]);
 
-  const handleRetryConfirmation = async (orderId: string) => {
-    setConfirmStatus("Re-checking payment confirmation...");
-    try {
-      const recRes = await fetch(`/api/orders/${orderId}/reconcile`, { method: "POST" });
-      if (recRes.ok) {
-        const recData = await recRes.json();
-        if (ACCEPTED_OR_LATER.includes(recData.status)) {
+  const reconcileActiveOrder = useCallback(
+    async (
+      orderId: string,
+      { reason, quiet = false }: { reason: "refresh" | "foreground" | "manual"; quiet?: boolean }
+    ): Promise<boolean> => {
+      if (!orderId || reconcileInFlightRef.current) return false;
+      reconcileInFlightRef.current = true;
+      if (!quiet && initMountedRef.current) {
+        setConfirmStatus("Re-checking payment confirmation...");
+      }
+
+      try {
+        const recRes = await fetchWithTimeout(`/api/orders/${orderId}/reconcile`, {
+          method: "POST",
+          timeoutMs: 10_000,
+          timeoutMessage: "Payment confirmation check timed out.",
+        });
+        const recData = await recRes.json().catch(() => ({}));
+        if (!initMountedRef.current) return false;
+
+        if (recRes.ok && ACCEPTED_OR_LATER.includes(recData.status)) {
           toast.success("Payment confirmed!");
           await loadAndShowReceipt(orderId, recData.dailyOrderNumber);
-          return;
+          return true;
         }
+
+        if (recRes.ok && recData.outcome === "authorized_not_captured") {
+          setPaymentState("confirmation_delayed");
+          setConfirmStatus(null);
+          setConfirmError({
+            orderId,
+            message:
+              recData.detail ||
+              "Payment is authorized and awaiting capture. Please retry confirmation shortly.",
+          });
+          if (clientRequestIdRef.current) {
+            savePaymentRecovery({
+              shopId,
+              documentId,
+              clientRequestId: clientRequestIdRef.current,
+              orderId,
+              razorpayOrderId: null,
+              state: "confirmation_delayed",
+            });
+          }
+          return false;
+        }
+
+        if (recRes.ok && recData.outcome === "not_paid") {
+          if (reason === "refresh") {
+            setPaymentState("ready_to_pay");
+            setConfirmStatus(null);
+            setConfirmError(null);
+            if (clientRequestIdRef.current) {
+              savePaymentRecovery({
+                shopId,
+                documentId,
+                clientRequestId: clientRequestIdRef.current,
+                orderId,
+                razorpayOrderId: null,
+                state: "ready_to_pay",
+              });
+            }
+            setPaymentNotice({
+              type: "cancelled",
+              title: "Payment Incomplete",
+              message: "Previous payment was not completed. Your order is preserved and ready to pay.",
+            });
+          } else if (reason === "manual") {
+            setPaymentState("ready_to_pay");
+            setConfirmStatus(null);
+            setConfirmError(null);
+            if (clientRequestIdRef.current) {
+              savePaymentRecovery({
+                shopId,
+                documentId,
+                clientRequestId: clientRequestIdRef.current,
+                orderId,
+                razorpayOrderId: null,
+                state: "ready_to_pay",
+              });
+            }
+            setPaymentNotice({
+              type: "cancelled",
+              title: "No Payment Captured",
+              message:
+                "Razorpay confirmed no payment was captured yet. You can safely retry payment.",
+            });
+          }
+          return false;
+        }
+
+        if (reason !== "foreground") {
+          setPaymentState("payment_outcome_unknown");
+          setConfirmStatus(null);
+          setConfirmError({
+            orderId,
+            message:
+              "Payment outcome is currently uncertain. Please retry confirmation or check order tracking.",
+          });
+        }
+        return false;
+      } catch {
+        if (initMountedRef.current && reason !== "foreground") {
+          setPaymentState("payment_outcome_unknown");
+          setConfirmStatus(null);
+          setConfirmError({
+            orderId,
+            message:
+              "Could not reach server to confirm payment. Check your connection and retry confirmation.",
+          });
+        }
+        return false;
+      } finally {
+        reconcileInFlightRef.current = false;
       }
-    } catch {
-      // fallback to poll
+    },
+    [shopId, documentId, loadAndShowReceipt]
+  );
+
+  useEffect(() => {
+    if (!shopId || !documentId) {
+      toast.error("Missing shop or document. Please start from shop selection.");
+      router.replace(shopId ? `/customer/upload?shopId=${shopId}` : "/customer/shops");
+      return;
     }
 
+    initMountedRef.current = true;
+
+    const recovered = loadPaymentRecovery(shopId, documentId);
+    if (recovered) {
+      clientRequestIdRef.current = recovered.clientRequestId;
+      setClientRequestId(recovered.clientRequestId);
+      if (recovered.orderId) {
+        activeOrderIdRef.current = recovered.orderId;
+        setActiveOrderId(recovered.orderId);
+      }
+    } else {
+      setClientRequestId((prev) => {
+        if (prev) return prev;
+        const created =
+          typeof window !== "undefined" && window.crypto?.randomUUID
+            ? window.crypto.randomUUID()
+            : Math.random().toString(36).substring(2) + Date.now().toString(36);
+        clientRequestIdRef.current = created;
+        return created;
+      });
+    }
+
+    loadServerPriceAndProfile();
+
+    if (recovered?.orderId && isUnresolvedPaymentState(recovered.state)) {
+      paymentStateRef.current = recovered.state;
+      setPaymentState(recovered.state);
+      void reconcileActiveOrder(recovered.orderId, { reason: "refresh" });
+    }
+
+    const handleRecovery = () => {
+      if (!initMountedRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      if (!initInFlightRef.current && (priceErrorRef.current || serverAmountRef.current === null)) {
+        loadServerPriceAndProfile();
+      }
+      if (
+        activeOrderIdRef.current &&
+        isUnresolvedPaymentState(paymentStateRef.current) &&
+        !reconcileInFlightRef.current &&
+        Date.now() - lastForegroundReconcileAtRef.current >= 2_000
+      ) {
+        lastForegroundReconcileAtRef.current = Date.now();
+        void reconcileActiveOrder(activeOrderIdRef.current, {
+          reason: "foreground",
+          quiet: paymentStateRef.current === "payment_in_progress",
+        });
+      }
+    };
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", handleRecovery);
+      window.addEventListener("pageshow", handleRecovery);
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleRecovery);
+    }
+
+    return () => {
+      initMountedRef.current = false;
+      initAbortRef.current?.abort();
+      initAbortRef.current = null;
+      initInFlightRef.current = false;
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", handleRecovery);
+        window.removeEventListener("pageshow", handleRecovery);
+      }
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleRecovery);
+      }
+    };
+  }, [shopId, documentId, router, loadServerPriceAndProfile, reconcileActiveOrder]);
+
+  const handleRetryConfirmation = async (orderId: string) => {
+    if (!orderId) {
+      // Order creation timed out before returning an orderId; retry safely using preserved clientRequestId
+      paymentStateRef.current = "ready_to_pay";
+      setPaymentState("ready_to_pay");
+      setConfirmError(null);
+      await handlePayment();
+      return;
+    }
+
+    setPaymentState("verifying_payment");
+    const confirmedNow = await reconcileActiveOrder(orderId, { reason: "manual" });
+    if (confirmedNow || !initMountedRef.current) return;
+
     const confirmed = await pollForConfirmation(orderId);
+    if (!initMountedRef.current) return;
     if (confirmed) {
       toast.success("Payment confirmed!");
       await loadAndShowReceipt(orderId);
     } else {
+      setPaymentState("confirmation_delayed");
       setConfirmStatus(null);
+      setConfirmError({
+        orderId,
+        message: "Order not yet confirmed. Please check order tracking or retry confirmation.",
+      });
       toast.error("Order not yet confirmed. Please check order tracking or visit the counter.");
     }
   };
@@ -277,7 +617,13 @@ export default function PaymentClient() {
   const totalAmount = serverAmountPaise !== null ? serverAmountPaise / 100 : 0;
 
   const handlePayment = async () => {
-    if (isProcessing || confirmStatus || isLoadingPrice || serverAmountPaise === null) {
+    if (
+      isProcessing ||
+      confirmStatus ||
+      isLoadingPrice ||
+      serverAmountPaise === null ||
+      isUnresolvedPaymentState(paymentStateRef.current)
+    ) {
       return;
     }
 
@@ -297,6 +643,7 @@ export default function PaymentClient() {
     }
 
     setIsProcessing(true);
+    setPaymentState("payment_in_progress");
     setConfirmError(null);
     setPaymentNotice(null);
 
@@ -306,11 +653,23 @@ export default function PaymentClient() {
         : `${Math.random().toString(36).substring(2)}-${Date.now().toString(36)}`;
 
     let activeRequestId = clientRequestId || makeUuid();
-    if (!clientRequestId) setClientRequestId(activeRequestId);
+    if (!clientRequestId) {
+      clientRequestIdRef.current = activeRequestId;
+      setClientRequestId(activeRequestId);
+    }
+
+    savePaymentRecovery({
+      shopId,
+      documentId,
+      clientRequestId: activeRequestId,
+      orderId: activeOrderIdRef.current,
+      razorpayOrderId: null,
+      state: "payment_in_progress",
+    });
 
     try {
       // 1. Create (or reuse existing eligible) Order on Backend with Idempotency Key
-      let res = await fetch("/api/orders", {
+      let res = await fetchWithTimeout("/api/orders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -319,14 +678,25 @@ export default function PaymentClient() {
           clientRequestId: activeRequestId,
           printOptions: buildPrintOptionsPayload(flow),
         }),
+        timeoutMs: 12_000,
+        timeoutMessage: "Order creation timed out. Please retry safely.",
       });
 
       // If previous attempt reached terminal 'failed', allocate one fresh request ID and retry cleanly;
       // otherwise pending_payment orders reuse the exact same order without duplicate creation.
       if (res.status === 502) {
         activeRequestId = makeUuid();
+        clientRequestIdRef.current = activeRequestId;
         setClientRequestId(activeRequestId);
-        res = await fetch("/api/orders", {
+        savePaymentRecovery({
+          shopId,
+          documentId,
+          clientRequestId: activeRequestId,
+          orderId: null,
+          razorpayOrderId: null,
+          state: "payment_in_progress",
+        });
+        res = await fetchWithTimeout("/api/orders", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -335,13 +705,26 @@ export default function PaymentClient() {
             clientRequestId: activeRequestId,
             printOptions: buildPrintOptionsPayload(flow),
           }),
+          timeoutMs: 12_000,
+          timeoutMessage: "Order creation timed out. Please retry safely.",
         });
       }
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data.error || "Failed to create order");
       }
+
+      activeOrderIdRef.current = data.orderId;
+      setActiveOrderId(data.orderId);
+      savePaymentRecovery({
+        shopId,
+        documentId,
+        clientRequestId: activeRequestId,
+        orderId: data.orderId,
+        razorpayOrderId: data.razorpayOrderId || null,
+        state: "payment_in_progress",
+      });
 
       if (typeof data.amountPaise === "number") {
         setServerAmountPaise(data.amountPaise);
@@ -358,31 +741,37 @@ export default function PaymentClient() {
         theme: { color: "#2563EB" },
         handler: async function (response: any) {
           setIsProcessing(false);
+          setPaymentState("verifying_payment");
           setConfirmStatus("Payment received, confirming...");
           setConfirmError(null);
+
+          savePaymentRecovery({
+            shopId,
+            documentId,
+            clientRequestId: activeRequestId,
+            orderId: data.orderId,
+            razorpayOrderId: data.razorpayOrderId || null,
+            state: "verifying_payment",
+          });
 
           // 3a. Verify Payment
           let isAccepted = false;
           let verifiedDailyNumber: string | null = null;
           try {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 10000);
-
-            const verifyRes = await fetch("/api/payments/verify", {
+            const verifyRes = await fetchWithTimeout("/api/payments/verify", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              signal: controller.signal,
               body: JSON.stringify({
                 orderId: data.orderId,
                 razorpayOrderId: response.razorpay_order_id,
                 razorpayPaymentId: response.razorpay_payment_id,
                 razorpaySignature: response.razorpay_signature,
               }),
+              timeoutMs: 10_000,
             });
-            clearTimeout(timeoutId);
 
             if (verifyRes.ok) {
-              const verifyData = await verifyRes.json();
+              const verifyData = await verifyRes.json().catch(() => ({}));
               if (ACCEPTED_OR_LATER.includes(verifyData.status)) {
                 isAccepted = true;
                 verifiedDailyNumber = verifyData.dailyOrderNumber || null;
@@ -405,11 +794,12 @@ export default function PaymentClient() {
 
           // 3b. If verify failed or timed out, call reconcile
           try {
-            const recRes = await fetch(`/api/orders/${data.orderId}/reconcile`, {
+            const recRes = await fetchWithTimeout(`/api/orders/${data.orderId}/reconcile`, {
               method: "POST",
+              timeoutMs: 10_000,
             });
             if (recRes.ok) {
-              const recData = await recRes.json();
+              const recData = await recRes.json().catch(() => ({}));
               if (ACCEPTED_OR_LATER.includes(recData.status)) {
                 toast.success("Payment Successful!");
                 await loadAndShowReceipt(
@@ -436,7 +826,16 @@ export default function PaymentClient() {
               response.razorpay_order_id
             );
           } else {
+            setPaymentState("confirmation_delayed");
             setConfirmStatus(null);
+            savePaymentRecovery({
+              shopId,
+              documentId,
+              clientRequestId: activeRequestId,
+              orderId: data.orderId,
+              razorpayOrderId: data.razorpayOrderId || null,
+              state: "confirmation_delayed",
+            });
             setConfirmError({
               orderId: data.orderId,
               message: "Payment was processed, but order confirmation timed out. You can check order tracking or retry confirmation below.",
@@ -447,6 +846,17 @@ export default function PaymentClient() {
         modal: {
           ondismiss: function () {
             setIsProcessing(false);
+            if (paymentStateRef.current === "payment_in_progress") {
+              setPaymentState("ready_to_pay");
+              savePaymentRecovery({
+                shopId,
+                documentId,
+                clientRequestId: activeRequestId,
+                orderId: activeOrderIdRef.current,
+                razorpayOrderId: data.razorpayOrderId || null,
+                state: "ready_to_pay",
+              });
+            }
             setPaymentNotice({
               type: "cancelled",
               title: "Payment Cancelled",
@@ -459,6 +869,15 @@ export default function PaymentClient() {
       const paymentObject = new window.Razorpay(options);
       paymentObject.on("payment.failed", function (resp: any) {
         setIsProcessing(false);
+        setPaymentState("payment_failed");
+        savePaymentRecovery({
+          shopId,
+          documentId,
+          clientRequestId: activeRequestId,
+          orderId: activeOrderIdRef.current,
+          razorpayOrderId: data.razorpayOrderId || null,
+          state: "ready_to_pay",
+        });
         setPaymentNotice({
           type: "failed",
           title: "Payment Failed",
@@ -466,8 +885,28 @@ export default function PaymentClient() {
         });
       });
       paymentObject.open();
-    } catch (error: any) {
-      toast.error(error.message || "Something went wrong.");
+    } catch (error: unknown) {
+      if (error instanceof RequestTimeoutError) {
+        setPaymentState("payment_outcome_unknown");
+        savePaymentRecovery({
+          shopId,
+          documentId,
+          clientRequestId: activeRequestId,
+          orderId: activeOrderIdRef.current,
+          razorpayOrderId: null,
+          state: "payment_outcome_unknown",
+        });
+        setConfirmError({
+          orderId: activeOrderIdRef.current || "",
+          message: activeOrderIdRef.current
+            ? "Payment request timed out. Check your payment status or order tracking before retrying."
+            : "Order setup timed out. Retry safely with your existing order reference or check your orders.",
+        });
+        toast.error(error.message);
+      } else {
+        setPaymentState("payment_failed");
+        toast.error(getNetworkErrorMessage(error, "Something went wrong."));
+      }
       setIsProcessing(false);
     }
   };
@@ -594,14 +1033,30 @@ export default function PaymentClient() {
         <div className="bg-[#F8FAFC] border border-slate-200 rounded-3xl p-6 flex flex-col justify-between shadow-sm">
           <p className="text-slate-500 text-sm font-medium mb-1">Total Amount</p>
           {isLoadingPrice ? (
-            <div className="flex items-center gap-2 text-slate-500 py-2">
-              <Loader2 className="w-5 h-5 animate-spin text-blue-600" />
-              <span className="text-sm font-medium">Loading verified total...</span>
+            <div className="space-y-2 py-1 animate-pulse" aria-label="Loading verified order total">
+              <div className="flex items-end justify-between gap-4">
+                <div className="h-10 w-32 bg-slate-200 rounded-xl" />
+                <div className="h-4 w-20 bg-slate-200 rounded" />
+              </div>
+              <div className="flex items-center gap-2 text-slate-400 pt-1">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                <span className="text-xs font-medium">Verifying order total...</span>
+              </div>
             </div>
           ) : priceError ? (
-            <div className="flex items-center gap-2 text-red-600 text-sm font-semibold py-2">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{priceError}</span>
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 py-1">
+              <div className="flex items-start gap-2 text-red-600 text-sm font-semibold">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{priceError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => loadServerPriceAndProfile({ force: true })}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-red-200 text-red-700 hover:bg-red-50 text-xs font-bold shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Retry
+              </button>
             </div>
           ) : (
             <div className="flex items-end justify-between">
@@ -714,20 +1169,32 @@ export default function PaymentClient() {
                 !
               </div>
               <div className="flex-1">
-                <h4 className="font-bold text-amber-900 text-sm">Payment Confirmation Delayed</h4>
+                <h4 className="font-bold text-amber-900 text-sm">
+                  {paymentState === "payment_outcome_unknown"
+                    ? "Payment Status Unconfirmed"
+                    : "Payment Confirmation Delayed"}
+                </h4>
                 <p className="text-xs text-amber-800 mt-1">{confirmError.message}</p>
                 <div className="flex gap-2 mt-3">
                   <button
+                    type="button"
                     onClick={() => handleRetryConfirmation(confirmError.orderId)}
                     className="px-4 py-2 bg-amber-600 text-white rounded-xl text-xs font-bold hover:bg-amber-700 transition"
                   >
-                    Retry Confirmation
+                    {confirmError.orderId ? "Retry Confirmation" : "Check Payment Status"}
                   </button>
                   <button
-                    onClick={() => router.push(`/customer/order/${confirmError.orderId}`)}
+                    type="button"
+                    onClick={() =>
+                      router.push(
+                        confirmError.orderId
+                          ? `/customer/order/${confirmError.orderId}`
+                          : "/customer/orders"
+                      )
+                    }
                     className="px-4 py-2 bg-white border border-amber-300 text-amber-900 rounded-xl text-xs font-bold hover:bg-amber-100 transition"
                   >
-                    Go to Tracking
+                    {confirmError.orderId ? "Go to Order Tracking" : "My Orders"}
                   </button>
                 </div>
               </div>
@@ -736,29 +1203,74 @@ export default function PaymentClient() {
         )}
       </AnimatePresence>
 
-      {/* Floating Pay Button */}
+      {/* Floating Bottom Bar: Hide Pay Button during any unresolved payment state */}
       <div className="fixed bottom-0 left-0 lg:left-[256px] right-0 bg-white/95 backdrop-blur-md border-t border-slate-100 pb-[max(1rem,env(safe-area-inset-bottom))] z-40 p-4 shadow-[0_-10px_40px_rgba(0,0,0,0.05)]">
         <div className="max-w-3xl mx-auto">
-          <motion.button 
-            whileTap={{ scale: 0.98 }}
-            onClick={handlePayment}
-            disabled={isProcessing || !!confirmStatus || isLoadingPrice || serverAmountPaise === null || !!priceError}
-            className="w-full bg-blue-600 text-white font-bold text-lg py-4 rounded-[20px] shadow-xl hover:bg-blue-700 transition-colors flex items-center justify-center gap-2 disabled:opacity-70 disabled:cursor-not-allowed"
-          >
-            {isProcessing || confirmStatus ? (
-              <>
-                <Loader2 className="w-5 h-5 animate-spin" />
-                <span>{confirmStatus || "Processing..."}</span>
-              </>
-            ) : isLoadingPrice ? (
-              <>
-                <Loader2 className="w-5 h-5 animate-spin" />
-                <span>Verifying price...</span>
-              </>
-            ) : (
-              `Pay ₹${totalAmount.toFixed(2)}`
-            )}
-          </motion.button>
+          {isUnresolvedPaymentState(paymentState) ? (
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <button
+                type="button"
+                disabled={Boolean(confirmStatus)}
+                onClick={() =>
+                  handleRetryConfirmation(activeOrderId || confirmError?.orderId || "")
+                }
+                className="flex-1 min-h-[52px] px-5 bg-amber-600 hover:bg-amber-700 disabled:opacity-70 text-white font-bold text-base rounded-[18px] shadow-lg flex items-center justify-center gap-2 transition-colors"
+              >
+                {confirmStatus ? (
+                  <>
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                    <span>{confirmStatus}</span>
+                  </>
+                ) : paymentState === "confirmation_delayed" ? (
+                  "Retry Confirmation"
+                ) : (
+                  "Check Payment Status"
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  router.push(
+                    activeOrderId || confirmError?.orderId
+                      ? `/customer/order/${activeOrderId || confirmError?.orderId}`
+                      : "/customer/orders"
+                  )
+                }
+                className="min-h-[52px] px-5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 font-bold text-sm rounded-[18px] transition-colors"
+              >
+                {activeOrderId || confirmError?.orderId
+                  ? "Go to Order Tracking"
+                  : "My Orders"}
+              </button>
+            </div>
+          ) : (
+            <motion.button 
+              whileTap={{ scale: 0.98 }}
+              onClick={handlePayment}
+              disabled={
+                isProcessing ||
+                !!confirmStatus ||
+                isLoadingPrice ||
+                serverAmountPaise === null ||
+                !!priceError
+              }
+              className="w-full bg-blue-600 text-white font-bold text-lg py-4 rounded-[20px] shadow-xl hover:bg-blue-700 transition-colors flex items-center justify-center gap-2 disabled:opacity-70 disabled:cursor-not-allowed"
+            >
+              {isProcessing || confirmStatus ? (
+                <>
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                  <span>{confirmStatus || "Processing..."}</span>
+                </>
+              ) : isLoadingPrice ? (
+                <>
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                  <span>Verifying price...</span>
+                </>
+              ) : (
+                `Pay ₹${totalAmount.toFixed(2)}`
+              )}
+            </motion.button>
+          )}
         </div>
       </div>
 

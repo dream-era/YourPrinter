@@ -11,7 +11,13 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
-import { getShopRazorpayClient, ShopPaymentNotActiveError } from "@/lib/razorpay/client";
+import { formatSimpleOrderLabel } from "@/lib/orders/order-number";
+import {
+  getShopRazorpayClient,
+  isRazorpayTimeoutError,
+  ShopPaymentNotActiveError,
+  withRazorpayTimeout,
+} from "@/lib/razorpay/client";
 import {
   EncryptionConfigurationError,
   SecretDecryptionError,
@@ -46,11 +52,25 @@ export async function POST(req: NextRequest) {
 
   const supabase = getServiceRoleClient();
 
-  const { data: order, error: orderError } = await supabase
+  let { data: order, error: orderError } = await supabase
     .from("orders")
-    .select("id, shop_id, student_id, status, amount_paise, razorpay_order_id, razorpay_payment_id, document_id")
+    .select(
+      "id, shop_id, student_id, status, amount_paise, razorpay_order_id, razorpay_payment_id, document_id, daily_order_number, daily_order_date"
+    )
     .eq("id", orderId)
     .single();
+
+  if (orderError?.code === "42703") {
+    const fallbackOrder = await supabase
+      .from("orders")
+      .select("id, shop_id, student_id, status, amount_paise, razorpay_order_id, razorpay_payment_id, document_id")
+      .eq("id", orderId)
+      .single();
+    orderError = fallbackOrder.error;
+    order = fallbackOrder.data
+      ? { ...fallbackOrder.data, daily_order_number: null, daily_order_date: null }
+      : null;
+  }
 
   if (orderError || !order) {
     return NextResponse.json({ error: "Order not found" }, { status: 404 });
@@ -108,7 +128,8 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid payment signature" }, { status: 400 });
   }
 
-  // If the order was already confirmed by webhook/previous verify, reject conflicting payment IDs.
+  // If the order was already confirmed by webhook/previous verify, reject conflicting payment IDs
+  // and otherwise return its authoritative state without re-running Razorpay fetch or RPCs.
   if (order.status !== "pending_payment") {
     if (order.razorpay_payment_id && order.razorpay_payment_id !== razorpayPaymentId) {
       return NextResponse.json(
@@ -116,13 +137,12 @@ export async function POST(req: NextRequest) {
         { status: 409 }
       );
     }
-    const result = await markOrderPaid({ orderId: order.id, razorpayPaymentId });
     return NextResponse.json({
-      status: result.status,
+      status: order.status,
       alreadyProcessed: true,
-      dailyOrderNumber: result.dailyOrderNumber ?? null,
-      dailyOrderDate: result.dailyOrderDate ?? null,
-      orderNumber: result.dailyOrderNumber || order.id.slice(0, 8).toUpperCase(),
+      dailyOrderNumber: order.daily_order_number ?? null,
+      dailyOrderDate: order.daily_order_date ?? null,
+      orderNumber: order.daily_order_number || formatSimpleOrderLabel(order).label,
     });
   }
 
@@ -136,14 +156,30 @@ export async function POST(req: NextRequest) {
     order_id?: string | null;
   };
   try {
-    fetchedPayment = (await razorpayClient.payments.fetch(razorpayPaymentId)) as typeof fetchedPayment;
+    fetchedPayment = (await withRazorpayTimeout(
+      razorpayClient.payments.fetch(razorpayPaymentId),
+      "payments.fetch",
+      8000
+    )) as typeof fetchedPayment;
   } catch (err: unknown) {
+    const timedOut = isRazorpayTimeoutError(err);
     console.error(
       "[payments/verify] Razorpay payment fetch failed:",
       err instanceof Error ? err.message : "unknown"
     );
+    if (timedOut) {
+      return NextResponse.json(
+        {
+          error: "Razorpay confirmation timed out. Your payment may still be complete; please retry verification.",
+          retryable: true,
+          uncertain: true,
+          orderId: order.id,
+        },
+        { status: 504 }
+      );
+    }
     return NextResponse.json(
-      { error: "Unable to verify payment status with Razorpay. Please retry shortly." },
+      { error: "Unable to verify payment status with Razorpay. Please retry shortly.", retryable: true },
       { status: 502 }
     );
   }
@@ -187,6 +223,7 @@ export async function POST(req: NextRequest) {
     const result = await markOrderPaid({
       orderId: order.id,
       razorpayPaymentId,
+      commissionBps: credentials.commissionBps,
     });
 
     return NextResponse.json({
@@ -194,7 +231,9 @@ export async function POST(req: NextRequest) {
       alreadyProcessed: !result.changed,
       dailyOrderNumber: result.dailyOrderNumber ?? null,
       dailyOrderDate: result.dailyOrderDate ?? null,
-      orderNumber: result.dailyOrderNumber || order.id.slice(0, 8).toUpperCase(),
+      orderNumber:
+        result.dailyOrderNumber ||
+        formatSimpleOrderLabel({ ...order, status: result.status }).label,
     });
   } catch (err: unknown) {
     console.error("[payments/verify] markOrderPaid failed:", err instanceof Error ? err.message : "unknown");

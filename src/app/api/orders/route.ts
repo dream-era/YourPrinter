@@ -9,7 +9,13 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
-import { getShopRazorpayClient, ShopPaymentNotActiveError } from "@/lib/razorpay/client";
+import {
+  getShopRazorpayClient,
+  isRazorpayTimeoutError,
+  ShopPaymentNotActiveError,
+  withRazorpayTimeout,
+} from "@/lib/razorpay/client";
+import { markOrderPaid } from "@/lib/orders/mark-paid";
 import {
   EncryptionConfigurationError,
   SecretDecryptionError,
@@ -19,8 +25,12 @@ import { createOrderSchema } from "@/lib/validations/payment";
 import { getAuthenticatedUser } from "@/lib/auth/get-authenticated-user"; // see companion file
 
 import { checkRateLimit, getStandardLimiter } from "@/lib/security/rate-limit";
+import { verifySameOrigin } from "@/lib/security/origin";
 
 export async function POST(req: NextRequest) {
+  if (!verifySameOrigin(req)) {
+    return NextResponse.json({ error: "Invalid request origin" }, { status: 403 });
+  }
   const user = await getAuthenticatedUser(req);
   if (!user) {
     return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
@@ -58,14 +68,37 @@ export async function POST(req: NextRequest) {
 
   const supabase = getServiceRoleClient();
 
-  const findExistingByRequestId = async () => {
-    const { data } = await supabase
+  type ExistingOrderSnapshot = {
+    id: string;
+    razorpay_order_id: string | null;
+    amount_paise: number;
+    status: string;
+    daily_order_number?: string | null;
+    daily_order_date?: string | null;
+    created_at?: string | null;
+  };
+
+  const PAID_STATUSES = new Set(["accepted", "printing", "ready", "completed"]);
+
+  const findExistingByRequestId = async (): Promise<ExistingOrderSnapshot | null> => {
+    const res = await supabase
       .from("orders")
-      .select("id, razorpay_order_id, amount_paise, status")
+      .select("id, razorpay_order_id, amount_paise, status, daily_order_number, daily_order_date, created_at")
       .eq("student_id", user.id)
       .eq("client_request_id", clientRequestId!)
       .maybeSingle();
-    return data;
+
+    if (res.error?.code === "42703") {
+      const fallback = await supabase
+        .from("orders")
+        .select("id, razorpay_order_id, amount_paise, status")
+        .eq("student_id", user.id)
+        .eq("client_request_id", clientRequestId!)
+        .maybeSingle();
+      return (fallback.data as ExistingOrderSnapshot | null) ?? null;
+    }
+
+    return (res.data as ExistingOrderSnapshot | null) ?? null;
   };
 
   // Run independent pre-flight reads concurrently instead of 4 serial DB round trips.
@@ -189,48 +222,248 @@ export async function POST(req: NextRequest) {
   }
   const { client: razorpay, credentials } = razorpayResult.value;
 
-  if (clientRequestId) {
-    const existing = existingResult;
-    if (existing) {
-      if (existing.razorpay_order_id) {
-        return NextResponse.json({
-          orderId: existing.id,
-          razorpayOrderId: existing.razorpay_order_id,
-          razorpayKeyId: credentials.keyId,
-          amountPaise: existing.amount_paise,
-          priceBreakdown: price,
-        });
+  const createRazorpayOrderWithRecovery = async (targetOrderId: string) => {
+    try {
+      const created = await withRazorpayTimeout(
+        razorpay.orders.create({
+          amount: price.totalAmountPaise,
+          currency: "INR",
+          receipt: targetOrderId,
+          notes: { printq_order_id: targetOrderId, shop_id: shopId },
+        }),
+        "orders.create",
+        8000
+      );
+
+      const { error: razorpayUpdateError } = await supabase
+        .from("orders")
+        .update({ razorpay_order_id: created.id })
+        .eq("id", targetOrderId)
+        .eq("status", "pending_payment");
+
+      if (razorpayUpdateError) {
+        await supabase
+          .from("orders")
+          .update({ status: "failed" })
+          .eq("id", targetOrderId)
+          .eq("status", "pending_payment");
+        return NextResponse.json({ error: "Failed to persist payment order reference" }, { status: 500 });
       }
-      if (existing.status === "failed") {
+
+      return NextResponse.json({
+        orderId: targetOrderId,
+        razorpayOrderId: created.id,
+        razorpayKeyId: credentials.keyId, // safe to expose — needed by client-side Razorpay checkout widget
+        amountPaise: price.totalAmountPaise,
+        priceBreakdown: price,
+      });
+    } catch (err: any) {
+      if (isRazorpayTimeoutError(err)) {
+        // A timeout is uncertain: Razorpay may still have created the order for this receipt.
+        try {
+          const ordersApi = razorpay.orders as unknown as {
+            all?: (params: { count: number }) => Promise<{ items?: Array<{ id?: string; receipt?: string }> }>;
+            fetchPayments?: (rzpOrderId: string) => Promise<{
+              items?: Array<{ id?: string; status?: string; currency?: string; amount?: number }>;
+            }>;
+          };
+          if (typeof ordersApi?.all === "function") {
+            const recent = await withRazorpayTimeout(ordersApi.all({ count: 10 }), "orders.all", 3000);
+            const recovered = recent?.items?.find((item) => item?.receipt === targetOrderId && item?.id);
+            if (recovered?.id) {
+              await supabase
+                .from("orders")
+                .update({ razorpay_order_id: recovered.id })
+                .eq("id", targetOrderId)
+                .eq("status", "pending_payment");
+
+              if (typeof ordersApi.fetchPayments === "function") {
+                try {
+                  const paymentsRes = await withRazorpayTimeout(
+                    ordersApi.fetchPayments(recovered.id),
+                    "orders.fetchPayments",
+                    3000
+                  );
+                  const captured = paymentsRes?.items?.find(
+                    (p) =>
+                      p?.status === "captured" &&
+                      p?.id &&
+                      (!p.currency || p.currency === "INR") &&
+                      p.amount === price.totalAmountPaise
+                  );
+                  if (captured?.id) {
+                    const paid = await markOrderPaid({
+                      orderId: targetOrderId,
+                      razorpayPaymentId: captured.id,
+                      commissionBps: credentials.commissionBps,
+                    });
+                    return NextResponse.json(
+                      {
+                        error: "This order has already been paid.",
+                        alreadyPaid: true,
+                        orderId: targetOrderId,
+                        status: paid.status,
+                        dailyOrderNumber: paid.dailyOrderNumber ?? null,
+                        dailyOrderDate: paid.dailyOrderDate ?? null,
+                      },
+                      { status: 409 }
+                    );
+                  }
+                } catch {
+                  // Non-fatal: still return recovered razorpayOrderId below.
+                }
+              }
+
+              return NextResponse.json({
+                orderId: targetOrderId,
+                razorpayOrderId: recovered.id,
+                razorpayKeyId: credentials.keyId,
+                amountPaise: price.totalAmountPaise,
+                priceBreakdown: price,
+              });
+            }
+          }
+        } catch {
+          // Recovery lookup also timed out/failed; keep order pending_payment so we never lose it.
+        }
+
         return NextResponse.json(
-          { error: "Previous order attempt failed. Please retry checkout.", orderId: existing.id },
-          { status: 502 }
+          {
+            error: "Payment initialization timed out. Please retry safely without creating a new order.",
+            orderId: targetOrderId,
+            uncertain: true,
+            retryable: true,
+          },
+          { status: 504 }
         );
       }
-      // Sibling request is currently creating the Razorpay order — wait briefly before returning 409.
-      for (let attempt = 0; attempt < 6; attempt++) {
-        await new Promise((r) => setTimeout(r, 150));
-        const polled = await findExistingByRequestId();
-        if (polled?.razorpay_order_id) {
-          return NextResponse.json({
-            orderId: polled.id,
-            razorpayOrderId: polled.razorpay_order_id,
-            razorpayKeyId: credentials.keyId,
-            amountPaise: polled.amount_paise,
-            priceBreakdown: price,
-          });
-        }
-        if (polled?.status === "failed") {
-          return NextResponse.json(
-            { error: "Payment order creation failed. Please retry.", orderId: polled.id },
-            { status: 502 }
-          );
+
+      // Definitive gateway failure (non-timeout): mark only while still pending_payment.
+      await supabase
+        .from("orders")
+        .update({ status: "failed" })
+        .eq("id", targetOrderId)
+        .eq("status", "pending_payment");
+      return NextResponse.json(
+        { error: "Failed to create payment order", details: err?.error?.description },
+        { status: 502 }
+      );
+    }
+  };
+
+  const resolveExistingOrderSnapshot = async (existing: ExistingOrderSnapshot) => {
+    if (PAID_STATUSES.has(existing.status)) {
+      return NextResponse.json(
+        {
+          error: "This order has already been paid.",
+          alreadyPaid: true,
+          orderId: existing.id,
+          status: existing.status,
+          dailyOrderNumber: existing.daily_order_number ?? null,
+          dailyOrderDate: existing.daily_order_date ?? null,
+        },
+        { status: 409 }
+      );
+    }
+
+    if (existing.status === "cancelled") {
+      return NextResponse.json(
+        {
+          error: "This order was cancelled and cannot be paid.",
+          orderId: existing.id,
+          status: existing.status,
+        },
+        { status: 409 }
+      );
+    }
+
+    if (existing.status === "failed") {
+      if (existing.razorpay_order_id) {
+        try {
+          const ordersApi = razorpay.orders as unknown as {
+            fetchPayments?: (rzpOrderId: string) => Promise<{
+              items?: Array<{ id?: string; status?: string; currency?: string; amount?: number }>;
+            }>;
+          };
+          if (typeof ordersApi?.fetchPayments === "function") {
+            const paymentsRes = await withRazorpayTimeout(
+              ordersApi.fetchPayments(existing.razorpay_order_id),
+              "orders.fetchPayments",
+              4000
+            );
+            const captured = paymentsRes?.items?.find(
+              (p) =>
+                p?.status === "captured" &&
+                p?.id &&
+                (!p.currency || p.currency === "INR") &&
+                p.amount === existing.amount_paise
+            );
+            if (captured?.id) {
+              return NextResponse.json(
+                {
+                  error:
+                    "Payment for this order was already captured at Razorpay. Please check order tracking instead of paying again.",
+                  paymentAlreadyCaptured: true,
+                  orderId: existing.id,
+                  status: existing.status,
+                },
+                { status: 409 }
+              );
+            }
+          }
+        } catch {
+          // If Razorpay check fails, still do not issue a new checkout session for the failed request ID.
         }
       }
       return NextResponse.json(
+        { error: "Previous order attempt failed. Please retry checkout.", orderId: existing.id },
+        { status: 502 }
+      );
+    }
+
+    if (existing.razorpay_order_id) {
+      return NextResponse.json({
+        orderId: existing.id,
+        razorpayOrderId: existing.razorpay_order_id,
+        razorpayKeyId: credentials.keyId,
+        amountPaise: existing.amount_paise,
+        priceBreakdown: price,
+      });
+    }
+
+    return null;
+  };
+
+  if (clientRequestId) {
+    const existing = existingResult;
+    if (existing) {
+      const immediate = await resolveExistingOrderSnapshot(existing);
+      if (immediate) return immediate;
+
+      // Sibling request is creating the Razorpay order — wait briefly before returning 409
+      // (or resuming after an earlier >8s timeout left the pending row without a Razorpay order).
+      let latestPending: ExistingOrderSnapshot | null = existing;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        await new Promise((r) => setTimeout(r, 150));
+        const polled = await findExistingByRequestId();
+        if (polled) {
+          latestPending = polled;
+          const resolved = await resolveExistingOrderSnapshot(polled);
+          if (resolved) return resolved;
+        }
+      }
+
+      if (latestPending?.status === "pending_payment" && !latestPending.razorpay_order_id && latestPending.created_at) {
+        const ageMs = Date.now() - Date.parse(latestPending.created_at);
+        if (Number.isFinite(ageMs) && ageMs >= 8000) {
+          return createRazorpayOrderWithRecovery(latestPending.id);
+        }
+      }
+
+      return NextResponse.json(
         {
           error: "Order creation is already in progress. Please wait a moment and retry.",
-          orderId: existing.id,
+          orderId: latestPending?.id ?? existing.id,
           retryable: true,
         },
         { status: 409 }
@@ -275,28 +508,22 @@ export async function POST(req: NextRequest) {
   if (orderInsertError || !order) {
     if (orderInsertError?.code === "23505" && clientRequestId) {
       // Concurrent duplicate submission raced into INSERT; poll briefly for winning request's Razorpay order ID.
+      let latest: ExistingOrderSnapshot | null = null;
       for (let attempt = 0; attempt < 8; attempt++) {
         const existing = await findExistingByRequestId();
-        if (existing?.razorpay_order_id) {
-          return NextResponse.json({
-            orderId: existing.id,
-            razorpayOrderId: existing.razorpay_order_id,
-            razorpayKeyId: credentials.keyId,
-            amountPaise: existing.amount_paise,
-            priceBreakdown: price,
-          });
-        }
-        if (existing?.status === "failed") {
-          return NextResponse.json(
-            { error: "Payment order creation failed. Please retry.", orderId: existing.id },
-            { status: 502 }
-          );
+        if (existing) {
+          latest = existing;
+          const resolved = await resolveExistingOrderSnapshot(existing);
+          if (resolved) return resolved;
         }
         await new Promise((r) => setTimeout(r, 150));
       }
 
-      const latest = await findExistingByRequestId();
+      latest = (await findExistingByRequestId()) ?? latest;
       if (latest) {
+        const resolved = await resolveExistingOrderSnapshot(latest);
+        if (resolved) return resolved;
+
         return NextResponse.json(
           {
             error: "Order creation is already in progress. Please wait a moment and retry.",
@@ -310,42 +537,8 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Failed to create order" }, { status: 500 });
   }
 
-  // Create the Razorpay order on the SHOP'S OWN account.
-  let razorpayOrder;
-  try {
-    razorpayOrder = await razorpay.orders.create({
-      amount: price.totalAmountPaise,
-      currency: "INR",
-      receipt: order.id,
-      notes: { printq_order_id: order.id, shop_id: shopId },
-    });
-  } catch (err: any) {
-    // Roll back to a failed state rather than leaving a dangling pending order.
-    await supabase.from("orders").update({ status: "failed" }).eq("id", order.id);
-    return NextResponse.json(
-      { error: "Failed to create payment order", details: err?.error?.description },
-      { status: 502 }
-    );
-  }
-
-  const { error: razorpayUpdateError } = await supabase
-    .from("orders")
-    .update({ razorpay_order_id: razorpayOrder.id })
-    .eq("id", order.id);
-
-  if (razorpayUpdateError) {
-    await supabase.from("orders").update({ status: "failed" }).eq("id", order.id);
-    return NextResponse.json({ error: "Failed to persist payment order reference" }, { status: 500 });
-  }
-
-  // Commission ledger rows are created in markOrderPaid() only after payment
-  // is confirmed, so abandoned or failed pending_payment orders are never invoiced.
-
-  return NextResponse.json({
-    orderId: order.id,
-    razorpayOrderId: razorpayOrder.id,
-    razorpayKeyId: credentials.keyId, // safe to expose — needed by client-side Razorpay checkout widget
-    amountPaise: price.totalAmountPaise,
-    priceBreakdown: price,
-  });
+  // Create the Razorpay order on the SHOP'S OWN account (and recover on timeout if created upstream).
+  // Commission ledger rows are created in markOrderPaid() only after payment is confirmed,
+  // so abandoned or failed pending_payment orders are never invoiced.
+  return createRazorpayOrderWithRecovery(order.id);
 }

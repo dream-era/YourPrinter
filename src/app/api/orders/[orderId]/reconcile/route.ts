@@ -65,5 +65,16 @@ export async function POST(
   }
 
   const result = await reconcileOrderPayment(order.id);
+  if (result.outcome === "error") {
+    const status =
+      result.errorKind === "timeout"
+        ? 504
+        : result.errorKind === "gateway"
+          ? 502
+          : result.errorKind === "not_found"
+            ? 404
+            : 500;
+    return NextResponse.json({ ...result, error: result.detail }, { status });
+  }
   return NextResponse.json(result);
 }

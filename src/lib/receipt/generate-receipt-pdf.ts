@@ -1,4 +1,4 @@
-import { getDisplayOrderNumber } from "@/lib/orders/order-number";
+import { formatSimpleOrderLabel } from "@/lib/orders/order-number";
 
 export interface ReceiptLineItem {
   label: string;
@@ -175,7 +175,10 @@ export async function buildReceiptPdfBytes(data: ReceiptData): Promise<Uint8Arra
     color: greenText,
   });
 
-  page.drawText(toPdfSafeText(`Order ID: ${data.orderId.slice(0, 8).toUpperCase()}`), {
+  const formattedOrderLabel = data.dailyOrderNumber.startsWith("#") || !/^\d+$/.test(data.dailyOrderNumber)
+    ? data.dailyOrderNumber
+    : `#${data.dailyOrderNumber}`;
+  page.drawText(toPdfSafeText(`Order: ${formattedOrderLabel}`), {
     x: right - 145,
     y: y - 72,
     size: 8.5,
@@ -406,11 +409,15 @@ export function buildReceiptDataFromOrder(
 
   return {
     orderId: String(order?.id || ""),
-    dailyOrderNumber: getDisplayOrderNumber({
-      id: String(order?.id || "ORDER"),
-      daily_order_number: order?.daily_order_number,
-      order_number: order?.order_number,
-    }),
+    dailyOrderNumber: (() => {
+      const lbl = formatSimpleOrderLabel({
+        id: String(order?.id || ""),
+        daily_order_number: order?.daily_order_number,
+        order_number: order?.order_number,
+        status: order?.status,
+      });
+      return lbl.isSequential ? lbl.label.replace(/^#/, "") : lbl.label;
+    })(),
     shopName: order?.shop?.name || "Print Shop",
     shopContact: order?.shop?.contact_phone || order?.shop?.phone || null,
     shopAddress: order?.shop?.address || null,

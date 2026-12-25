@@ -86,10 +86,12 @@ export default function PaymentReceiptCard({ receipt, onViewOrder }: PaymentRece
               data-testid="receipt-daily-order-number"
               className="text-6xl font-black text-slate-900 tracking-tight mt-1 leading-none"
             >
-              {receipt.dailyOrderNumber}
+              {receipt.dailyOrderNumber.startsWith("#") || !/^\d+$/.test(receipt.dailyOrderNumber)
+                ? receipt.dailyOrderNumber
+                : `#${receipt.dailyOrderNumber}`}
             </p>
             <p className="text-xs font-medium text-slate-500 mt-2">
-              Order Ref: #{receipt.orderId.slice(0, 8).toUpperCase()}
+              {receipt.shopName} &middot; {receipt.statusLabel || receipt.paymentStatus}
             </p>
           </div>
 

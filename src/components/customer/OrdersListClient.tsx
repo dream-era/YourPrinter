@@ -11,10 +11,12 @@ import {
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
+import { formatSimpleOrderLabel } from "@/lib/orders/order-number";
 
 type Order = {
   id: string;
   orderNumber: string;
+  daily_order_number?: string | null;
   totalPages: number;
   colorMode: string;
   copies: number;
@@ -70,12 +72,19 @@ export default function OrdersListClient({
               const updated = [...prev];
               const existing = updated[index];
               const nextStatus = payload.new.status ?? existing.status;
-              const nextDailyNum = payload.new.daily_order_number;
-              const shortNum = nextDailyNum || existing.orderNumber || existing.id.slice(0, 8).toUpperCase();
+              const nextDailyNum = payload.new.daily_order_number ?? existing.daily_order_number;
+              const nextFormatted = formatSimpleOrderLabel({
+                id: existing.id,
+                daily_order_number: nextDailyNum,
+                orderNumber: existing.orderNumber,
+                status: nextStatus,
+              });
+              const shortNum = nextFormatted.label;
 
               updated[index] = {
                 ...existing,
                 status: nextStatus,
+                daily_order_number: nextDailyNum,
                 orderNumber: shortNum,
               };
 
@@ -83,13 +92,13 @@ export default function OrdersListClient({
               const oldStatus = existing.status;
               if (oldStatus !== nextStatus) {
                 if (nextStatus === "printing") {
-                  toast.success(`Order #${shortNum} is now printing!`);
+                  toast.success(`${nextFormatted.isSequential ? `Order ${shortNum}` : "Your order"} is now printing!`);
                 }
                 if (nextStatus === "ready") {
-                  toast.success(`Order #${shortNum} is ready for pickup!`);
+                  toast.success(`${nextFormatted.isSequential ? `Order ${shortNum}` : "Your order"} is ready for pickup!`);
                 }
                 if (nextStatus === "completed") {
-                  toast.success(`Order #${shortNum} completed successfully.`);
+                  toast.success(`${nextFormatted.isSequential ? `Order ${shortNum}` : "Your order"} completed successfully.`);
                 }
                 if (nextStatus === "cancelled") {
                   toast.error(`Order #${shortNum} was cancelled.`);
@@ -343,7 +352,7 @@ export default function OrdersListClient({
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center justify-between mb-1">
                               <h3 className="text-lg font-black text-slate-900 tracking-tight truncate pr-2">
-                                #{order.orderNumber || order.id.slice(0, 8).toUpperCase()}
+                                {formatSimpleOrderLabel(order).label}
                               </h3>
                               <ChevronRight className="w-5 h-5 text-slate-400 group-hover:text-[#2563EB] transition-colors shrink-0" />
                             </div>

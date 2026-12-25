@@ -2,7 +2,7 @@ import React from "react";
 import { redirect } from "next/navigation";
 import OrdersListClient from "@/components/customer/OrdersListClient";
 import { createClient } from "@/lib/supabase/server";
-import { getDisplayOrderNumber } from "@/lib/orders/order-number";
+import { formatSimpleOrderLabel } from "@/lib/orders/order-number";
 
 export const dynamic = 'force-dynamic';
 
@@ -37,7 +37,7 @@ export default async function OrdersPage() {
         ...o,
         shop: shopObj ?? null,
         document: docObj ?? null,
-        orderNumber: getDisplayOrderNumber(o),
+        orderNumber: formatSimpleOrderLabel(o).label,
         createdAt: o.created_at,
         totalPages: docObj?.page_count || 1,
         colorMode: o.print_options?.color || "bw",

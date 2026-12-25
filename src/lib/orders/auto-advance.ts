@@ -14,6 +14,7 @@
 
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { createNotification } from "@/lib/notifications/create";
+import { ensureActivePrintJob } from "@/lib/orders/print-jobs";
 
 export async function maybeAutoAdvanceToPrinting(params: {
   orderId: string;
@@ -33,14 +34,21 @@ export async function maybeAutoAdvanceToPrinting(params: {
 
   const now = new Date().toISOString();
 
-  const { error: updateError } = await supabase
+  const { data: updatedOrder, error: updateError } = await supabase
     .from("orders")
     .update({ status: "printing", printing_started_at: now })
     .eq("id", params.orderId)
-    .eq("status", "accepted"); // guard: only advance if still exactly where we expect
+    .eq("status", "accepted") // guard: only advance if still exactly where we expect
+    .select("id")
+    .maybeSingle();
 
   if (updateError) {
     console.error("Autoprint: failed to advance order to printing:", updateError.message);
+    return;
+  }
+
+  // Zero-row conditional update: another worker/staff already transitioned this order.
+  if (!updatedOrder) {
     return;
   }
 
@@ -52,12 +60,14 @@ export async function maybeAutoAdvanceToPrinting(params: {
     note: "Auto-advanced: shop has 24/7 autoprint enabled",
   });
 
-  await supabase.from("print_jobs").insert({
-    order_id: params.orderId,
-    shop_id: params.shopId,
-    document_id: params.documentId,
-    status: "queued",
+  const jobResult = await ensureActivePrintJob(supabase, {
+    orderId: params.orderId,
+    shopId: params.shopId,
+    documentId: params.documentId,
   });
+  if (jobResult.error) {
+    console.error("Autoprint: failed to queue print job:", jobResult.error);
+  }
 
   await createNotification({
     userId: params.studentId,

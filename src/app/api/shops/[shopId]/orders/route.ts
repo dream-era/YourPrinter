@@ -36,15 +36,23 @@ export async function GET(req: NextRequest, props: { params: Promise<{ shopId: s
       if (filter === "today") {
         const today = new Date();
         today.setHours(0, 0, 0, 0);
-        query = query.gte("created_at", today.toISOString());
+        query = query
+          .gte("created_at", today.toISOString())
+          .not("status", "eq", "pending_payment")
+          .not("status", "eq", "failed");
       } else if (filter === "this_week") {
         const thisWeek = new Date();
         thisWeek.setDate(thisWeek.getDate() - 7);
-        query = query.gte("created_at", thisWeek.toISOString());
+        query = query
+          .gte("created_at", thisWeek.toISOString())
+          .not("status", "eq", "pending_payment")
+          .not("status", "eq", "failed");
       } else if (filter === "urgent") {
         query = query.eq("print_options->>urgent", "true");
       } else if (filter === "paid") {
         query = query.not("status", "eq", "pending_payment").not("status", "eq", "failed");
+      } else if (filter === "pending_payment" || filter === "unpaid") {
+        query = query.in("status", ["pending_payment", "failed"]);
       } else {
         query = query.eq("status", filter);
       }
