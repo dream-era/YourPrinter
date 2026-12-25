@@ -31,15 +31,18 @@ DECLARE
 BEGIN
   SELECT s.locked_until INTO v_prev_locked
   FROM public.shop_staff AS s
-  WHERE s.id = p_staff_id;
+  WHERE s.id = p_staff_id
+  FOR UPDATE;
 
   UPDATE public.shop_staff AS s
   SET
     failed_pin_attempts = CASE
+      WHEN s.locked_until IS NOT NULL AND s.locked_until > NOW() THEN s.failed_pin_attempts
       WHEN s.locked_until IS NOT NULL AND s.locked_until <= NOW() THEN 1
       ELSE s.failed_pin_attempts + 1
     END,
     locked_until = CASE
+      WHEN s.locked_until IS NOT NULL AND s.locked_until > NOW() THEN s.locked_until
       WHEN (
         CASE
           WHEN s.locked_until IS NOT NULL AND s.locked_until <= NOW() THEN 1
@@ -56,7 +59,10 @@ BEGIN
   RETURN QUERY SELECT
     COALESCE(v_new_attempts, 0),
     v_new_locked,
-    (v_new_locked IS NOT NULL AND (v_prev_locked IS NULL OR v_prev_locked <= NOW()));
+    (
+      v_new_locked IS NOT NULL
+      AND (v_prev_locked IS NULL OR v_prev_locked <= NOW())
+    );
 END;
 $$;
 
