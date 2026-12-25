@@ -56,8 +56,15 @@ export function getAppBaseUrl(requestOrigin?: string | null): string {
   const rawEnvUrl = normalizeAppOrigin(process.env.NEXT_PUBLIC_APP_URL);
   const safeEnvUrl = rawEnvUrl && !isSupabaseBackendOrigin(rawEnvUrl) ? rawEnvUrl : null;
 
+  const vercelEnv =
+    typeof window !== "undefined"
+      ? process.env.NEXT_PUBLIC_VERCEL_ENV
+      : process.env.VERCEL_ENV;
+  const isProd = vercelEnv ? vercelEnv === "production" : process.env.NODE_ENV === "production";
+  const isPreview = vercelEnv === "preview";
+
   if (typeof window !== "undefined") {
-    if (process.env.NODE_ENV === "production") {
+    if (isProd) {
       if (safeEnvUrl && isAllowedProductionOrigin(safeEnvUrl)) {
         return safeEnvUrl;
       }
@@ -72,10 +79,12 @@ export function getAppBaseUrl(requestOrigin?: string | null): string {
     if (winOrigin && !isSupabaseBackendOrigin(winOrigin)) {
       return winOrigin;
     }
+    if (isPreview && safeEnvUrl && !isSupabaseBackendOrigin(safeEnvUrl)) {
+      return safeEnvUrl;
+    }
     return safeEnvUrl || "http://localhost:3000";
   }
 
-  const isProd = process.env.NODE_ENV === "production" || process.env.VERCEL_ENV === "production";
   if (isProd) {
     if (safeEnvUrl && isAllowedProductionOrigin(safeEnvUrl)) {
       return safeEnvUrl;
@@ -92,11 +101,14 @@ export function getAppBaseUrl(requestOrigin?: string | null): string {
   }
 
   const reqOrigin = normalizeAppOrigin(requestOrigin);
-  if (reqOrigin && !isSupabaseBackendOrigin(reqOrigin) && !isEphemeralVercelOrigin(reqOrigin)) {
+  if (reqOrigin && !isSupabaseBackendOrigin(reqOrigin) && (isPreview || !isEphemeralVercelOrigin(reqOrigin))) {
     return reqOrigin;
   }
-  if (safeEnvUrl) return safeEnvUrl;
   const vercelPreview = normalizeAppOrigin(process.env.VERCEL_URL);
+  if (isPreview && vercelPreview && !isSupabaseBackendOrigin(vercelPreview)) {
+    return vercelPreview;
+  }
+  if (safeEnvUrl) return safeEnvUrl;
   if (vercelPreview && !isSupabaseBackendOrigin(vercelPreview)) {
     return vercelPreview;
   }

@@ -120,6 +120,20 @@ test("Phase B URL hardening: production, misconfigured Supabase URL, preview URL
     globalThis.window = { location: { origin: "https://your-printer5.vercel.app" } };
     assert.equal(mod.getAppBaseUrl(), "https://your-printer5.vercel.app");
 
+    // 3b. Preview deployment uses its own valid preview URL while still rejecting Supabase domains
+    process.env.VERCEL_ENV = "preview";
+    process.env.NEXT_PUBLIC_VERCEL_ENV = "preview";
+    process.env.VERCEL_URL = "your-printer5-staging-preview.vercel.app";
+    globalThis.window = { location: { origin: "https://your-printer5-staging-preview.vercel.app" } };
+    assert.equal(mod.getAppBaseUrl(), "https://your-printer5-staging-preview.vercel.app");
+    assert.equal(
+      mod.getPasswordResetRedirectUrl("https://your-printer5-staging-preview.vercel.app"),
+      "https://your-printer5-staging-preview.vercel.app/auth/reset-password"
+    );
+    delete globalThis.window;
+    assert.equal(mod.getAppBaseUrl(), "https://your-printer5-staging-preview.vercel.app");
+    delete process.env.NEXT_PUBLIC_VERCEL_ENV;
+
     // 4. Local development preserves localhost and STILL rejects Supabase backend URLs
     delete globalThis.window;
     process.env.NODE_ENV = "development";
@@ -162,6 +176,32 @@ test("Phase B recovery callback: valid PKCE/token_hash, expired/invalid tokens, 
     );
     assert.equal(okRes.status, 307);
     assert.equal(okRes.headers.get("location"), "https://your-printer5.vercel.app/auth/reset-password");
+
+    // 1b. Valid token_hash recovery link also redirects cleanly to /auth/reset-password
+    const validTokenHashCallback = loadTsModule("src/app/auth/callback/route.ts", {
+      "next/headers": { cookies: async () => ({ get: () => undefined }) },
+      "@/lib/supabase/server": {
+        createClient: async () => ({
+          auth: {
+            verifyOtp: async () => ({
+              data: { user: { id: "rec-user-2", email: "user2@example.com" } },
+              error: null,
+            }),
+          },
+        }),
+      },
+    });
+    const tokenOkRes = await validTokenHashCallback.GET(
+      new Request("https://your-printer5.vercel.app/auth/callback?token_hash=valid_tok&type=recovery")
+    );
+    assert.equal(tokenOkRes.status, 307);
+    assert.equal(tokenOkRes.headers.get("location"), "https://your-printer5.vercel.app/auth/reset-password");
+
+    // 1c. Untrusted redirect origins are rejected by sanitizeOAuthNextParam
+    const originMod = loadTsModule("src/lib/security/origin.ts");
+    assert.equal(originMod.sanitizeOAuthNextParam("https://evil.example/reset"), null);
+    assert.equal(originMod.sanitizeOAuthNextParam("//evil.example/reset"), null);
+    assert.equal(originMod.sanitizeOAuthNextParam("/\\evil.example/reset"), null);
 
     // 2. Expired / reused token returns recovery_link_expired on canonical host
     const expiredCallback = loadTsModule("src/app/auth/callback/route.ts", {
@@ -261,6 +301,35 @@ test("Phase B password update actions & UI components: failure handling, success
     });
     assert.equal(failedUpdate.success, undefined);
     assert.match(failedUpdate.error, /different from the old/i);
+
+    // 2b. Successful password update and unauthorized password update
+    const actionsAuth = loadTsModule("src/features/auth/actions.ts", {
+      "next/navigation": { redirect: () => {} },
+      "next/cache": { revalidatePath: () => {} },
+      "next/headers": { headers: async () => new Headers() },
+      "@/lib/supabase/server": {
+        createClient: async () => ({
+          auth: {
+            updateUser: async ({ password }) =>
+              password === "TriggerUnauth123!"
+                ? { error: { message: "Auth session missing!" } }
+                : { data: { user: { id: "u-1" } }, error: null },
+          },
+        }),
+      },
+    });
+    const okUpdate = await actionsAuth.resetPasswordAction({
+      password: "BrandNewStrongPassword123!",
+      confirmPassword: "BrandNewStrongPassword123!",
+    });
+    assert.equal(okUpdate.success, true);
+
+    const unauthUpdate = await actionsAuth.resetPasswordAction({
+      password: "TriggerUnauth123!",
+      confirmPassword: "TriggerUnauth123!",
+    });
+    assert.equal(unauthUpdate.success, undefined);
+    assert.match(unauthUpdate.error, /session/i);
 
     // 3. ForgotPasswordForm & ResetPasswordForm enforce bounded async waits, Retry Verification, and no token logging
     const forgotUi = fs.readFileSync(path.join(ROOT, "src/components/auth/ForgotPasswordForm.tsx"), "utf8");
