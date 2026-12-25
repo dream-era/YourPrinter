@@ -13,18 +13,24 @@ import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { requireShopOwner } from "@/lib/auth/require-shop-owner";
 import { hashPin } from "@/lib/security/pin";
 import { invalidateShopMembershipCache } from "@/lib/auth/membership-cache";
+import { recordAuditLog } from "@/lib/security/audit-log";
+import { verifySameOrigin } from "@/lib/security/origin";
 
 const updateStaffSchema = z.object({
   role: z.enum(["manager", "printer_operator", "cashier"]).optional(),
   active: z.boolean().optional(),
   newPin: z.string().regex(/^\d{4,6}$/, "PIN must be 4-6 digits").optional(),
   displayName: z.string().min(1).max(120).optional(),
+  unlock: z.boolean().optional(),
 });
 
 export async function PATCH(
   req: NextRequest,
   props: { params: Promise<{ shopId: string; staffId: string }> }
 ) {
+  if (!verifySameOrigin(req)) {
+    return NextResponse.json({ error: "Invalid request origin" }, { status: 403 });
+  }
   const params = await props.params;
   const authResult = await requireShopOwner(req, params.shopId);
   if (!authResult.ok) {
@@ -44,7 +50,15 @@ export async function PATCH(
   if (parsed.data.role) update.role = parsed.data.role;
   if (parsed.data.active !== undefined) update.active = parsed.data.active;
   if (parsed.data.displayName) update.display_name = parsed.data.displayName;
-  if (parsed.data.newPin) update.pin_hash = await hashPin(parsed.data.newPin);
+  if (parsed.data.newPin) {
+    update.pin_hash = await hashPin(parsed.data.newPin);
+    update.failed_pin_attempts = 0;
+    update.locked_until = null;
+  }
+  if (parsed.data.unlock) {
+    update.failed_pin_attempts = 0;
+    update.locked_until = null;
+  }
 
   if (Object.keys(update).length === 0) {
     return NextResponse.json({ error: "No fields to update" }, { status: 400 });
@@ -68,6 +82,18 @@ export async function PATCH(
     staffId: staffRow.id,
   });
 
+  await recordAuditLog({
+    eventType: parsed.data.unlock ? "staff.pin_unlocked" : "staff.updated",
+    actorId: authResult.userId,
+    shopId: params.shopId,
+    targetId: staffRow.id,
+    metadata: {
+      unlocked: Boolean(parsed.data.unlock),
+      role: parsed.data.role ?? null,
+      active: parsed.data.active ?? null,
+    },
+  });
+
   // Keep the display name in profiles consistent if it changed here.
   if (parsed.data.displayName && staffRow.user_id) {
     await supabase
@@ -84,6 +110,9 @@ export async function DELETE(
   req: NextRequest,
   props: { params: Promise<{ shopId: string; staffId: string }> }
 ) {
+  if (!verifySameOrigin(req)) {
+    return NextResponse.json({ error: "Invalid request origin" }, { status: 403 });
+  }
   const params = await props.params;
   const authResult = await requireShopOwner(req, params.shopId);
   if (!authResult.ok) {
@@ -110,6 +139,16 @@ export async function DELETE(
   await invalidateShopMembershipCache(params.shopId, {
     userId: staffRow.user_id,
     staffId: staffRow.id,
+  });
+
+  await recordAuditLog({
+    eventType: "staff.updated",
+    actorId: authResult.userId,
+    shopId: params.shopId,
+    targetId: staffRow.id,
+    metadata: {
+      deactivated: true,
+    },
   });
 
   return NextResponse.json({ success: true });

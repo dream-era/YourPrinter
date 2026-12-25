@@ -22,7 +22,8 @@ import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { getShopPaymentCredentials } from "@/lib/razorpay/client";
 import { verifyHmacSignature } from "@/lib/security/encryption";
 import { markOrderPaid } from "@/lib/orders/mark-paid";
-import { checkRateLimit, getStrictLimiter } from "@/lib/security/rate-limit";
+import { executeAtomicRefund } from "@/lib/razorpay/refund";
+import { recordAuditLog } from "@/lib/security/audit-log";
 
 const uuidSchema = z.string().uuid();
 
@@ -260,7 +261,7 @@ async function processShopWebhookEvent(
       const { data: order, error: orderLookupError } = await supabase
         .from("orders")
         .select(
-          "id, shop_id, status, amount_paise, razorpay_order_id, razorpay_payment_id, document_id, student_id"
+          "id, shop_id, status, amount_paise, razorpay_order_id, razorpay_payment_id, document_id, student_id, refund_status"
         )
         .eq("razorpay_order_id", razorpayOrderId)
         .eq("shop_id", shopId)
@@ -283,18 +284,51 @@ async function processShopWebhookEvent(
         return;
       }
 
-      if (
+      const amountAndOrderMatch =
         order.shop_id === shopId &&
         order.razorpay_order_id === razorpayOrderId &&
         typeof payment.amount === "number" &&
         order.amount_paise > 0 &&
-        payment.amount === order.amount_paise
-      ) {
-        await markOrderPaid({
-          orderId: order.id,
-          razorpayPaymentId: payment.id,
-        });
+        payment.amount === order.amount_paise;
+
+      if (!amountAndOrderMatch) {
+        return;
       }
+
+      if (order.status === "cancelled" || order.status === "failed") {
+        if (order.refund_status !== "processed" && order.refund_status !== "processing") {
+          await supabase
+            .from("orders")
+            .update({ razorpay_payment_id: payment.id })
+            .eq("id", order.id)
+            .is("razorpay_payment_id", null);
+
+          const refundRes = await executeAtomicRefund({
+            orderId: order.id,
+            shopId,
+            initiatedBy: "system:webhook_auto_refund",
+            reason: `Auto-refund: payment captured for ${order.status} order`,
+          });
+
+          await recordAuditLog({
+            eventType: "payment.auto_refund",
+            shopId,
+            targetId: order.id,
+            metadata: {
+              previousStatus: order.status,
+              razorpayPaymentId: payment.id,
+              refundId: refundRes.razorpayRefundId,
+              amountPaise: refundRes.amountRefundedPaise,
+            },
+          });
+        }
+        return;
+      }
+
+      await markOrderPaid({
+        orderId: order.id,
+        razorpayPaymentId: payment.id,
+      });
       return;
     }
 
@@ -330,12 +364,6 @@ export async function POST(req: NextRequest, props: { params: Promise<{ shopId: 
 
   if (!uuidSchema.safeParse(shopId).success) {
     return NextResponse.json({ error: "Invalid shop identifier" }, { status: 400 });
-  }
-
-  const ip = req.headers.get("x-forwarded-for") || "unknown";
-  const { allowed } = await checkRateLimit(getStrictLimiter(), `webhook:${shopId}:${ip}`);
-  if (!allowed) {
-    return NextResponse.json({ error: "Too many webhook requests" }, { status: 429 });
   }
 
   const rawBody = await req.text();

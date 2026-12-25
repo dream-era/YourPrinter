@@ -7,19 +7,45 @@ import { buildAvatarObjectKey, normalizeAvatarMimeType } from "@/lib/storage/ava
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function GET(req: NextRequest) {
-  const { searchParams } = new URL(req.url);
-  let targetUserId = searchParams.get("uid")?.trim() || "";
-
-  if (!targetUserId) {
-    const user = await getAuthenticatedUser(req);
-    if (!user) {
-      return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
-    }
-    targetUserId = user.id;
+  const user = await getAuthenticatedUser(req);
+  if (!user) {
+    return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
   }
+
+  const { searchParams } = new URL(req.url);
+  const requestedUid = searchParams.get("uid")?.trim() || "";
+  const targetUserId = requestedUid || user.id;
 
   if (!UUID_REGEX.test(targetUserId)) {
     return NextResponse.json({ error: "Invalid profile identifier" }, { status: 400 });
+  }
+
+  if (targetUserId !== user.id) {
+    // Allow shop owners/active staff to view avatars only for customers with an order at their shop
+    const admin = getServiceRoleClient();
+    const [{ data: ownedShops }, { data: staffRows }] = await Promise.all([
+      admin.from("shops").select("id").eq("owner_id", user.id),
+      admin.from("shop_staff").select("shop_id").eq("user_id", user.id).eq("active", true),
+    ]);
+    const shopIds = Array.from(
+      new Set([
+        ...(ownedShops || []).map((s: { id: string }) => s.id),
+        ...(staffRows || []).map((s: { shop_id: string }) => s.shop_id),
+      ])
+    );
+    if (shopIds.length === 0) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+    const { data: sharedOrder } = await admin
+      .from("orders")
+      .select("id")
+      .in("shop_id", shopIds)
+      .eq("student_id", targetUserId)
+      .limit(1)
+      .maybeSingle();
+    if (!sharedOrder) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
   }
 
   try {
@@ -38,7 +64,7 @@ export async function GET(req: NextRequest) {
       status: 200,
       headers: {
         "Content-Type": mime,
-        "Cache-Control": "public, max-age=300, stale-while-revalidate=600",
+        "Cache-Control": "private, max-age=300",
         "X-Content-Type-Options": "nosniff",
       },
     });

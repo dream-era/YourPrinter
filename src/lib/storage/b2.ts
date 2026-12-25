@@ -20,6 +20,7 @@ import {
   GetObjectCommand,
   HeadObjectCommand,
   DeleteObjectCommand,
+  ListObjectVersionsCommand,
   type HeadObjectCommandOutput,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
@@ -248,12 +249,72 @@ export async function getSignedUploadUrl(
  */
 export async function getSignedDownloadUrl(
   key: string,
-  expiresIn = DOWNLOAD_URL_EXPIRY_SECONDS
+  expiresIn = DOWNLOAD_URL_EXPIRY_SECONDS,
+  options?: { disposition?: "attachment" | "inline"; filename?: string }
 ): Promise<string> {
   const { client, bucket } = getS3Client();
-  const { GetObjectCommand } = await import("@aws-sdk/client-s3");
-  const command = new GetObjectCommand({ Bucket: bucket, Key: key });
-  return getSignedUrl(client, command, { expiresIn });
+  const safeExpiresIn = Math.min(Math.max(1, expiresIn), DOWNLOAD_URL_EXPIRY_SECONDS);
+  const safeFilename = options?.filename ? sanitizeFilename(options.filename) : undefined;
+  const responseContentDisposition =
+    options?.disposition === "attachment"
+      ? safeFilename
+        ? `attachment; filename="${safeFilename}"`
+        : "attachment"
+      : undefined;
+
+  const command = new GetObjectCommand({
+    Bucket: bucket,
+    Key: key,
+    ...(responseContentDisposition ? { ResponseContentDisposition: responseContentDisposition } : {}),
+  });
+  return getSignedUrl(client, command, { expiresIn: safeExpiresIn });
+}
+
+/**
+ * Deletes every object version and delete marker for a versioned B2 key.
+ */
+export async function deleteAllObjectVersions(key: string): Promise<number> {
+  const { client, bucket } = getS3Client();
+  let deletedCount = 0;
+  let keyMarker: string | undefined;
+  let versionIdMarker: string | undefined;
+
+  do {
+    const listed = await client.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        Prefix: key,
+        KeyMarker: keyMarker,
+        VersionIdMarker: versionIdMarker,
+      })
+    );
+
+    const targets = [
+      ...(listed.Versions || []).filter((v) => v.Key === key && v.VersionId),
+      ...(listed.DeleteMarkers || []).filter((m) => m.Key === key && m.VersionId),
+    ];
+
+    for (const target of targets) {
+      await client.send(
+        new DeleteObjectCommand({
+          Bucket: bucket,
+          Key: key,
+          VersionId: target.VersionId,
+        })
+      );
+      deletedCount += 1;
+    }
+
+    if (listed.IsTruncated) {
+      keyMarker = listed.NextKeyMarker;
+      versionIdMarker = listed.NextVersionIdMarker;
+    } else {
+      keyMarker = undefined;
+      versionIdMarker = undefined;
+    }
+  } while (keyMarker);
+
+  return deletedCount;
 }
 
 /**

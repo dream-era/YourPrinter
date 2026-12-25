@@ -38,7 +38,7 @@ export async function GET(
   // ── 2. Fetch document ──────────────────────────────────────────────────────
   const { data: document, error } = await supabase
     .from("documents")
-    .select("id, storage_path, storage_provider, shop_id, status")
+    .select("id, storage_path, storage_provider, shop_id, status, deleted_at")
     .eq("id", params.documentId)
     .single();
 
@@ -51,7 +51,13 @@ export async function GET(
     return NextResponse.json({ error: "Document not found" }, { status: 404 });
   }
 
-  // ── 4. Status check ────────────────────────────────────────────────────────
+  // ── 4. Retention / status check ────────────────────────────────────────────
+  if (document.deleted_at || !document.storage_path) {
+    return NextResponse.json(
+      { error: "Document has expired and been removed under retention policy" },
+      { status: 410 }
+    );
+  }
   if (document.status !== "ready") {
     return NextResponse.json(
       { error: `Document is not ready (status: ${document.status})` },
@@ -65,8 +71,18 @@ export async function GET(
   if (provider === "backblaze") {
     // ── B2 signed download URL ──────────────────────────────────────────────
     try {
-      const url = await b2GetSignedDownloadUrl(document.storage_path, DOWNLOAD_URL_EXPIRY_SECONDS);
-      return NextResponse.json({ url, expiresInSeconds: DOWNLOAD_URL_EXPIRY_SECONDS });
+      const url = await b2GetSignedDownloadUrl(document.storage_path, DOWNLOAD_URL_EXPIRY_SECONDS, {
+        disposition: "attachment",
+      });
+      return NextResponse.json(
+        { url, expiresInSeconds: DOWNLOAD_URL_EXPIRY_SECONDS },
+        {
+          headers: {
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store, max-age=0",
+          },
+        }
+      );
     } catch (err) {
       console.error("[agent/download-url] B2 signed URL generation failed:", err);
       return NextResponse.json(

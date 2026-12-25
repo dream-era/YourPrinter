@@ -25,6 +25,26 @@ export interface PageCountResult {
 
 const WORDS_PER_PAGE_ESTIMATE = 500;
 const MAX_DOCUMENT_PAGES = 10_000;
+const MAX_ZIP_ENTRIES = 2_000;
+const MAX_ZIP_ENTRY_BYTES = 50 * 1024 * 1024;
+const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 100 * 1024 * 1024;
+
+function validateZipEntryLimits(entries: AdmZip.IZipEntry[]): void {
+  if (entries.length > MAX_ZIP_ENTRIES) {
+    throw new Error("Archive contains too many entries.");
+  }
+  let totalUncompressed = 0;
+  for (const entry of entries) {
+    const declaredSize = Number(entry.header?.size || 0);
+    if (!Number.isFinite(declaredSize) || declaredSize < 0 || declaredSize > MAX_ZIP_ENTRY_BYTES) {
+      throw new Error("Archive entry exceeds maximum allowed uncompressed size.");
+    }
+    totalUncompressed += declaredSize;
+    if (totalUncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES) {
+      throw new Error("Archive declared uncompressed size exceeds safety limit.");
+    }
+  }
+}
 
 export async function extractPageCount(
   buffer: Buffer,
@@ -61,6 +81,7 @@ export async function extractPageCount(
   ) {
     const zip = new AdmZip(buffer);
     const entries = zip.getEntries();
+    validateZipEntryLimits(entries);
     const hasPresentationRoot = entries.some((e) => e.entryName === "ppt/presentation.xml");
     const slideEntries = entries.filter((e) => /^ppt\/slides\/slide\d+\.xml$/.test(e.entryName));
     if (!hasPresentationRoot && slideEntries.length === 0) {
@@ -78,7 +99,9 @@ export async function extractPageCount(
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
   ) {
     const zip = new AdmZip(buffer);
-    const hasDocXml = zip.getEntries().some((e) => e.entryName === "word/document.xml");
+    const entries = zip.getEntries();
+    validateZipEntryLimits(entries);
+    const hasDocXml = entries.some((e) => e.entryName === "word/document.xml");
     if (!hasDocXml) {
       throw new Error("Invalid or corrupted DOCX archive.");
     }
