@@ -562,7 +562,8 @@ test("Notification API isolates users/shops, supports PIN staff & markAll, and m
 
     h.setActor({ userId: STUDENT_ID, role: "student", shopId: null, authType: "supabase" });
     const studentNotifs = await (await notificationsRoute.GET(new Request("http://localhost/api/notifications"))).json();
-    assert.equal(studentNotifs.notifications.length, 0);
+    assert.equal(studentNotifs.notifications.filter((n) => n.type === "new_order").length, 0);
+    assert.equal(studentNotifs.notifications.filter((n) => n.type === "order_accepted").length, 1);
 
     // 5. PIN-authenticated staff reads and marks all notifications read
     h.setActor({ userId: STAFF_OP_ID, role: "printer_operator", shopId: SHOP_A_ID, authType: "staff_pin" });

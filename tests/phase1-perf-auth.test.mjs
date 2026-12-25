@@ -205,7 +205,7 @@ test("runAfter: supports nested background tasks outside request context", async
   assert.deepEqual(events, ["outer", "inner"]);
 });
 
-test("Cache-Control headers: public discovery endpoints cache at edge, auth endpoints remain uncached", async () => {
+test("Cache-Control headers: discovery endpoints return public s-maxage=15, stale-while-revalidate=30", async () => {
   const nearbyMod = loadTsModule("src/app/api/shops/nearby/route.ts", {
     "@/lib/supabase/admin": {
       getServiceRoleClient: () => ({
@@ -260,7 +260,7 @@ test("Cache-Control headers: public discovery endpoints cache at edge, auth endp
   assert.equal(nearbyRes.status, 200);
   assert.equal(
     nearbyRes.headers.get("cache-control"),
-    "public, s-maxage=20, stale-while-revalidate=60"
+    "public, s-maxage=15, stale-while-revalidate=30"
   );
 
   const shopMod = loadTsModule(`src/app/api/shops/[shopId]/route.ts`, {
@@ -320,7 +320,7 @@ test("Cache-Control headers: public discovery endpoints cache at edge, auth endp
   assert.equal(shopRes.status, 200);
   assert.equal(
     shopRes.headers.get("cache-control"),
-    "public, s-maxage=20, stale-while-revalidate=60"
+    "public, s-maxage=15, stale-while-revalidate=30"
   );
 
   // Check coordinate rounding utility without full React render
