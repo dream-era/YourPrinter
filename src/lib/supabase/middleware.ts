@@ -44,6 +44,9 @@ export async function updateSession(request: NextRequest) {
   const isAdminRoute = pathname.startsWith("/admin");
   const isAuthEntry = pathname.startsWith("/auth/login") || pathname.startsWith("/auth/signup");
   const needsRoleCheck = isShopRoute || isCustomerRoute || isAdminRoute || isAuthEntry;
+  const hasAuthErrorParam =
+    request.nextUrl.searchParams.has("error") ||
+    request.nextUrl.searchParams.has("reset");
 
   const hasSupabaseSessionCookie = request.cookies
     .getAll()
@@ -54,11 +57,36 @@ export async function updateSession(request: NextRequest) {
     return supabaseResponse;
   }
 
+  const withBoundedTimeout = async <T,>(
+    promise: Promise<T>,
+    timeoutMs: number
+  ): Promise<{ ok: true; value: T } | { ok: false; timedOut: boolean }> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const value = await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("MIDDLEWARE_TIMEOUT")), timeoutMs);
+        }),
+      ]);
+      return { ok: true, value };
+    } catch (err) {
+      return {
+        ok: false,
+        timedOut: err instanceof Error && err.message === "MIDDLEWARE_TIMEOUT",
+      };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+
   let user: {
     id: string;
     app_metadata?: Record<string, unknown>;
   } | null = null;
   let role: VerifiedAppRole | null = null;
+  let sessionCheckFailed = false;
+
   try {
     if (hasSupabaseSessionCookie) {
       const accessToken = extractSupabaseAccessTokenFromCookies(request.cookies.getAll());
@@ -66,15 +94,22 @@ export async function updateSession(request: NextRequest) {
       if (localUser) {
         user = localUser;
       } else {
-        const response = await supabase.auth.getUser();
-        user = response.data.user;
+        const authTimeoutMs = needsRoleCheck ? 4000 : 2000;
+        const authResult = await withBoundedTimeout(supabase.auth.getUser(), authTimeoutMs);
+        if (!authResult.ok) {
+          if (needsRoleCheck) {
+            sessionCheckFailed = true;
+          }
+        } else {
+          user = authResult.value.data?.user ?? null;
+        }
       }
     }
 
     if (user && needsRoleCheck) {
       // Authoritative role lookup via RLS-protected database tables (never trust user_metadata).
-      const [{ data: profile }, { data: ownedShop }, { data: staffMembership }] =
-        await Promise.all([
+      const roleQueries = withBoundedTimeout(
+        Promise.all([
           supabase.from("profiles").select("role").eq("id", user.id).maybeSingle(),
           supabase.from("shops").select("id").eq("owner_id", user.id).limit(1).maybeSingle(),
           supabase
@@ -84,14 +119,30 @@ export async function updateSession(request: NextRequest) {
             .eq("active", true)
             .limit(1)
             .maybeSingle(),
-        ]);
+        ]),
+        3500
+      );
 
-      role = resolveVerifiedRole({
-        profileRole: profile?.role,
-        ownsShop: !!ownedShop,
-        isActiveStaff: !!staffMembership,
-        appMetadataRole: (user.app_metadata?.role as string | undefined) ?? null,
-      });
+      const roleResult = await roleQueries;
+      if (!roleResult.ok) {
+        sessionCheckFailed = true;
+      } else {
+        const [profileRes, ownedShopRes, staffRes] = roleResult.value;
+        const hasRealProfileErr = Boolean(
+          profileRes?.error && profileRes.error.code !== "PGRST116"
+        );
+        if (hasRealProfileErr || ownedShopRes?.error || staffRes?.error) {
+          // Fail closed on protected routes if any role verification query errored.
+          sessionCheckFailed = true;
+        } else {
+          role = resolveVerifiedRole({
+            profileRole: profileRes?.data?.role,
+            ownsShop: !!ownedShopRes?.data,
+            isActiveStaff: !!staffRes?.data,
+            appMetadataRole: (user.app_metadata?.role as string | undefined) ?? null,
+          });
+        }
+      }
     } else if (!user && needsRoleCheck) {
       const staffCookie = request.cookies.get("staff_session")?.value;
       const staffPayload = await verifyStaffTokenEdge(staffCookie);
@@ -100,7 +151,9 @@ export async function updateSession(request: NextRequest) {
       }
     }
   } catch {
-    // Ignore transient network errors in middleware
+    if (needsRoleCheck) {
+      sessionCheckFailed = true;
+    }
   }
 
   const createRedirect = (url: URL) => {
@@ -111,12 +164,19 @@ export async function updateSession(request: NextRequest) {
     return response;
   };
 
-  const redirectTarget = getRouteRedirectPath(pathname, role);
-  if (redirectTarget) {
+  const redirectTarget = getRouteRedirectPath(pathname, role, {
+    hasAuthErrorParam,
+    sessionCheckFailed,
+  });
+  if (redirectTarget && redirectTarget !== pathname) {
     const url = request.nextUrl.clone();
     url.pathname = redirectTarget;
+    url.search = "";
     if (redirectTarget === "/auth/login") {
       url.searchParams.set("redirectTo", pathname);
+      if (sessionCheckFailed) {
+        url.searchParams.set("error", "session_check_timeout");
+      }
     }
     return createRedirect(url);
   }

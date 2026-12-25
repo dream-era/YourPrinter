@@ -1,10 +1,72 @@
 /* eslint-disable no-restricted-globals */
+const STATIC_CACHE = "yourprinter-static-v1";
+const SAFE_STATIC_PREFIXES = ["/_next/static/", "/icons/"];
+const SAFE_STATIC_EXACT = new Set(["/logo.png", "/manifest.webmanifest", "/splash-launch.jpg"]);
+
+function isSafeStaticRequest(request) {
+  if (request.method !== "GET") return false;
+  if (request.headers.has("authorization")) return false;
+
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return false;
+  }
+
+  if (url.origin !== self.location.origin) return false;
+
+  // Never cache API, auth, private pages, or document/payment routes
+  if (
+    url.pathname.startsWith("/api/") ||
+    url.pathname.startsWith("/auth/") ||
+    url.pathname.startsWith("/customer/") ||
+    url.pathname.startsWith("/shop/")
+  ) {
+    return false;
+  }
+
+  if (SAFE_STATIC_EXACT.has(url.pathname)) return true;
+  return SAFE_STATIC_PREFIXES.some((prefix) => url.pathname.startsWith(prefix));
+}
+
 self.addEventListener("install", () => {
   self.skipWaiting();
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    Promise.all([
+      caches.keys().then((keys) =>
+        Promise.all(
+          keys
+            .filter((key) => key !== STATIC_CACHE)
+            .map((key) => caches.delete(key))
+        )
+      ),
+      self.clients.claim(),
+    ])
+  );
+});
+
+self.addEventListener("fetch", (event) => {
+  if (!isSafeStaticRequest(event.request)) {
+    return;
+  }
+
+  event.respondWith(
+    caches.open(STATIC_CACHE).then(async (cache) => {
+      const cached = await cache.match(event.request);
+      if (cached) {
+        return cached;
+      }
+      const networkResponse = await fetch(event.request);
+      if (networkResponse && networkResponse.ok && networkResponse.type === "basic") {
+        cache.put(event.request, networkResponse.clone()).catch(() => {});
+      }
+      return networkResponse;
+    })
+  );
 });
 
 self.addEventListener("push", (event) => {
@@ -32,8 +94,8 @@ self.addEventListener("push", (event) => {
   event.waitUntil(
     self.registration.showNotification(payload.title, {
       body: payload.body,
-      icon: "/logo.png",
-      badge: "/logo.png",
+      icon: "/icons/icon-192.png",
+      badge: "/icons/icon-192.png",
       tag: payload.tag || (payload.orderId ? `new_order_${payload.orderId}` : "yourprinter"),
       renotify: true,
       requireInteraction: payload.type === "new_order",

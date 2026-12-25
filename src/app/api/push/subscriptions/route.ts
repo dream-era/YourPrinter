@@ -12,7 +12,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { resolveNotificationActor } from "@/lib/auth/resolve-notification-actor";
-import { getVapidPublicKey, isWebPushConfigured } from "@/lib/notifications/web-push";
+import {
+  getVapidPublicKey,
+  isWebPushConfigured,
+  validateVapidConfiguration,
+} from "@/lib/notifications/web-push";
 
 const subscribeSchema = z.object({
   endpoint: z
@@ -47,14 +51,21 @@ export async function GET(req: NextRequest) {
     .select("id, endpoint, device_label, last_seen_at")
     .eq("user_id", actor.userId);
 
+  const vapidCheck = validateVapidConfiguration();
+  const safePublicKey = vapidCheck.valid ? getVapidPublicKey() : null;
+
   if (error) {
-    return NextResponse.json({
-      configured: isWebPushConfigured(),
-      publicKey: getVapidPublicKey() || null,
-      count: 0,
-      subscribed: false,
-      devices: [],
-    });
+    return NextResponse.json(
+      {
+        configured: vapidCheck.valid,
+        configurationReason: vapidCheck.reason || null,
+        publicKey: safePublicKey,
+        count: 0,
+        subscribed: false,
+        devices: [],
+      },
+      { headers: { "Cache-Control": "no-store, max-age=0" } }
+    );
   }
 
   const list = subs || [];
@@ -62,17 +73,21 @@ export async function GET(req: NextRequest) {
     ? list.some((s) => s.endpoint === endpointParam)
     : list.length > 0;
 
-  return NextResponse.json({
-    configured: isWebPushConfigured(),
-    publicKey: getVapidPublicKey() || null,
-    count: list.length,
-    subscribed,
-    devices: list.map((s) => ({
-      id: s.id,
-      deviceLabel: s.device_label || "Browser device",
-      lastSeenAt: s.last_seen_at,
-    })),
-  });
+  return NextResponse.json(
+    {
+      configured: vapidCheck.valid,
+      configurationReason: vapidCheck.reason || null,
+      publicKey: safePublicKey,
+      count: list.length,
+      subscribed,
+      devices: list.map((s) => ({
+        id: s.id,
+        deviceLabel: s.device_label || "Browser device",
+        lastSeenAt: s.last_seen_at,
+      })),
+    },
+    { headers: { "Cache-Control": "no-store, max-age=0" } }
+  );
 }
 
 export async function POST(req: NextRequest) {
@@ -81,9 +96,10 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
   }
 
-  if (!isWebPushConfigured()) {
+  const vapidCheck = validateVapidConfiguration();
+  if (!vapidCheck.valid || !isWebPushConfigured()) {
     return NextResponse.json(
-      { error: "Web Push VAPID keys are not configured on the server" },
+      { error: vapidCheck.reason || "Web Push VAPID keys are not configured on the server" },
       { status: 503 }
     );
   }

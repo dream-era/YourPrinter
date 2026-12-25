@@ -46,8 +46,34 @@ function getVapidSubject(): string {
   return "mailto:notifications@yourprinter.app";
 }
 
+export function validateVapidConfiguration(): { valid: boolean; reason?: string } {
+  const publicKey = getVapidPublicKey();
+  const privateKey = getVapidPrivateKey();
+  const subject = getVapidSubject();
+
+  if (!publicKey || !privateKey) {
+    return { valid: false, reason: "NEXT_PUBLIC_VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are not configured." };
+  }
+
+  const pubBuf = Buffer.from(publicKey, "base64url");
+  if (pubBuf.length !== 65 || pubBuf[0] !== 0x04) {
+    return { valid: false, reason: "NEXT_PUBLIC_VAPID_PUBLIC_KEY must be an uncompressed 65-byte P-256 base64url key." };
+  }
+
+  const privBuf = Buffer.from(privateKey, "base64url");
+  if (privBuf.length !== 32) {
+    return { valid: false, reason: "VAPID_PRIVATE_KEY must be a 32-byte base64url P-256 key." };
+  }
+
+  if (!subject.startsWith("mailto:") && !subject.startsWith("https://")) {
+    return { valid: false, reason: "VAPID_SUBJECT must start with mailto: or https://." };
+  }
+
+  return { valid: true };
+}
+
 export function isWebPushConfigured(): boolean {
-  return Boolean(getVapidPublicKey() && getVapidPrivateKey());
+  return validateVapidConfiguration().valid;
 }
 
 /**
@@ -194,18 +220,26 @@ export async function sendWebPushNotification(
       endpoint: subscription.endpoint,
     });
 
-    const res = await fetch(subscription.endpoint, {
-      method: "POST",
-      headers: {
-        Authorization: authorization,
-        TTL: "120",
-        Urgency: "high",
-        "Content-Encoding": "aes128gcm",
-        "Content-Type": "application/octet-stream",
-        "Content-Length": String(body.length),
-      },
-      body: new Uint8Array(body),
-    });
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
+    let res: Response;
+    try {
+      res = await fetch(subscription.endpoint, {
+        method: "POST",
+        headers: {
+          Authorization: authorization,
+          TTL: "120",
+          Urgency: "high",
+          "Content-Encoding": "aes128gcm",
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(body.length),
+        },
+        body: new Uint8Array(body),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
 
     const expired = res.status === 404 || res.status === 410;
     return {

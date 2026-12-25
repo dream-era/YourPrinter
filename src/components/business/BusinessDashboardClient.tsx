@@ -10,7 +10,12 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { createClient } from "@/lib/supabase/client";
-import { getDisplayOrderNumber, normalizeOrderSearchQuery } from "@/lib/orders/order-number";
+import { formatSimpleOrderLabel, normalizeOrderSearchQuery } from "@/lib/orders/order-number";
+import {
+  fetchWithTimeout,
+  getNetworkErrorMessage,
+  isAbortError,
+} from "@/lib/net/fetch-with-timeout";
 
 const OrderDetailsPanel = dynamic(() => import("./OrderDetailsPanel"), {
   ssr: false,
@@ -21,6 +26,8 @@ type PrintOptions = {
   copies: number;
   sides: "single" | "double";
   binding: string;
+  spiralBinding?: boolean;
+  spiralColor?: string;
   lamination?: boolean;
   paperSize?: string;
 };
@@ -86,24 +93,58 @@ export default function BusinessDashboardClient({
   const [historyOrders, setHistoryOrders] = useState<Order[]>([]);
   const [historyTotal, setHistoryTotal] = useState(0);
   const [historyPage, setHistoryPage] = useState(1);
-  const [historyFilter, setHistoryFilter] = useState("all");
+  const [historyFilter, setHistoryFilter] = useState("paid");
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
 
   // Search & Selected Order
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [isUpdating, setIsUpdating] = useState<string | null>(null);
+  const [realtimeConnected, setRealtimeConnected] = useState(false);
+  const [newOrderBannerCount, setNewOrderBannerCount] = useState(0);
 
   const supabase = createClient();
   const selectedOrderRef = useRef<Order | null>(selectedOrder);
   selectedOrderRef.current = selectedOrder;
+  const mountedRef = useRef(true);
+  const hasLoadedOnceRef = useRef(false);
+  const knownAcceptedIdsRef = useRef<Set<string>>(new Set());
+  const notifiedOrderIdsRef = useRef<Set<string>>(new Set());
+  const queueAbortRef = useRef<AbortController | null>(null);
+  const inFlightQueueRef = useRef(false);
+  const historyAbortRef = useRef<AbortController | null>(null);
+  const inFlightHistoryRef = useRef(false);
+  const lastQueueFetchAtRef = useRef(0);
+  const errorRef = useRef<string | null>(error);
+  errorRef.current = error;
 
   // ── Fetch Active Queue ───────────────────────────────────────────────────
   const fetchQueue = useCallback(async (isSilent = false) => {
-    if (!isSilent) setError(null);
+    if (isSilent && inFlightQueueRef.current) return;
+    if (!isSilent && queueAbortRef.current) {
+      queueAbortRef.current.abort();
+    }
+
+    const controller = new AbortController();
+    queueAbortRef.current = controller;
+    inFlightQueueRef.current = true;
+
+    if (!isSilent && mountedRef.current) {
+      setLoading(true);
+      setError(null);
+    }
+
     try {
-      const res = await fetch(`/api/shops/${shopId}/orders/queue`);
-      const data = await res.json();
+      const res = await fetchWithTimeout(`/api/shops/${shopId}/orders/queue`, {
+        cache: "no-store",
+        signal: controller.signal,
+        timeoutMs: 10_000,
+        timeoutMessage: "Live order queue took too long to load. Please retry.",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current || controller.signal.aborted) return;
+
       if (!res.ok) {
         throw new Error(data.error || `Failed to fetch queue (${res.status})`);
       }
@@ -114,7 +155,30 @@ export default function BusinessDashboardClient({
         ready: data.queue?.ready || [],
       };
 
+      lastQueueFetchAtRef.current = Date.now();
       setQueue(q);
+      setError(null);
+
+      // Detect genuinely new accepted orders without duplicate alerts
+      const nextAcceptedIds = new Set(q.accepted.map((o) => o.id));
+      if (hasLoadedOnceRef.current) {
+        const freshOrders = q.accepted.filter(
+          (o) => !knownAcceptedIdsRef.current.has(o.id) && !notifiedOrderIdsRef.current.has(o.id)
+        );
+        if (freshOrders.length > 0) {
+          freshOrders.forEach((o) => notifiedOrderIdsRef.current.add(o.id));
+          setNewOrderBannerCount((prev) => prev + freshOrders.length);
+          const firstLabel = formatSimpleOrderLabel(freshOrders[0]).label;
+          toast.success(
+            freshOrders.length === 1
+              ? `New order ${firstLabel} received!`
+              : `${freshOrders.length} new print orders received!`
+          );
+        }
+      } else {
+        hasLoadedOnceRef.current = true;
+      }
+      knownAcceptedIdsRef.current = nextAcceptedIds;
 
       if (typeof window !== "undefined") {
         window.dispatchEvent(
@@ -128,9 +192,14 @@ export default function BusinessDashboardClient({
       }
 
       if (canViewOverview) {
-        fetch(`/api/shops/${shopId}/analytics/overview`)
+        fetchWithTimeout(`/api/shops/${shopId}/analytics/overview`, {
+          cache: "no-store",
+          signal: controller.signal,
+          timeoutMs: 8_000,
+        })
           .then((r) => (r.ok ? r.json() : null))
           .then((ovData) => {
+            if (!mountedRef.current || controller.signal.aborted) return;
             if (ovData?.overview) {
               setOverview({
                 pending_count: Number(ovData.overview.pending_count || 0),
@@ -153,19 +222,36 @@ export default function BusinessDashboardClient({
           setSelectedOrder(found);
         }
       }
-    } catch (err: any) {
-      console.error(`[BusinessDashboard] Queue fetch error: shopId=${shopId}`, err.message);
+    } catch (err: unknown) {
+      if (isAbortError(err) || !mountedRef.current) return;
+      const msg = getNetworkErrorMessage(err, "Failed to load orders");
+      console.error(`[BusinessDashboard] Queue fetch error: shopId=${shopId}`, msg);
       if (!isSilent) {
-        setError(err.message || "Failed to load orders");
+        setError(msg);
       }
     } finally {
-      if (!isSilent) setLoading(false);
+      if (queueAbortRef.current === controller) {
+        queueAbortRef.current = null;
+      }
+      inFlightQueueRef.current = false;
+      if (!isSilent && mountedRef.current) {
+        setLoading(false);
+      }
     }
   }, [shopId, canViewOverview]);
 
   // ── Fetch History ────────────────────────────────────────────────────────
   const fetchHistory = useCallback(async () => {
-    setHistoryLoading(true);
+    historyAbortRef.current?.abort();
+    const controller = new AbortController();
+    historyAbortRef.current = controller;
+    inFlightHistoryRef.current = true;
+
+    if (mountedRef.current) {
+      setHistoryLoading(true);
+      setHistoryError(null);
+    }
+
     try {
       const params = new URLSearchParams({
         page: historyPage.toString(),
@@ -175,23 +261,41 @@ export default function BusinessDashboardClient({
       if (searchQuery.trim()) {
         params.set("search", searchQuery.trim());
       }
-      const res = await fetch(`/api/shops/${shopId}/orders?${params.toString()}`);
-      const data = await res.json();
+      const res = await fetchWithTimeout(`/api/shops/${shopId}/orders?${params.toString()}`, {
+        cache: "no-store",
+        signal: controller.signal,
+        timeoutMs: 10_000,
+        timeoutMessage: "Order history took too long to load. Please retry.",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current || controller.signal.aborted) return;
+
       if (!res.ok) {
         throw new Error(data.error || `Failed to fetch history (${res.status})`);
       }
       setHistoryOrders(data.orders || []);
       setHistoryTotal(data.total || 0);
-    } catch (err: any) {
-      console.error(`[BusinessDashboard] History fetch error: shopId=${shopId}`, err.message);
-      toast.error(err.message || "Failed to load order history");
+      setHistoryError(null);
+    } catch (err: unknown) {
+      if (isAbortError(err) || !mountedRef.current) return;
+      const msg = getNetworkErrorMessage(err, "Failed to load order history");
+      console.error(`[BusinessDashboard] History fetch error: shopId=${shopId}`, msg);
+      setHistoryError(msg);
+      toast.error(msg);
     } finally {
-      setHistoryLoading(false);
+      if (historyAbortRef.current === controller) {
+        historyAbortRef.current = null;
+      }
+      inFlightHistoryRef.current = false;
+      if (mountedRef.current) {
+        setHistoryLoading(false);
+      }
     }
   }, [shopId, historyPage, historyFilter, searchQuery]);
 
   // ── Realtime & Polling setup ─────────────────────────────────────────────
   useEffect(() => {
+    mountedRef.current = true;
     fetchQueue();
 
     let debounceTimer: NodeJS.Timeout | null = null;
@@ -219,7 +323,10 @@ export default function BusinessDashboardClient({
       )
       .subscribe((status) => {
         realtimeActive = status === "SUBSCRIBED";
-        if (realtimeActive) {
+        if (mountedRef.current) {
+          setRealtimeConnected(realtimeActive);
+        }
+        if (realtimeActive && Date.now() - lastQueueFetchAtRef.current > 2_000) {
           scheduleRefresh();
         }
       });
@@ -234,17 +341,29 @@ export default function BusinessDashboardClient({
       fetchQueue(true);
     }, 10000);
 
-    const onVisibility = () => {
-      if (typeof document !== "undefined" && !document.hidden) {
-        fetchQueue(true);
-      }
+    const onVisibilityOrPageShow = () => {
+      if (!mountedRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (!errorRef.current && Date.now() - lastQueueFetchAtRef.current < 4_000) return;
+      fetchQueue(!errorRef.current);
     };
-    document.addEventListener("visibilitychange", onVisibility);
+    document.addEventListener("visibilitychange", onVisibilityOrPageShow);
+    window.addEventListener("pageshow", onVisibilityOrPageShow);
+    window.addEventListener("online", onVisibilityOrPageShow);
 
     return () => {
+      mountedRef.current = false;
       if (debounceTimer) clearTimeout(debounceTimer);
       clearInterval(intervalId);
-      document.removeEventListener("visibilitychange", onVisibility);
+      queueAbortRef.current?.abort();
+      queueAbortRef.current = null;
+      historyAbortRef.current?.abort();
+      historyAbortRef.current = null;
+      inFlightQueueRef.current = false;
+      inFlightHistoryRef.current = false;
+      document.removeEventListener("visibilitychange", onVisibilityOrPageShow);
+      window.removeEventListener("pageshow", onVisibilityOrPageShow);
+      window.removeEventListener("online", onVisibilityOrPageShow);
       supabase.removeChannel(channel);
     };
   }, [shopId, supabase, fetchQueue]);
@@ -285,14 +404,18 @@ export default function BusinessDashboardClient({
 
   // ── Status Transition (Only updates UI after 2xx; surfaces 409) ─────────
   const updateStatus = async (orderId: string, newStatus: string) => {
+    if (isUpdating === orderId) return;
     setIsUpdating(orderId);
     try {
-      const res = await fetch(`/api/orders/${orderId}/status`, {
+      const res = await fetchWithTimeout(`/api/orders/${orderId}/status`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: newStatus }),
+        timeoutMs: 10_000,
+        timeoutMessage: "Status update timed out. Refreshing queue...",
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current) return;
 
       if (!res.ok) {
         throw new Error(data.error || `Status update failed (${res.status})`);
@@ -311,11 +434,17 @@ export default function BusinessDashboardClient({
       }
 
       await fetchQueue(true);
-    } catch (err: any) {
-      console.error(`[BusinessDashboard] Status transition error: orderId=${orderId} newStatus=${newStatus}`, err.message);
-      toast.error(err.message || "Failed to update status");
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      const msg = getNetworkErrorMessage(err, "Failed to update status");
+      console.error(`[BusinessDashboard] Status transition error: orderId=${orderId} newStatus=${newStatus}`, msg);
+      toast.error(msg);
+      // Reload authoritative queue state so uncertain timeouts do not leave stale UI
+      await fetchQueue(true);
     } finally {
-      setIsUpdating(null);
+      if (mountedRef.current) {
+        setIsUpdating(null);
+      }
     }
   };
 
@@ -368,9 +497,26 @@ export default function BusinessDashboardClient({
   // ── Render Loading State ─────────────────────────────────────────────────
   if (loading) {
     return (
-      <div className="h-full flex flex-col items-center justify-center bg-[#F9FAFB] p-8">
-        <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-blue-600 mb-4"></div>
-        <p className="text-slate-500 font-medium text-sm">Loading shop orders...</p>
+      <div className="h-full bg-[#F8FAFC] p-4 sm:p-6 space-y-6 animate-pulse">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-slate-200">
+          <div className="space-y-2">
+            <div className="h-6 w-40 bg-slate-200 rounded" />
+            <div className="h-4 w-56 bg-slate-100 rounded" />
+          </div>
+          <div className="flex gap-2">
+            <div className="h-10 w-24 bg-slate-200 rounded-xl" />
+            <div className="h-10 w-24 bg-slate-100 rounded-xl" />
+          </div>
+        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+          {[1, 2, 3].map((col) => (
+            <div key={col} className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
+              <div className="h-5 w-28 bg-slate-200 rounded" />
+              <div className="h-28 bg-slate-100 rounded-xl" />
+              <div className="h-28 bg-slate-100 rounded-xl" />
+            </div>
+          ))}
+        </div>
       </div>
     );
   }
@@ -404,7 +550,23 @@ export default function BusinessDashboardClient({
         {/* Top Header */}
         <header className="flex flex-col sm:flex-row sm:items-center justify-between px-4 sm:px-6 py-4 shrink-0 bg-white border-b border-slate-200/80 gap-3">
           <div className="flex flex-wrap items-center justify-between sm:justify-start gap-3">
-            <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">Shop Orders</h1>
+            <div className="flex items-center gap-2">
+              <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">Shop Orders</h1>
+              <span
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                  realtimeConnected
+                    ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                    : "bg-slate-100 text-slate-500 border border-slate-200"
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    realtimeConnected ? "bg-emerald-500 animate-pulse" : "bg-slate-400"
+                  }`}
+                />
+                {realtimeConnected ? "Live" : "Syncing"}
+              </span>
+            </div>
             <div className="flex items-center bg-slate-100 p-1 rounded-xl">
               <button
                 type="button"
@@ -454,6 +616,33 @@ export default function BusinessDashboardClient({
             </button>
           </div>
         </header>
+
+        {newOrderBannerCount > 0 && (
+          <div className="px-4 sm:px-6 pt-3 shrink-0">
+            <div className="bg-[#2A5BE9] text-white rounded-2xl px-4 py-2.5 flex items-center justify-between gap-3 shadow-sm">
+              <button
+                type="button"
+                onClick={() => {
+                  setViewMode("kanban");
+                  setMobileStage("accepted");
+                  setNewOrderBannerCount(0);
+                }}
+                className="text-xs font-bold text-left flex-1"
+              >
+                {newOrderBannerCount === 1
+                  ? "New paid order arrived — tap to view"
+                  : `${newOrderBannerCount} new paid orders arrived — tap to view`}
+              </button>
+              <button
+                type="button"
+                onClick={() => setNewOrderBannerCount(0)}
+                className="px-2.5 py-1 rounded-lg bg-white/20 hover:bg-white/30 text-[11px] font-bold shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Dashboard Summary Cards (Real DB counts + revenue for Owner/Manager) */}
         <section aria-label="Queue summary" className="px-4 sm:px-6 pt-4 shrink-0">
@@ -672,21 +861,26 @@ export default function BusinessDashboardClient({
           <div className="flex-1 flex flex-col min-h-0 p-4 sm:p-6">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
               <div className="flex items-center gap-2 overflow-x-auto pb-1">
-                {["all", "completed", "cancelled"].map((f) => (
+                {[
+                  { id: "paid", label: "Paid Orders" },
+                  { id: "completed", label: "Completed" },
+                  { id: "cancelled", label: "Cancelled" },
+                  { id: "pending_payment", label: "Pending" },
+                ].map((f) => (
                   <button
-                    key={f}
+                    key={f.id}
                     type="button"
                     onClick={() => {
-                      setHistoryFilter(f);
+                      setHistoryFilter(f.id);
                       setHistoryPage(1);
                     }}
-                    className={`min-h-[40px] px-3.5 rounded-xl text-xs font-bold capitalize transition ${
-                      historyFilter === f
+                    className={`min-h-[40px] px-3.5 rounded-xl text-xs font-bold transition ${
+                      historyFilter === f.id
                         ? "bg-slate-900 text-white shadow-sm"
                         : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
                     }`}
                   >
-                    {f}
+                    {f.label}
                   </button>
                 ))}
               </div>
@@ -698,8 +892,23 @@ export default function BusinessDashboardClient({
 
             <div className="flex-1 bg-white rounded-2xl border border-slate-200 overflow-y-auto">
               {historyLoading ? (
-                <div className="h-64 flex items-center justify-center">
-                  <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-slate-900"></div>
+                <div className="p-6 space-y-3 animate-pulse">
+                  {[1, 2, 3, 4].map((row) => (
+                    <div key={row} className="h-12 bg-slate-100 rounded-xl" />
+                  ))}
+                </div>
+              ) : historyError && historyOrders.length === 0 ? (
+                <div className="h-64 flex flex-col items-center justify-center p-6 text-center gap-3">
+                  <AlertCircle className="w-8 h-8 text-red-500" />
+                  <p className="text-sm font-semibold text-red-700">{historyError}</p>
+                  <button
+                    type="button"
+                    onClick={() => fetchHistory()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold hover:bg-slate-800"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Retry
+                  </button>
                 </div>
               ) : historyOrders.length === 0 ? (
                 <div className="h-64 flex flex-col items-center justify-center text-slate-400">
@@ -717,11 +926,11 @@ export default function BusinessDashboardClient({
                         className="p-4 space-y-2 hover:bg-slate-50 cursor-pointer"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono font-bold text-sm text-slate-900">
-                            #{getDisplayOrderNumber(ord)}
+                          <span className="font-bold text-sm text-slate-900">
+                            {formatSimpleOrderLabel(ord).label}
                           </span>
                           <span className="px-2 py-0.5 rounded-full font-bold uppercase text-[10px] bg-slate-100 text-slate-700">
-                            {ord.status}
+                            {ord.status.replace("_", " ")}
                           </span>
                         </div>
                         <div className="flex justify-between text-xs text-slate-600">
@@ -753,8 +962,8 @@ export default function BusinessDashboardClient({
                           onClick={() => setSelectedOrder(ord)}
                           className="hover:bg-slate-50 cursor-pointer transition"
                         >
-                          <td className="py-3 px-4 font-mono font-bold text-slate-800">
-                            #{getDisplayOrderNumber(ord)}
+                          <td className="py-3 px-4 font-bold text-slate-800">
+                            {formatSimpleOrderLabel(ord).label}
                           </td>
                           <td className="py-3 px-4 font-semibold text-slate-700">
                             {ord.student?.full_name || "Student"}
@@ -861,10 +1070,13 @@ function KanbanCard({
   actionButton: React.ReactNode;
 }) {
   const fullName = order.student?.full_name || "Guest Student";
-  const displayOrderNum = getDisplayOrderNumber(order);
+  const orderLabel = formatSimpleOrderLabel(order);
   const isPaidOrder =
     Boolean(order.paid_at || order.razorpay_payment_id) ||
     ["accepted", "printing", "ready", "completed"].includes(order.status);
+  const hasSpiral =
+    Boolean(order.print_options?.spiralBinding) ||
+    order.print_options?.binding === "spiral";
 
   return (
     <div
@@ -878,12 +1090,12 @@ function KanbanCard({
       <div className="flex items-start justify-between gap-2 mb-3">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="min-w-[40px] h-10 px-2 rounded-xl bg-[#2A5BE9] text-white font-black text-sm flex items-center justify-center shrink-0 shadow-xs">
-            #{displayOrderNum}
+            {orderLabel.label}
           </div>
           <div className="min-w-0">
             <h4 className="font-bold text-slate-900 text-xs truncate max-w-[130px]">{fullName}</h4>
-            <p className="text-[11px] text-slate-400 font-mono mt-0.5">
-              {getInitials(fullName)} • {order.id.slice(0, 6).toUpperCase()}
+            <p className="text-[11px] text-slate-400 truncate max-w-[140px] mt-0.5">
+              {order.document?.original_filename || `${getInitials(fullName)} • Print Order`}
             </p>
           </div>
         </div>
@@ -904,12 +1116,20 @@ function KanbanCard({
             <span className="font-semibold text-slate-800 truncate">{order.document.original_filename}</span>
           </div>
         )}
-        <div className="flex justify-between">
+        <div className="flex justify-between gap-2">
           <span className="text-slate-400">Options:</span>
-          <span className="font-semibold text-slate-700 capitalize">
-            {order.print_options?.color === "color" ? "Color" : "B&W"} • {order.print_options?.sides || "single"}
+          <span className="font-semibold text-slate-700 capitalize text-right">
+            {order.print_options?.color === "color" ? "Color" : "B&W"} • {order.print_options?.sides || "single"} • {String(order.print_options?.paperSize || "A4").toUpperCase()}
           </span>
         </div>
+        {hasSpiral && (
+          <div className="flex justify-between gap-2">
+            <span className="text-slate-400">Binding:</span>
+            <span className="font-semibold text-slate-700">
+              Spiral ({order.print_options?.spiralColor || "Black"})
+            </span>
+          </div>
+        )}
         <div className="flex justify-between">
           <span className="text-slate-400">Pages / Copies:</span>
           <span className="font-semibold text-slate-700">

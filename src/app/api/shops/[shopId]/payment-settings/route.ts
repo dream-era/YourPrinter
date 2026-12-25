@@ -11,6 +11,7 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
+import { revalidatePath } from "next/cache";
 import Razorpay from "razorpay";
 import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
@@ -194,6 +195,13 @@ export async function POST(
 
   const finalWebhookConfigured = Boolean(updatePayload.razorpay_webhook_secret_enc);
 
+  try {
+    revalidatePath("/api/shops/nearby");
+    revalidatePath(`/api/shops/${shopId}`);
+  } catch {
+    // Ignore outside Next.js request context.
+  }
+
   return NextResponse.json({
     status: "active",
     shopStatus,
@@ -254,6 +262,12 @@ export async function PATCH(
         );
       }
     }
+    try {
+      revalidatePath("/api/shops/nearby");
+      revalidatePath(`/api/shops/${shopId}`);
+    } catch {
+      // Ignore outside Next.js request context.
+    }
     return NextResponse.json({
       status: "not_configured",
       webhookConfigured: false,
@@ -278,6 +292,12 @@ export async function PATCH(
         { error: "Failed to pause online payments", details: disableError.message },
         { status: 500 }
       );
+    }
+    try {
+      revalidatePath("/api/shops/nearby");
+      revalidatePath(`/api/shops/${shopId}`);
+    } catch {
+      // Ignore outside Next.js request context.
     }
     return NextResponse.json({
       status: "disabled",
@@ -340,6 +360,12 @@ export async function PATCH(
         { error: "Failed to re-enable online payments", details: enableError.message },
         { status: 500 }
       );
+    }
+    try {
+      revalidatePath("/api/shops/nearby");
+      revalidatePath(`/api/shops/${shopId}`);
+    } catch {
+      // Ignore outside Next.js request context.
     }
     return NextResponse.json({
       status: "active",
@@ -426,6 +452,12 @@ export async function GET(
   const shopStatus = shopRow?.status ?? "pending";
 
   if (error || !data) {
+    try {
+      revalidatePath("/api/shops/nearby");
+      revalidatePath(`/api/shops/${shopId}`);
+    } catch {
+      // Ignore outside Next.js request context.
+    }
     return NextResponse.json({
       status: "not_configured",
       shopStatus,

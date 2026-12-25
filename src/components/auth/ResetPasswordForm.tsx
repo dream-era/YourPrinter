@@ -10,11 +10,33 @@ import { useRouter } from "next/navigation";
 
 type RecoveryStage = "verifying" | "ready" | "invalid" | "updated";
 
+const AUTH_OPERATION_TIMEOUT_MS = 10000;
+
+async function withAuthTimeout<T>(
+  promise: Promise<T>,
+  timeoutMessage: string,
+  timeoutMs = AUTH_OPERATION_TIMEOUT_MS
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export function ResetPasswordForm() {
   const [stage, setStage] = useState<RecoveryStage>("verifying");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const [canRetryVerify, setCanRetryVerify] = useState(false);
+  const [verifyAttempt, setVerifyAttempt] = useState(0);
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const router = useRouter();
@@ -22,6 +44,8 @@ export function ResetPasswordForm() {
 
   useEffect(() => {
     let active = true;
+    setStage("verifying");
+    setCanRetryVerify(false);
 
     async function establishRecoverySession() {
       try {
@@ -41,6 +65,7 @@ export function ResetPasswordForm() {
           }
           if (active) {
             setRecoveryError(mapRecoveryError(errorDesc || errorCode || urlError || ""));
+            setCanRetryVerify(urlError === "recovery_verification_timeout");
             setStage("invalid");
           }
           return;
@@ -59,7 +84,10 @@ export function ResetPasswordForm() {
 
         // 1. PKCE recovery link (?code=...)
         if (code) {
-          const { data, error: exchangeErr } = await supabase.auth.exchangeCodeForSession(code);
+          const { data, error: exchangeErr } = await withAuthTimeout(
+            supabase.auth.exchangeCodeForSession(code),
+            "Verification timed out while validating your reset link."
+          );
           if (exchangeErr || !data?.session) {
             if (active) {
               setRecoveryError(
@@ -77,10 +105,13 @@ export function ResetPasswordForm() {
 
         // 2. Token-hash recovery link (?token_hash=...&type=recovery)
         if (tokenHash && type === "recovery") {
-          const { data, error: verifyErr } = await supabase.auth.verifyOtp({
-            token_hash: tokenHash,
-            type: "recovery",
-          });
+          const { data, error: verifyErr } = await withAuthTimeout(
+            supabase.auth.verifyOtp({
+              token_hash: tokenHash,
+              type: "recovery",
+            }),
+            "Verification timed out while checking your reset token."
+          );
           if (verifyErr || !data?.session) {
             if (active) {
               setRecoveryError(
@@ -98,10 +129,13 @@ export function ResetPasswordForm() {
 
         // 3. Legacy/implicit hash fragment (#access_token=...&refresh_token=...&type=recovery)
         if (accessToken && refreshToken) {
-          const { data, error: setErr } = await supabase.auth.setSession({
-            access_token: accessToken,
-            refresh_token: refreshToken,
-          });
+          const { data, error: setErr } = await withAuthTimeout(
+            supabase.auth.setSession({
+              access_token: accessToken,
+              refresh_token: refreshToken,
+            }),
+            "Verification timed out while opening your reset session."
+          );
           if (setErr || !data?.session) {
             if (active) {
               setRecoveryError(
@@ -121,7 +155,10 @@ export function ResetPasswordForm() {
         const {
           data: { user },
           error: userErr,
-        } = await supabase.auth.getUser();
+        } = await withAuthTimeout(
+          supabase.auth.getUser(),
+          "Timed out checking your password recovery session."
+        );
 
         if (active) {
           if (user && !userErr) {
@@ -133,9 +170,16 @@ export function ResetPasswordForm() {
             setStage("invalid");
           }
         }
-      } catch {
+      } catch (err: unknown) {
         if (active) {
-          setRecoveryError("Unable to verify your password reset link. Please request a new one.");
+          const message = err instanceof Error ? err.message : "";
+          const timedOut = message.toLowerCase().includes("timed out");
+          setRecoveryError(
+            timedOut
+              ? "Connection timed out while verifying your reset link. Check your internet connection and retry, or request a new link."
+              : "Unable to verify your password reset link. Please request a new one."
+          );
+          setCanRetryVerify(timedOut);
           setStage("invalid");
         }
       }
@@ -155,11 +199,11 @@ export function ResetPasswordForm() {
       active = false;
       subscription.unsubscribe();
     };
-  }, [supabase]);
+  }, [supabase, verifyAttempt]);
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (stage !== "ready") return;
+    if (stage !== "ready" || loading) return;
 
     setLoading(true);
     setError(null);
@@ -180,33 +224,45 @@ export function ResetPasswordForm() {
       return;
     }
 
-    const { error: updateErr } = await supabase.auth.updateUser({
-      password,
-    });
+    try {
+      const { data: updateData, error: updateErr } = await withAuthTimeout(
+        supabase.auth.updateUser({
+          password,
+        }),
+        "Saving your new password timed out. Please try again."
+      );
 
-    if (updateErr) {
-      const lower = updateErr.message.toLowerCase();
-      if (lower.includes("same password") || lower.includes("different from the old")) {
-        setError("New password must be different from your previous password.");
-      } else if (lower.includes("session") || lower.includes("expired") || lower.includes("jwt")) {
-        setRecoveryError("Your reset session has expired. Please request a new password reset link.");
-        setStage("invalid");
-      } else {
-        setError(updateErr.message);
+      if (updateErr || (updateData && "user" in updateData && !updateData.user)) {
+        const msg = updateErr?.message || "Unable to update your password right now.";
+        const lower = msg.toLowerCase();
+        if (lower.includes("same password") || lower.includes("different from the old")) {
+          setError("New password must be different from your previous password.");
+        } else if (lower.includes("session") || lower.includes("expired") || lower.includes("jwt")) {
+          setRecoveryError("Your reset session has expired. Please request a new password reset link.");
+          setStage("invalid");
+        } else {
+          setError(msg);
+        }
+        return;
       }
+
+      // Clear recovery session so middleware does not bounce the user past /auth/login
+      await withAuthTimeout(supabase.auth.signOut(), "Sign out timed out.", 4000).catch(() => {});
+      setStage("updated");
+
+      setTimeout(() => {
+        router.push("/auth/login?reset=success");
+        router.refresh();
+      }, 900);
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unable to update your password right now. Please try again."
+      );
+    } finally {
       setLoading(false);
-      return;
     }
-
-    // Clear recovery session so middleware does not bounce the user past /auth/login
-    await supabase.auth.signOut().catch(() => {});
-    setStage("updated");
-    setLoading(false);
-
-    setTimeout(() => {
-      router.push("/auth/login?reset=success");
-      router.refresh();
-    }, 900);
   };
 
   return (
@@ -241,6 +297,15 @@ export function ResetPasswordForm() {
                 "This password reset link is invalid or has expired. Please request a fresh link."}
             </p>
             <div className="flex flex-col sm:flex-row gap-3 pt-2">
+              {canRetryVerify && (
+                <button
+                  type="button"
+                  onClick={() => setVerifyAttempt((n) => n + 1)}
+                  className="flex-1 min-h-[48px] px-5 bg-slate-900 hover:bg-slate-800 text-white font-bold text-sm rounded-2xl flex items-center justify-center transition-colors"
+                >
+                  Retry Verification
+                </button>
+              )}
               <Link
                 href="/auth/forgot-password"
                 className="flex-1 min-h-[48px] px-5 bg-[#2563EB] hover:bg-[#1d4ed8] text-white font-bold text-sm rounded-2xl flex items-center justify-center transition-colors"
@@ -258,12 +323,18 @@ export function ResetPasswordForm() {
         )}
 
         {stage === "updated" && (
-          <div className="bg-emerald-50 border border-emerald-200 rounded-3xl p-6 text-center space-y-3">
+          <div className="bg-emerald-50 border border-emerald-200 rounded-3xl p-6 text-center space-y-4">
             <CheckCircle2 className="w-12 h-12 text-emerald-600 mx-auto" />
             <h2 className="text-2xl font-black text-slate-900">Password Updated!</h2>
             <p className="text-sm text-emerald-800 font-medium">
               Your new password is saved. Redirecting you to the login page…
             </p>
+            <Link
+              href="/auth/login?reset=success"
+              className="inline-flex min-h-[44px] px-5 items-center justify-center rounded-2xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold transition-colors"
+            >
+              Continue to Login
+            </Link>
           </div>
         )}
 

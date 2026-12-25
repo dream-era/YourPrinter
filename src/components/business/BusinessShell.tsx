@@ -22,6 +22,7 @@ import {
 import { createClient } from "@/lib/supabase/client";
 import { PaymentBanner } from "@/components/shop/PaymentBanner";
 import BusinessNotificationCenter from "@/components/business/BusinessNotificationCenter";
+import InstallAppButton from "@/components/pwa/InstallAppButton";
 import { toast } from "sonner";
 
 type EffectiveRole = "owner" | "manager" | "printer_operator" | "cashier";
@@ -200,23 +201,26 @@ export default function BusinessShell({
 
   const desktopNav = allNavItems.filter((item) => item.roles.includes(effectiveRole));
 
-  const mobileTabs = [
-    ...(effectiveRole === "owner" || effectiveRole === "manager"
-      ? [{ name: "Dashboard", href: "/shop", icon: LayoutDashboard, exact: true }]
-      : []),
-    { name: "Orders", href: "/shop/orders", icon: ClipboardList, exact: false },
-    ...(effectiveRole === "owner"
-      ? [{ name: "Staff", href: "/shop/staff", icon: Users, exact: false }]
-      : effectiveRole === "cashier"
-      ? [{ name: "History", href: "/shop/history", icon: Clock, exact: false }]
-      : [{ name: "Pricing", href: "/shop/pricing", icon: IndianRupee, exact: false }]),
-    ...(effectiveRole === "owner" || effectiveRole === "manager"
+  const mobileDrawerNav = desktopNav.filter((item) => {
+    if (effectiveRole === "owner") {
+      return item.href !== "/shop/staff" && item.href !== "/shop/reports";
+    }
+    return true;
+  });
+
+  const mobileTabs =
+    effectiveRole === "owner" || effectiveRole === "manager"
       ? [
-          { name: "Reports", href: "/shop/reports", icon: BarChart3, exact: false },
+          { name: "Home", href: "/shop", icon: LayoutDashboard, exact: true },
+          { name: "Orders", href: "/shop/orders", icon: ClipboardList, exact: false },
           { name: "Settings", href: "/shop/settings", icon: Settings, exact: true },
         ]
-      : []),
-  ];
+      : [
+          { name: "Orders", href: "/shop/orders", icon: ClipboardList, exact: false },
+          ...(effectiveRole === "cashier"
+            ? [{ name: "History", href: "/shop/history", icon: Clock, exact: false }]
+            : [{ name: "Pricing", href: "/shop/pricing", icon: IndianRupee, exact: false }]),
+        ];
 
   const isNavActive = (href: string, exact?: boolean) => {
     if (exact) return pathname === href;
@@ -241,10 +245,10 @@ export default function BusinessShell({
   const isShopOnline = shopStatus === "active";
 
   return (
-    <div className="flex flex-col lg:flex-row min-h-[100dvh] lg:h-[100dvh] w-full bg-[#F8FAFC] overflow-x-hidden lg:overflow-hidden font-sans text-slate-900">
-      {/* Mobile / Tablet Navigation Drawer */}
+    <div className="flex flex-col md:flex-row min-h-[100dvh] md:h-[100dvh] w-full bg-[#F8FAFC] overflow-x-hidden md:overflow-hidden font-sans text-slate-900">
+      {/* Mobile Navigation Drawer (< 768px) */}
       {drawerOpen && (
-        <div className="lg:hidden fixed inset-0 z-50 flex">
+        <div className="md:hidden fixed inset-0 z-50 flex">
           <div
             className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs"
             onClick={() => setDrawerOpen(false)}
@@ -271,7 +275,7 @@ export default function BusinessShell({
             </div>
 
             <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
-              {desktopNav.map((item) => {
+              {mobileDrawerNav.map((item) => {
                 const Icon = item.icon;
                 const active = isNavActive(item.href, item.exact);
                 return (
@@ -291,7 +295,8 @@ export default function BusinessShell({
               })}
             </nav>
 
-            <div className="p-3 border-t border-slate-100 space-y-1">
+            <div className="p-3 border-t border-slate-100 space-y-1.5">
+              <InstallAppButton variant="menu-item" />
               <Link
                 href="/how-it-works"
                 className="flex items-center gap-3 px-4 min-h-[44px] rounded-2xl text-sm font-semibold text-slate-600 hover:bg-slate-50"
@@ -312,8 +317,8 @@ export default function BusinessShell({
         </div>
       )}
 
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex w-[256px] h-full bg-white border-r border-slate-200/80 flex-col z-20 shrink-0">
+      {/* Desktop & Tablet Sidebar (>= 768px) */}
+      <aside className="hidden md:flex w-[224px] lg:w-[256px] h-full bg-white border-r border-slate-200/80 flex-col z-20 shrink-0">
         <div className="h-20 flex items-center gap-3 px-5 border-b border-slate-100">
           <div className="relative w-9 h-9 rounded-xl overflow-hidden bg-[#E9F0FF] p-1 shrink-0 shadow-xs">
             <Image src="/logo.png" alt="YourPrinter" fill className="object-contain" />
@@ -367,7 +372,8 @@ export default function BusinessShell({
           })}
         </nav>
 
-        <div className="p-3 border-t border-slate-100 space-y-1">
+        <div className="p-3 border-t border-slate-100 space-y-1.5">
+          <InstallAppButton variant="menu-item" />
           <Link
             href="/how-it-works"
             className="flex items-center gap-3 px-4 min-h-[44px] rounded-2xl text-slate-600 hover:bg-slate-50 hover:text-slate-900 font-semibold text-sm transition-colors"
@@ -391,7 +397,7 @@ export default function BusinessShell({
         <header className="flex items-center justify-between min-h-[60px] px-3 sm:px-5 bg-white border-b border-slate-200/80 shrink-0 sticky top-0 z-30">
           {/* Left: Shop name & live status */}
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="lg:hidden relative w-8 h-8 rounded-xl overflow-hidden bg-[#E9F0FF] p-1 shrink-0">
+            <div className="md:hidden relative w-8 h-8 rounded-xl overflow-hidden bg-[#E9F0FF] p-1 shrink-0">
               <Image src="/logo.png" alt="YourPrinter" fill className="object-contain" />
             </div>
             <div className="min-w-0">
@@ -414,7 +420,7 @@ export default function BusinessShell({
                   {isShopOnline ? "Online" : shopStatus}
                 </span>
               </div>
-              <span className="lg:hidden block text-[11px] font-semibold text-[#2A5BE9]">
+              <span className="md:hidden block text-[11px] font-semibold text-[#2A5BE9]">
                 {ROLE_LABELS[effectiveRole]}
               </span>
             </div>
@@ -436,7 +442,7 @@ export default function BusinessShell({
               type="button"
               onClick={() => setDrawerOpen(true)}
               aria-label="Open business navigation menu"
-              className="lg:hidden min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200/70"
+              className="md:hidden min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200/70"
             >
               <Menu className="w-5 h-5" />
             </button>
@@ -444,16 +450,16 @@ export default function BusinessShell({
         </header>
 
         {/* Main Content Area */}
-        <main className="flex-1 flex flex-col min-h-0 min-w-0 bg-[#F8FAFC] pb-[76px] lg:pb-0 overflow-y-auto overflow-x-hidden">
+        <main className="flex-1 flex flex-col min-h-0 min-w-0 bg-[#F8FAFC] pb-[76px] md:pb-0 overflow-y-auto overflow-x-hidden">
           {isOwner && <PaymentBanner shopId={shopId} />}
           {children}
         </main>
       </div>
 
-      {/* Mobile & Tablet Bottom Navigation */}
+      {/* Mobile Bottom Navigation (< 768px): Home, Orders, Settings for Owners */}
       <nav
         aria-label="Business mobile navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 min-h-[72px] pb-[env(safe-area-inset-bottom)] bg-white/95 backdrop-blur-md border-t border-slate-200/80 flex items-center justify-around px-1 z-40 rounded-t-3xl shadow-[0_-6px_24px_rgba(42,91,233,0.08)]"
+        className="md:hidden fixed bottom-0 left-0 right-0 min-h-[72px] pb-[env(safe-area-inset-bottom)] bg-white/95 backdrop-blur-md border-t border-slate-200/80 flex items-center justify-around px-2 z-40 rounded-t-3xl shadow-[0_-6px_24px_rgba(42,91,233,0.08)]"
       >
         {mobileTabs.map((item) => {
           const Icon = item.icon;
@@ -466,11 +472,16 @@ export default function BusinessShell({
               className="relative flex flex-col items-center justify-center flex-1 min-h-[48px] min-w-[44px] py-1.5 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2A5BE9]"
             >
               <div
-                className={`transition-colors duration-200 ${
+                className={`relative transition-colors duration-200 ${
                   isActive ? "text-[#2A5BE9]" : "text-slate-400 hover:text-slate-600"
                 }`}
               >
                 <Icon className="w-5 h-5" strokeWidth={isActive ? 2.5 : 2} />
+                {item.href === "/shop/orders" && activeOrdersCount > 0 && (
+                  <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-[#2A5BE9] text-white text-[9px] font-black flex items-center justify-center">
+                    {activeOrdersCount > 99 ? "99+" : activeOrdersCount}
+                  </span>
+                )}
               </div>
               <span
                 className={`text-[10px] font-bold mt-1 transition-colors duration-200 truncate max-w-[68px] ${

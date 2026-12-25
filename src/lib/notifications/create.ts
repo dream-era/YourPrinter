@@ -143,22 +143,18 @@ export async function createNotification(params: {
   if (params.type === "new_order" && !prefs.notify_new_order) {
     return;
   }
-  if (
-    params.type !== "new_order" &&
-    params.data?.shopNotification === true &&
-    !prefs.notify_order_status
-  ) {
+  if (params.type !== "new_order" && !prefs.notify_order_status) {
     return;
   }
 
-  // Application-level idempotency check for new_order notifications (paired with DB unique index)
-  if (params.type === "new_order" && params.orderId) {
+  // Application-level idempotency check for order lifecycle notifications
+  if (params.orderId) {
     const { data: existing } = await supabase
       .from("notifications")
       .select("id")
       .eq("user_id", params.userId)
       .eq("order_id", params.orderId)
-      .eq("type", "new_order")
+      .eq("type", params.type)
       .maybeSingle();
 
     if (existing) {

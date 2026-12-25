@@ -16,13 +16,37 @@ const DEFAULT_PREFERENCES = {
   soundEnabled: true,
 };
 
-const updateSchema = z.object({
-  browserEnabled: z.boolean().optional(),
-  pushEnabled: z.boolean().optional(),
-  notifyNewOrder: z.boolean().optional(),
-  notifyOrderStatus: z.boolean().optional(),
-  soundEnabled: z.boolean().optional(),
-});
+interface PreferenceDbRow {
+  browser_enabled?: boolean | null;
+  push_enabled?: boolean | null;
+  notify_new_order?: boolean | null;
+  notify_order_status?: boolean | null;
+  sound_enabled?: boolean | null;
+  updated_at?: string | null;
+}
+
+function formatPreferences(row: PreferenceDbRow) {
+  return {
+    browserEnabled: row.browser_enabled ?? true,
+    pushEnabled: row.push_enabled ?? true,
+    notifyNewOrder: row.notify_new_order ?? true,
+    notifyOrderStatus: row.notify_order_status ?? true,
+    soundEnabled: row.sound_enabled ?? true,
+    ...(row.updated_at ? { updatedAt: row.updated_at } : {}),
+  };
+}
+
+const updateSchema = z
+  .object({
+    browserEnabled: z.boolean().optional(),
+    pushEnabled: z.boolean().optional(),
+    notifyNewOrder: z.boolean().optional(),
+    notifyOrderStatus: z.boolean().optional(),
+    soundEnabled: z.boolean().optional(),
+  })
+  .refine((data) => Object.values(data).some((v) => v !== undefined), {
+    message: "At least one preference field must be provided",
+  });
 
 export async function GET(req: NextRequest) {
   const actor = await resolveNotificationActor(req);
@@ -40,7 +64,14 @@ export async function GET(req: NextRequest) {
     .maybeSingle();
 
   if (error) {
-    return NextResponse.json({ preferences: DEFAULT_PREFERENCES });
+    console.error("[GET /api/notifications/preferences] DB read failed:", {
+      code: error.code,
+      message: error.message,
+    });
+    return NextResponse.json(
+      { error: "Failed to load notification preferences" },
+      { status: 500 }
+    );
   }
 
   if (!data) {
@@ -48,14 +79,7 @@ export async function GET(req: NextRequest) {
   }
 
   return NextResponse.json({
-    preferences: {
-      browserEnabled: data.browser_enabled ?? true,
-      pushEnabled: data.push_enabled ?? true,
-      notifyNewOrder: data.notify_new_order ?? true,
-      notifyOrderStatus: data.notify_order_status ?? true,
-      soundEnabled: data.sound_enabled ?? true,
-      updatedAt: data.updated_at,
-    },
+    preferences: formatPreferences(data),
   });
 }
 
@@ -75,13 +99,24 @@ export async function PUT(req: NextRequest) {
   }
 
   const supabase = getServiceRoleClient();
-  const { data: existing } = await supabase
+  const { data: existing, error: readError } = await supabase
     .from("notification_preferences")
     .select(
       "browser_enabled, push_enabled, notify_new_order, notify_order_status, sound_enabled"
     )
     .eq("user_id", actor.userId)
     .maybeSingle();
+
+  if (readError) {
+    console.error("[PUT /api/notifications/preferences] DB lookup failed:", {
+      code: readError.code,
+      message: readError.message,
+    });
+    return NextResponse.json(
+      { error: "Failed to save notification preferences" },
+      { status: 500 }
+    );
+  }
 
   const nextRow = {
     user_id: actor.userId,
@@ -102,7 +137,11 @@ export async function PUT(req: NextRequest) {
     )
     .single();
 
-  if (error) {
+  if (error || !saved) {
+    console.error("[PUT /api/notifications/preferences] DB upsert failed:", {
+      code: error?.code,
+      message: error?.message,
+    });
     return NextResponse.json(
       { error: "Failed to save notification preferences" },
       { status: 500 }
@@ -110,13 +149,6 @@ export async function PUT(req: NextRequest) {
   }
 
   return NextResponse.json({
-    preferences: {
-      browserEnabled: saved.browser_enabled,
-      pushEnabled: saved.push_enabled,
-      notifyNewOrder: saved.notify_new_order,
-      notifyOrderStatus: saved.notify_order_status,
-      soundEnabled: saved.sound_enabled,
-      updatedAt: saved.updated_at,
-    },
+    preferences: formatPreferences(saved),
   });
 }

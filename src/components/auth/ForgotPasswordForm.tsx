@@ -25,23 +25,40 @@ export function ForgotPasswordForm() {
     setLoading(true);
     setError(null);
 
-    const redirectTo = getPasswordResetRedirectUrl(window.location.origin);
-    const { error: resetError } = await supabase.auth.resetPasswordForEmail(email, {
-      redirectTo,
-    });
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const redirectTo = getPasswordResetRedirectUrl(window.location.origin);
+      const result = await Promise.race([
+        supabase.auth.resetPasswordForEmail(email, { redirectTo }),
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            reject(new Error("Request timed out while sending the reset email. Please try again."));
+          }, 12000);
+        }),
+      ]);
 
-    if (resetError) {
-      const lower = resetError.message.toLowerCase();
-      if (lower.includes("rate limit") || lower.includes("too many") || lower.includes("seconds")) {
-        setError("Please wait a minute before requesting another password reset link.");
+      const resetError = result?.error;
+      if (resetError) {
+        const lower = resetError.message.toLowerCase();
+        if (lower.includes("rate limit") || lower.includes("too many") || lower.includes("seconds")) {
+          setError("Please wait a minute before requesting another password reset link.");
+        } else {
+          setError(resetError.message);
+        }
       } else {
-        setError(resetError.message);
+        setSentEmail(email);
+        setCooldown(60);
       }
-    } else {
-      setSentEmail(email);
-      setCooldown(60);
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unable to send the password reset email right now. Please try again."
+      );
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Search,
@@ -9,12 +9,17 @@ import {
   Phone,
   Shield,
   X,
-  Loader2,
   AlertCircle,
   KeyRound,
   RefreshCw,
 } from "lucide-react";
 import { toast } from "sonner";
+import {
+  fetchWithTimeout,
+  getNetworkErrorMessage,
+  isAbortError,
+  RequestTimeoutError,
+} from "@/lib/net/fetch-with-timeout";
 
 type StaffRole = "manager" | "printer_operator" | "cashier";
 
@@ -62,30 +67,92 @@ export default function StaffClient({
   const [newPin, setNewPin] = useState("");
   const [creating, setCreating] = useState(false);
 
-  const fetchStaff = useCallback(async () => {
+  const mountedRef = useRef(true);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
+  const lastFetchAtRef = useRef(0);
+  const errorRef = useRef<string | null>(error);
+  errorRef.current = error;
+  const employeesCountRef = useRef(0);
+  employeesCountRef.current = employees.length;
+
+  const fetchStaff = useCallback(async ({ silent = false }: { silent?: boolean } = {}) => {
     if (!isOwner) {
       setLoading(false);
       return;
     }
-    setLoading(true);
-    setError(null);
+    if (silent && inFlightRef.current) return;
+    if (!silent && abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    inFlightRef.current = true;
+
+    if (!silent && mountedRef.current) {
+      setLoading(true);
+      setError(null);
+    }
+
     try {
-      const res = await fetch(`/api/shops/${shopId}/staff`);
+      const res = await fetchWithTimeout(`/api/shops/${shopId}/staff`, {
+        cache: "no-store",
+        signal: controller.signal,
+        timeoutMs: 10_000,
+        timeoutMessage: "Staff list took too long to load. Please retry.",
+      });
       const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current || controller.signal.aborted) return;
+
       if (!res.ok) {
         throw new Error(data.error || `Failed to load staff (${res.status})`);
       }
+      lastFetchAtRef.current = Date.now();
       setEmployees(data.staff || []);
-    } catch (err: any) {
-      setError(err.message || "Failed to load staff members");
+      setError(null);
+    } catch (err: unknown) {
+      if (isAbortError(err) || !mountedRef.current) return;
+      const msg = getNetworkErrorMessage(err, "Failed to load staff members");
+      if (!silent || employeesCountRef.current === 0) {
+        setError(msg);
+      } else {
+        toast.error(msg);
+      }
     } finally {
-      setLoading(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      inFlightRef.current = false;
+      if (mountedRef.current) {
+        setLoading(false);
+      }
     }
   }, [shopId, isOwner]);
 
   useEffect(() => {
+    mountedRef.current = true;
     fetchStaff();
-  }, [fetchStaff]);
+
+    const handleResumeRecovery = () => {
+      if (!mountedRef.current || !isOwner || inFlightRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (!errorRef.current && Date.now() - lastFetchAtRef.current < 15_000) return;
+      fetchStaff({ silent: !errorRef.current && employeesCountRef.current > 0 });
+    };
+
+    document.addEventListener("visibilitychange", handleResumeRecovery);
+    window.addEventListener("pageshow", handleResumeRecovery);
+
+    return () => {
+      mountedRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      inFlightRef.current = false;
+      document.removeEventListener("visibilitychange", handleResumeRecovery);
+      window.removeEventListener("pageshow", handleResumeRecovery);
+    };
+  }, [fetchStaff, isOwner]);
 
   const openEditor = (emp: StaffMember) => {
     setSelectedEmp(emp);
@@ -97,7 +164,7 @@ export default function StaffClient({
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedEmp) return;
+    if (!selectedEmp || savingEdit) return;
     if (editNewPin && !/^\d{4,6}$/.test(editNewPin)) {
       toast.error("New PIN must be 4-6 digits");
       return;
@@ -114,28 +181,38 @@ export default function StaffClient({
         payload.newPin = editNewPin.trim();
       }
 
-      const res = await fetch(`/api/shops/${shopId}/staff/${selectedEmp.id}`, {
+      const res = await fetchWithTimeout(`/api/shops/${shopId}/staff/${selectedEmp.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
+        timeoutMs: 10_000,
+        timeoutMessage: "Staff update timed out. Refreshing authoritative staff list...",
       });
       const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current) return;
       if (!res.ok) {
         throw new Error(data.error || "Failed to update staff member");
       }
 
       toast.success("Staff member updated");
       setSelectedEmp(null);
-      await fetchStaff();
-    } catch (err: any) {
-      toast.error(err.message || "Update failed");
+      await fetchStaff({ silent: true });
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      toast.error(getNetworkErrorMessage(err, "Update failed"));
+      if (err instanceof RequestTimeoutError) {
+        await fetchStaff({ silent: true });
+      }
     } finally {
-      setSavingEdit(false);
+      if (mountedRef.current) {
+        setSavingEdit(false);
+      }
     }
   };
 
   const handleCreateStaff = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (creating) return;
     if (!newName.trim() || !newPhone.trim() || !/^\d{4,6}$/.test(newPin.trim())) {
       toast.error("Name, phone, and a 4-6 digit PIN are required");
       return;
@@ -143,7 +220,7 @@ export default function StaffClient({
 
     setCreating(true);
     try {
-      const res = await fetch(`/api/shops/${shopId}/staff`, {
+      const res = await fetchWithTimeout(`/api/shops/${shopId}/staff`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -152,8 +229,11 @@ export default function StaffClient({
           role: newRole,
           pin: newPin.trim(),
         }),
+        timeoutMs: 10_000,
+        timeoutMessage: "Invite timed out. Refreshing staff list...",
       });
       const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current) return;
       if (!res.ok) {
         throw new Error(data.error || "Failed to invite staff member");
       }
@@ -164,11 +244,17 @@ export default function StaffClient({
       setNewPhone("");
       setNewRole("printer_operator");
       setNewPin("");
-      await fetchStaff();
-    } catch (err: any) {
-      toast.error(err.message || "Failed to add employee");
+      await fetchStaff({ silent: true });
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      toast.error(getNetworkErrorMessage(err, "Failed to add employee"));
+      if (err instanceof RequestTimeoutError) {
+        await fetchStaff({ silent: true });
+      }
     } finally {
-      setCreating(false);
+      if (mountedRef.current) {
+        setCreating(false);
+      }
     }
   };
 
@@ -209,7 +295,8 @@ export default function StaffClient({
           </div>
 
           <button
-            onClick={fetchStaff}
+            type="button"
+            onClick={() => fetchStaff()}
             disabled={loading}
             className="p-2.5 rounded-xl bg-white border border-slate-200 text-slate-500 hover:text-slate-700 transition-colors shadow-sm"
             title="Refresh staff list"
@@ -244,15 +331,29 @@ export default function StaffClient({
         {/* Content Area */}
         <div className="flex-1 overflow-y-auto px-4 sm:px-8 pb-8 hide-scrollbar">
           {loading ? (
-            <div className="flex items-center justify-center py-20">
-              <Loader2 className="w-8 h-8 animate-spin text-[#FF6B57]" />
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 animate-pulse">
+              {[1, 2, 3].map((card) => (
+                <div key={card} className="bg-white rounded-2xl p-5 border border-slate-200 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-3">
+                      <div className="w-11 h-11 rounded-2xl bg-slate-200" />
+                      <div className="space-y-2">
+                        <div className="h-4 w-28 bg-slate-200 rounded" />
+                        <div className="h-3 w-20 bg-slate-100 rounded" />
+                      </div>
+                    </div>
+                    <div className="h-5 w-14 bg-slate-100 rounded-full" />
+                  </div>
+                </div>
+              ))}
             </div>
           ) : error ? (
             <div className="bg-red-50 border border-red-200 rounded-2xl p-6 text-center max-w-md mx-auto mt-10">
               <AlertCircle className="w-8 h-8 text-red-500 mx-auto mb-2" />
               <p className="text-sm font-semibold text-red-700 mb-4">{error}</p>
               <button
-                onClick={fetchStaff}
+                type="button"
+                onClick={() => fetchStaff()}
                 className="px-4 py-2 bg-red-600 text-white rounded-xl text-sm font-bold hover:bg-red-700"
               >
                 Retry

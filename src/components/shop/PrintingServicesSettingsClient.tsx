@@ -1,8 +1,14 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { toast } from "sonner";
+import {
+  fetchWithTimeout,
+  getNetworkErrorMessage,
+  isAbortError,
+  RequestTimeoutError,
+} from "@/lib/net/fetch-with-timeout";
 import {
   ArrowLeft,
   BookOpen,
@@ -162,40 +168,11 @@ export function PrintingServicesSettingsClient({
   const [newHardType, setNewHardType] = useState("");
   const [newPhotoDim, setNewPhotoDim] = useState("");
 
-  const fetchSettings = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const res = await fetch(`/api/shops/${shopId}/pricing`, { cache: "no-store" });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || "Unable to load printing services configuration.");
-      }
-
-      const row = (data.pricing || {}) as Record<string, unknown>;
-      const hydratedConfig = hydratePricingConfig(row);
-      const hydratedServices = hydrateShopServices(row);
-
-      setBaseConfig(hydratedConfig);
-      setServices(hydratedServices);
-      setSavedSnapshot(
-        JSON.stringify({
-          print: hydratedConfig.print,
-          services: hydratedServices,
-        })
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to load printing services";
-      setLoadError(msg);
-      toast.error(msg);
-    } finally {
-      setLoading(false);
-    }
-  }, [shopId]);
-
-  useEffect(() => {
-    fetchSettings();
-  }, [fetchSettings]);
+  const mountedRef = useRef(true);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
+  const hasLoadedRef = useRef(false);
+  const isDirtyRef = useRef(false);
 
   const currentSnapshot = useMemo(() => {
     if (!baseConfig || !services) return "";
@@ -203,6 +180,93 @@ export function PrintingServicesSettingsClient({
   }, [baseConfig, services]);
 
   const isDirty = Boolean(savedSnapshot && currentSnapshot && savedSnapshot !== currentSnapshot);
+  isDirtyRef.current = isDirty;
+
+  const fetchSettings = useCallback(async ({ preserveUnsaved = false }: { preserveUnsaved?: boolean } = {}) => {
+    if (inFlightRef.current) return null;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    inFlightRef.current = true;
+
+    if (!hasLoadedRef.current && mountedRef.current) {
+      setLoading(true);
+      setLoadError(null);
+    }
+
+    try {
+      const res = await fetchWithTimeout(`/api/shops/${shopId}/pricing`, {
+        cache: "no-store",
+        signal: controller.signal,
+        timeoutMs: 10_000,
+        timeoutMessage: "Printing services took too long to load. Please retry.",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current || controller.signal.aborted) return null;
+
+      if (!res.ok) {
+        throw new Error(data.error || "Unable to load printing services configuration.");
+      }
+
+      const row = (data.pricing || {}) as Record<string, unknown>;
+      const hydratedConfig = hydratePricingConfig(row);
+      const hydratedServices = hydrateShopServices(row);
+      const snapshot = JSON.stringify({
+        print: hydratedConfig.print,
+        services: hydratedServices,
+      });
+
+      hasLoadedRef.current = true;
+      setLoadError(null);
+      setSavedSnapshot(snapshot);
+      if (!preserveUnsaved || !isDirtyRef.current) {
+        setBaseConfig(hydratedConfig);
+        setServices(hydratedServices);
+      }
+      return snapshot;
+    } catch (err) {
+      if (isAbortError(err) || !mountedRef.current) return null;
+      const msg = getNetworkErrorMessage(err, "Failed to load printing services");
+      if (!hasLoadedRef.current) {
+        setLoadError(msg);
+      }
+      toast.error(msg);
+      return null;
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      inFlightRef.current = false;
+      if (mountedRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [shopId]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    fetchSettings();
+
+    const handleResumeRecovery = () => {
+      if (!mountedRef.current || inFlightRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (!hasLoadedRef.current) {
+        fetchSettings({ preserveUnsaved: true });
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleResumeRecovery);
+    window.addEventListener("pageshow", handleResumeRecovery);
+
+    return () => {
+      mountedRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      inFlightRef.current = false;
+      document.removeEventListener("visibilitychange", handleResumeRecovery);
+      window.removeEventListener("pageshow", handleResumeRecovery);
+    };
+  }, [fetchSettings]);
 
   const validationError = useMemo(() => {
     if (!services) return null;
@@ -287,7 +351,7 @@ export function PrintingServicesSettingsClient({
   };
 
   const handleSave = async () => {
-    if (!baseConfig || !services) return;
+    if (!baseConfig || !services || saving || loading) return;
     if (validationError) {
       toast.error(validationError);
       return;
@@ -343,16 +407,19 @@ export function PrintingServicesSettingsClient({
       }
 
       const scalar = mapConfigToScalarColumns(parsed.data);
-      const res = await fetch(`/api/shops/${shopId}/pricing`, {
+      const res = await fetchWithTimeout(`/api/shops/${shopId}/pricing`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           ...scalar,
           config: parsed.data,
         }),
+        timeoutMs: 10_000,
+        timeoutMessage: "Save timed out. Checking server state while keeping your edits...",
       });
 
       const resData = await res.json().catch(() => ({}));
+      if (!mountedRef.current) return;
       if (!res.ok) {
         throw new Error(resData.error || "Failed to save printing services");
       }
@@ -365,9 +432,21 @@ export function PrintingServicesSettingsClient({
       setSavedSnapshot(JSON.stringify({ print: nextConfig.print, services: nextServices }));
       toast.success("Printing services and prices updated!");
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to save printing services");
+      if (err instanceof RequestTimeoutError) {
+        const submittedSnapshot = currentSnapshot;
+        const authoritativeSnapshot = await fetchSettings({ preserveUnsaved: true });
+        if (authoritativeSnapshot && authoritativeSnapshot === submittedSnapshot) {
+          toast.success("Printing services confirmed saved on server!");
+          return;
+        }
+      }
+      if (mountedRef.current) {
+        toast.error(getNetworkErrorMessage(err, "Failed to save printing services"));
+      }
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
@@ -389,7 +468,7 @@ export function PrintingServicesSettingsClient({
         </p>
         <button
           type="button"
-          onClick={fetchSettings}
+          onClick={() => fetchSettings()}
           className="inline-flex items-center gap-2 min-h-[44px] px-5 py-2.5 rounded-xl bg-[#2A5BE9] text-white font-bold text-[14px]"
         >
           <RefreshCw className="w-4 h-4" />

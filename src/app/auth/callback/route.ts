@@ -2,6 +2,21 @@ import { createClient } from "@/lib/supabase/server";
 import { getAppBaseUrl } from "@/lib/config/app-url";
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
+import { sanitizeOAuthNextParam } from "@/lib/security/origin";
+
+async function withCallbackTimeout<T>(promise: Promise<T>, label: string, timeoutMs = 10000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 export async function GET(request: Request) {
   const { searchParams, origin } = new URL(request.url);
@@ -21,9 +36,10 @@ export async function GET(request: Request) {
         : origin;
   const safeBaseUrl = getAppBaseUrl(requestOrigin);
 
+  const safeNext = sanitizeOAuthNextParam(next);
   const isRecoveryFlow =
     type === "recovery" ||
-    Boolean(next && (next === "/auth/reset-password" || next.startsWith("/auth/reset-password?")));
+    Boolean(safeNext && (safeNext === "/auth/reset-password" || safeNext.startsWith("/auth/reset-password?")));
 
   if (oauthError) {
     const dest = isRecoveryFlow ? "/auth/reset-password" : "/auth/login";
@@ -46,14 +62,17 @@ export async function GET(request: Request) {
     let exchangeError: { message?: string } | null = null;
 
     if (code) {
-      const res = await supabase.auth.exchangeCodeForSession(code);
+      const res = await withCallbackTimeout(supabase.auth.exchangeCodeForSession(code), "exchangeCodeForSession");
       sessionUser = res.data?.user ?? null;
       exchangeError = res.error;
     } else if (tokenHash && type === "recovery") {
-      const res = await supabase.auth.verifyOtp({
-        token_hash: tokenHash,
-        type: "recovery",
-      });
+      const res = await withCallbackTimeout(
+        supabase.auth.verifyOtp({
+          token_hash: tokenHash,
+          type: "recovery",
+        }),
+        "verifyOtp"
+      );
       sessionUser = res.data?.user ?? null;
       exchangeError = res.error;
     }
@@ -133,8 +152,8 @@ export async function GET(request: Request) {
       }
 
       let redirectPath: string;
-      if (next && next.startsWith("/") && (!next.startsWith("/auth") || next.startsWith("/auth/reset-password"))) {
-        redirectPath = next;
+      if (safeNext) {
+        redirectPath = safeNext;
       } else {
         redirectPath = userRole === "owner" || userRole === "staff" ? "/shop/orders" : "/customer/shops";
       }
@@ -147,6 +166,11 @@ export async function GET(request: Request) {
     return NextResponse.redirect(`${safeBaseUrl}/auth/login?error=session_exchange_failed`);
   } catch (err) {
     console.error("[AUTH CALLBACK] Unhandled server error:", err instanceof Error ? err.message : String(err));
+    if (isRecoveryFlow) {
+      const timedOut = err instanceof Error && err.message.toLowerCase().includes("timed out");
+      const errCode = timedOut ? "recovery_verification_timeout" : "recovery_link_expired";
+      return NextResponse.redirect(`${safeBaseUrl}/auth/reset-password?error=${errCode}`);
+    }
     return NextResponse.redirect(`${safeBaseUrl}/auth/login?error=internal_server_error`);
   }
 }

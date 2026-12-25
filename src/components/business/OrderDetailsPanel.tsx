@@ -8,10 +8,15 @@ import {
   Image as ImageIcon, Trash2
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
+import {
+  fetchWithTimeout,
+  getNetworkErrorMessage,
+  isAbortError,
+} from "@/lib/net/fetch-with-timeout";
 import { toast } from "sonner";
 import OrderChat from "@/components/chat/OrderChat";
 import { formatBindingLabel, normalizeBinding } from "@/lib/validations/payment";
-import { getDisplayOrderNumber } from "@/lib/orders/order-number";
+import { formatSimpleOrderLabel } from "@/lib/orders/order-number";
 import { getSpiralSwatch } from "@/lib/orders/spiral-swatches";
 
 export default function OrderDetailsPanel({ 
@@ -30,31 +35,70 @@ export default function OrderDetailsPanel({
   const [shopNotes, setShopNotes] = useState("");
   const [updatingStatus, setUpdatingStatus] = useState(false);
   const notesTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-
   const notesInitializedRef = useRef(false);
+  const mountedRef = useRef(true);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const inFlightFetchRef = useRef(false);
+  const lastFetchAtRef = useRef(0);
+  const orderRef = useRef<any>(null);
+  orderRef.current = order;
 
   const supabase = createClient();
 
-  const fetchOrder = useCallback(async () => {
-    try {
-      setLoading(true);
-      setError(null);
+  const fetchOrder = useCallback(async ({ force = false }: { force?: boolean } = {}) => {
+    if (inFlightFetchRef.current && !force) return;
+    if (force && abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
 
-      const res = await fetch(`/api/orders/${orderId}`);
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    inFlightFetchRef.current = true;
+
+    try {
+      if (!orderRef.current && mountedRef.current) {
+        setLoading(true);
+      }
+      if (mountedRef.current) {
+        setError(null);
+      }
+
+      const res = await fetchWithTimeout(`/api/orders/${orderId}`, {
+        cache: "no-store",
+        signal: controller.signal,
+        timeoutMs: 10_000,
+        timeoutMessage: "Order details took too long to load. Please retry.",
+      });
       const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current || controller.signal.aborted) return;
+
       if (!res.ok || !data.order) {
         throw new Error(data.error || `Failed to load order (${res.status})`);
       }
 
+      orderRef.current = data.order;
+      lastFetchAtRef.current = Date.now();
       setOrder(data.order);
       if (!notesInitializedRef.current) {
         setShopNotes(data.order.shop_notes || "");
         notesInitializedRef.current = true;
       }
-    } catch (err: any) {
-      setError(err?.message || "Failed to load order details");
+    } catch (err: unknown) {
+      if (isAbortError(err) || !mountedRef.current) return;
+      const msg = getNetworkErrorMessage(err, "Failed to load order details");
+      if (!orderRef.current) {
+        setError(msg);
+      } else {
+        toast.error(msg);
+      }
     } finally {
-      setLoading(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      inFlightFetchRef.current = false;
+      if (mountedRef.current) {
+        setLoading(false);
+      }
     }
   }, [orderId]);
 
@@ -67,6 +111,7 @@ export default function OrderDetailsPanel({
   }, [onClose]);
 
   useEffect(() => {
+    mountedRef.current = true;
     fetchOrder();
     let realtimeActive = false;
     const channel = supabase.channel(`order_details_${orderId}`)
@@ -78,7 +123,9 @@ export default function OrderDetailsPanel({
       })
       .subscribe((status) => {
         realtimeActive = status === "SUBSCRIBED";
-        if (realtimeActive) fetchOrder();
+        if (realtimeActive && Date.now() - lastFetchAtRef.current > 2_000) {
+          fetchOrder();
+        }
       });
 
     // Skip aggressive polling while tab is hidden or Realtime is actively subscribed
@@ -91,29 +138,44 @@ export default function OrderDetailsPanel({
       fetchOrder();
     }, 8000);
 
-    const onVisibility = () => {
-      if (typeof document !== "undefined" && !document.hidden) {
-        fetchOrder();
-      }
+    const onVisibilityOrPageShow = () => {
+      if (!mountedRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (Date.now() - lastFetchAtRef.current < 4_000) return;
+      fetchOrder();
     };
-    document.addEventListener("visibilitychange", onVisibility);
+    document.addEventListener("visibilitychange", onVisibilityOrPageShow);
+    window.addEventListener("pageshow", onVisibilityOrPageShow);
 
     return () => {
+      mountedRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      inFlightFetchRef.current = false;
+      if (notesTimeoutRef.current) {
+        clearTimeout(notesTimeoutRef.current);
+        notesTimeoutRef.current = null;
+      }
       clearInterval(intervalId);
-      document.removeEventListener("visibilitychange", onVisibility);
+      document.removeEventListener("visibilitychange", onVisibilityOrPageShow);
+      window.removeEventListener("pageshow", onVisibilityOrPageShow);
       supabase.removeChannel(channel);
     };
   }, [orderId, fetchOrder, supabase]);
 
   const updateStatus = async (newStatus: string) => {
+    if (updatingStatus) return;
     setUpdatingStatus(true);
     try {
-      const res = await fetch(`/api/orders/${orderId}/status`, {
+      const res = await fetchWithTimeout(`/api/orders/${orderId}/status`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: newStatus })
+        body: JSON.stringify({ status: newStatus }),
+        timeoutMs: 10_000,
+        timeoutMessage: "Status update timed out. Refreshing order state...",
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current) return;
       if (!res.ok) {
         throw new Error(data.error || `Status update failed (${res.status})`);
       }
@@ -130,20 +192,28 @@ export default function OrderDetailsPanel({
       }
 
       if (onStatusUpdated) onStatusUpdated();
-      fetchOrder();
-    } catch (err: any) {
+      fetchOrder({ force: true });
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
       console.error(`[OrderDetailsPanel] Status update failed: code=${newStatus} orderId=${orderId}`);
-      toast.error(err.message || "Failed to update order status");
+      toast.error(getNetworkErrorMessage(err, "Failed to update order status"));
+      // Reconcile authoritative server state in case the update succeeded before a timeout
+      await fetchOrder({ force: true });
     } finally {
-      setUpdatingStatus(false);
+      if (mountedRef.current) {
+        setUpdatingStatus(false);
+      }
     }
   };
 
   const handleDocumentAction = async (docId: string, action: 'preview' | 'download') => {
     try {
       toast.loading(`Preparing document...`, { id: `doc_${docId}` });
-      const res = await fetch(`/api/documents/${docId}/download-url`);
-      const data = await res.json();
+      const res = await fetchWithTimeout(`/api/documents/${docId}/download-url`, {
+        timeoutMs: 10_000,
+        timeoutMessage: "Document link timed out. Please retry.",
+      });
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Failed to get document URL");
       
       toast.success("Ready", { id: `doc_${docId}` });
@@ -158,8 +228,8 @@ export default function OrderDetailsPanel({
         link.click();
         document.body.removeChild(link);
       }
-    } catch (err: any) {
-      toast.error(err.message || "Failed to fetch document", { id: `doc_${docId}` });
+    } catch (err: unknown) {
+      toast.error(getNetworkErrorMessage(err, "Failed to fetch document"), { id: `doc_${docId}` });
     }
   };
 
@@ -172,19 +242,25 @@ export default function OrderDetailsPanel({
     setSavingNotes(true);
     notesTimeoutRef.current = setTimeout(async () => {
       try {
-        const res = await fetch(`/api/orders/${orderId}`, {
+        const res = await fetchWithTimeout(`/api/orders/${orderId}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ shopNotes: val }),
+          timeoutMs: 10_000,
+          timeoutMessage: "Saving notes timed out. Your text is preserved locally.",
         });
         if (!res.ok) {
           const data = await res.json().catch(() => ({}));
           throw new Error(data.error || "Failed to save notes");
         }
-      } catch {
-        toast.error("Failed to save notes");
+      } catch (err) {
+        if (mountedRef.current) {
+          toast.error(getNetworkErrorMessage(err, "Failed to save notes"));
+        }
       } finally {
-        setSavingNotes(false);
+        if (mountedRef.current) {
+          setSavingNotes(false);
+        }
       }
     }, 1000);
   };
@@ -198,9 +274,18 @@ export default function OrderDetailsPanel({
         initial={{ x: 400, opacity: 0 }}
         animate={{ x: 0, opacity: 1 }}
         exit={{ x: 400, opacity: 0 }}
-        className="fixed inset-0 md:inset-y-0 md:left-auto md:right-0 md:w-[460px] bg-white border-l border-slate-200 shadow-2xl flex flex-col z-50 items-center justify-center"
+        className="fixed inset-0 md:inset-y-0 md:left-auto md:right-0 md:w-[460px] bg-white border-l border-slate-200 shadow-2xl flex flex-col z-50 p-6 space-y-5 animate-pulse"
       >
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-[#2A5BE9]"></div>
+        <div className="flex justify-between items-start">
+          <div className="space-y-2">
+            <div className="h-3 w-24 bg-slate-200 rounded" />
+            <div className="h-8 w-40 bg-slate-200 rounded-lg" />
+          </div>
+          <div className="w-9 h-9 rounded-full bg-slate-100" />
+        </div>
+        <div className="h-20 bg-slate-100 rounded-2xl" />
+        <div className="h-32 bg-slate-100 rounded-2xl" />
+        <div className="h-28 bg-slate-100 rounded-2xl" />
       </motion.div>
     );
   }
@@ -218,8 +303,24 @@ export default function OrderDetailsPanel({
       >
         <AlertCircle className="w-12 h-12 text-red-500 mb-4" />
         <h3 className="font-bold text-slate-800 mb-2">Error loading order</h3>
-        <p className="text-slate-500 mb-6">{error}</p>
-        <button onClick={onClose} className="min-h-[44px] px-6 py-2 bg-slate-100 rounded-xl font-semibold hover:bg-slate-200">Close</button>
+        <p className="text-slate-500 mb-6 text-sm">{error}</p>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => fetchOrder({ force: true })}
+            className="min-h-[44px] px-5 py-2 bg-[#2A5BE9] hover:bg-blue-700 text-white rounded-xl font-semibold inline-flex items-center gap-2"
+          >
+            <RefreshCw className="w-4 h-4" />
+            Retry
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[44px] px-5 py-2 bg-slate-100 rounded-xl font-semibold hover:bg-slate-200"
+          >
+            Close
+          </button>
+        </div>
       </motion.div>
     );
   }
@@ -241,7 +342,7 @@ export default function OrderDetailsPanel({
   const isGuest = !student.role || student.role === 'guest';
   const documents = Array.isArray(order.document) ? order.document : (order.document ? [order.document] : []);
   const revenue = order.amount_paise / 100;
-  const displayOrderNumber = getDisplayOrderNumber(order);
+  const orderLabel = formatSimpleOrderLabel(order);
   const isPaidOrder =
     Boolean(order.paid_at || order.razorpay_payment_id) ||
     ["accepted", "printing", "ready", "completed"].includes(order.status);
@@ -264,14 +365,11 @@ export default function OrderDetailsPanel({
           <div className="flex justify-between items-start mb-4 sm:mb-6 gap-3">
             <div>
               <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#2A5BE9]">
-                Daily Order Number
+                {orderLabel.isSequential ? "Daily Order Number" : "Order Status"}
               </span>
               <h2 className="text-3xl font-black text-slate-900 tracking-tight">
-                Order #{displayOrderNumber}
+                {orderLabel.isSequential ? `Order ${orderLabel.label}` : `${orderLabel.label} Order`}
               </h2>
-              <p className="text-[11px] font-mono text-slate-400 mt-0.5">
-                Ref: {order.id.slice(0, 8).toUpperCase()}
-              </p>
             </div>
             <button
               type="button"
@@ -642,24 +740,24 @@ export default function OrderDetailsPanel({
       </div>
       
       {/* 8. ACTION BUTTONS */}
-      <div className="absolute bottom-0 left-0 right-0 bg-white border-t border-slate-100 p-4 shadow-[0_-10px_40px_rgba(0,0,0,0.03)] z-30">
+      <div className="absolute bottom-0 left-0 right-0 bg-white border-t border-slate-100 p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] shadow-[0_-10px_40px_rgba(0,0,0,0.03)] z-30">
         <div className="flex gap-2">
           {order.status === 'pending_payment' && (
-            <button className="w-full py-4 rounded-xl bg-slate-100 text-slate-400 font-bold cursor-not-allowed text-[14px]">Waiting for Payment</button>
+            <button disabled className="w-full min-h-[48px] py-3.5 rounded-xl bg-slate-100 text-slate-400 font-bold cursor-not-allowed text-[14px]">Waiting for Payment</button>
           )}
           
           {order.status === 'accepted' && (
             <>
-              <button onClick={() => updateStatus('printing')} className="flex-1 py-4 rounded-xl bg-slate-900 text-white font-bold hover:bg-slate-800 transition-all shadow-md text-[14px]">
-                Start Printing
+              <button type="button" disabled={updatingStatus} onClick={() => updateStatus('printing')} className="flex-1 min-h-[48px] py-3.5 rounded-xl bg-slate-900 text-white font-bold hover:bg-slate-800 transition-all shadow-md text-[14px] disabled:opacity-50">
+                {updatingStatus ? "Updating..." : "Start Printing"}
               </button>
-              <button onClick={() => updateStatus('cancelled')} className="w-14 bg-red-50 text-red-600 rounded-xl flex items-center justify-center hover:bg-red-100"><Trash2 className="w-5 h-5" /></button>
+              <button type="button" disabled={updatingStatus} onClick={() => updateStatus('cancelled')} aria-label="Cancel order" className="w-14 min-h-[48px] bg-red-50 text-red-600 rounded-xl flex items-center justify-center hover:bg-red-100 disabled:opacity-50"><Trash2 className="w-5 h-5" /></button>
             </>
           )}
 
           {order.status === 'printing' && (
-            <button onClick={() => updateStatus('ready')} className="w-full py-4 rounded-xl bg-green-500 text-white font-bold hover:bg-green-600 transition-all shadow-md shadow-green-500/20 flex items-center justify-center gap-2 text-[14px]">
-              <CheckCircle2 className="w-4 h-4" /> Mark Ready
+            <button type="button" disabled={updatingStatus} onClick={() => updateStatus('ready')} className="w-full min-h-[48px] py-3.5 rounded-xl bg-green-500 text-white font-bold hover:bg-green-600 transition-all shadow-md shadow-green-500/20 flex items-center justify-center gap-2 text-[14px] disabled:opacity-50">
+              <CheckCircle2 className="w-4 h-4" /> {updatingStatus ? "Updating..." : "Mark Ready"}
             </button>
           )}
 

@@ -1,46 +1,141 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
-import { Search, ChevronLeft, ChevronRight, FileText, User, Calendar } from "lucide-react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
+import { Search, ChevronLeft, ChevronRight, FileText, User, Calendar, RefreshCw, AlertCircle } from "lucide-react";
 import { toast } from "sonner";
 import { createClient } from "@/lib/supabase/client";
-import { getDisplayOrderNumber } from "@/lib/orders/order-number";
+import { formatSimpleOrderLabel } from "@/lib/orders/order-number";
+import {
+  fetchWithTimeout,
+  getNetworkErrorMessage,
+  isAbortError,
+} from "@/lib/net/fetch-with-timeout";
+
+const HISTORY_FILTERS = [
+  { id: "paid", label: "Paid Orders" },
+  { id: "today", label: "Today" },
+  { id: "accepted", label: "New" },
+  { id: "printing", label: "Printing" },
+  { id: "ready", label: "Ready" },
+  { id: "completed", label: "Completed" },
+  { id: "cancelled", label: "Cancelled" },
+  { id: "pending_payment", label: "Pending / Unpaid" },
+] as const;
 
 type Order = any; // We can use the same type from Dashboard if extracted, using any for now
+
+function OrderNumberBadge({ order }: { order: Order }) {
+  const { label, isSequential, isUnpaid } = formatSimpleOrderLabel(order);
+  if (isSequential) {
+    return (
+      <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-[#E9F0FF] text-[#2A5BE9] font-extrabold text-sm tracking-tight">
+        {label}
+      </span>
+    );
+  }
+  if (isUnpaid) {
+    return (
+      <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-amber-50 text-amber-700 font-bold text-xs">
+        {label}
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 font-bold text-xs">
+      {label}
+    </span>
+  );
+}
 
 export default function ShopHistoryClient({ shopId }: { shopId: string }) {
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState("all");
+  const [filter, setFilter] = useState("paid");
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
   const limit = 15;
 
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [updatingOrderId, setUpdatingOrderId] = useState<string | null>(null);
 
   const supabase = createClient();
+  const mountedRef = useRef(true);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
+  const lastFetchAtRef = useRef(0);
+  const errorRef = useRef<string | null>(null);
+  errorRef.current = error;
+  const ordersCountRef = useRef(0);
+  ordersCountRef.current = orders.length;
 
-  const fetchOrders = async () => {
-    setLoading(true);
+  const fetchOrders = useCallback(async ({ isSilent = false }: { isSilent?: boolean } = {}) => {
+    if (isSilent && inFlightRef.current) return;
+    if (!isSilent && abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    inFlightRef.current = true;
+
+    if (!isSilent && mountedRef.current) {
+      setLoading(true);
+      setError(null);
+    }
+
     try {
-      const res = await fetch(`/api/shops/${shopId}/orders?page=${page}&limit=${limit}&search=${search}&filter=${filter}`);
-      if (!res.ok) throw new Error("Failed to fetch orders");
-      const data = await res.json();
+      const params = new URLSearchParams({
+        page: String(page),
+        limit: String(limit),
+        filter,
+      });
+      if (search.trim()) {
+        params.set("search", search.trim());
+      }
+      const res = await fetchWithTimeout(`/api/shops/${shopId}/orders?${params.toString()}`, {
+        cache: "no-store",
+        signal: controller.signal,
+        timeoutMs: 10_000,
+        timeoutMessage: "Order history took too long to load. Please retry.",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current || controller.signal.aborted) return;
+
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to fetch orders");
+      }
+
+      lastFetchAtRef.current = Date.now();
       setOrders(data.orders || []);
       setTotal(data.total || 0);
-    } catch (err: any) {
-      toast.error(err.message || "Could not load orders");
+      setError(null);
+    } catch (err: unknown) {
+      if (isAbortError(err) || !mountedRef.current) return;
+      const msg = getNetworkErrorMessage(err, "Could not load orders");
+      if (!isSilent || ordersCountRef.current === 0) {
+        setError(msg);
+      } else {
+        toast.error(msg);
+      }
     } finally {
-      setLoading(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      inFlightRef.current = false;
+      if (mountedRef.current) {
+        setLoading(false);
+      }
     }
-  };
+  }, [shopId, page, filter, search]);
 
   useEffect(() => {
+    mountedRef.current = true;
     fetchOrders();
     
     // Subscribe to realtime updates for this shop
-    const channel = supabase.channel("orders_history")
+    const channel = supabase.channel(`orders_history_${shopId}`)
       .on(
         "postgres_changes",
         {
@@ -50,32 +145,58 @@ export default function ShopHistoryClient({ shopId }: { shopId: string }) {
           filter: `shop_id=eq.${shopId}`,
         },
         () => {
-          fetchOrders(); 
+          fetchOrders({ isSilent: true });
         }
       )
       .subscribe();
 
+    const handleResumeRecovery = () => {
+      if (!mountedRef.current || inFlightRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (!errorRef.current && Date.now() - lastFetchAtRef.current < 4_000) return;
+      fetchOrders({ isSilent: !errorRef.current && ordersCountRef.current > 0 });
+    };
+
+    document.addEventListener("visibilitychange", handleResumeRecovery);
+    window.addEventListener("pageshow", handleResumeRecovery);
+
     return () => {
+      mountedRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      inFlightRef.current = false;
+      document.removeEventListener("visibilitychange", handleResumeRecovery);
+      window.removeEventListener("pageshow", handleResumeRecovery);
       supabase.removeChannel(channel);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shopId, page, filter, search]); // Re-fetch when page, filter, or search changes
+  }, [shopId, supabase, fetchOrders]);
 
   const updateStatus = async (orderId: string, newStatus: string, note?: string) => {
+    if (updatingOrderId === orderId) return;
+    setUpdatingOrderId(orderId);
     try {
-      const res = await fetch(`/api/orders/${orderId}/status`, {
+      const res = await fetchWithTimeout(`/api/orders/${orderId}/status`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: newStatus, note })
+        body: JSON.stringify({ status: newStatus, note }),
+        timeoutMs: 10_000,
+        timeoutMessage: "Status update timed out. Refreshing orders...",
       });
+      if (!mountedRef.current) return;
       if (!res.ok) {
         const errData = await res.json().catch(()=>({}));
         throw new Error(errData.error || "Failed to update status");
       }
       toast.success(`Order status updated to ${newStatus}`);
-      fetchOrders();
-    } catch (err: any) {
-      toast.error(err.message);
+      fetchOrders({ isSilent: true });
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      toast.error(getNetworkErrorMessage(err, "Failed to update status"));
+      fetchOrders({ isSilent: true });
+    } finally {
+      if (mountedRef.current) {
+        setUpdatingOrderId(null);
+      }
     }
   };
 
@@ -98,7 +219,7 @@ export default function ShopHistoryClient({ shopId }: { shopId: string }) {
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
             <input 
               type="text" 
-              placeholder="Search by Order # (e.g. 01) or ID..."
+              placeholder="Search order # (e.g. 01, 02)..."
               value={search}
               onChange={(e) => { setSearch(e.target.value); setPage(1); }}
               className="w-full pl-10 pr-4 py-2 rounded-lg border border-slate-200 focus:border-blue-500 focus:ring-1 focus:ring-blue-500 outline-none transition-shadow text-sm"
@@ -106,17 +227,23 @@ export default function ShopHistoryClient({ shopId }: { shopId: string }) {
           </div>
           
           <div className="flex gap-2 overflow-x-auto pb-2 md:pb-0 hide-scrollbar">
-            {["all", "new", "accepted", "printing", "ready", "completed", "cancelled", "paid", "urgent", "today", "this_week"].map(f => (
+            {HISTORY_FILTERS.map((f) => (
               <button 
-                key={f}
-                onClick={() => { setFilter(f); setPage(1); }}
-                className={`px-4 py-2 rounded-lg text-sm font-medium whitespace-nowrap transition-colors ${filter === f ? "bg-blue-600 text-white" : "bg-white border border-slate-200 text-slate-600 hover:bg-slate-50"}`}
+                key={f.id}
+                onClick={() => { setFilter(f.id); setPage(1); }}
+                className={`px-4 py-2 rounded-lg text-sm font-medium whitespace-nowrap transition-colors ${filter === f.id ? "bg-blue-600 text-white" : "bg-white border border-slate-200 text-slate-600 hover:bg-slate-50"}`}
               >
-                {f.replace("_", " ").replace(/\b\w/g, l => l.toUpperCase())}
+                {f.label}
               </button>
             ))}
           </div>
         </div>
+
+        {filter === "pending_payment" && (
+          <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs sm:text-sm text-amber-800">
+            Showing incomplete or unpaid checkouts. Orders get a daily sequential number (<span className="font-bold">#01</span>, <span className="font-bold">#02</span>...) only once payment is confirmed.
+          </div>
+        )}
 
         {/* Table/Cards */}
         <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
@@ -126,7 +253,7 @@ export default function ShopHistoryClient({ shopId }: { shopId: string }) {
             <table className="w-full text-left text-sm whitespace-nowrap">
               <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
                 <tr>
-                  <th className="px-6 py-4 font-semibold">Order ID</th>
+                  <th className="px-6 py-4 font-semibold">Order #</th>
                   <th className="px-6 py-4 font-semibold">Student</th>
                   <th className="px-6 py-4 font-semibold">Document</th>
                   <th className="px-6 py-4 font-semibold">Submitted</th>
@@ -136,7 +263,33 @@ export default function ShopHistoryClient({ shopId }: { shopId: string }) {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {loading && orders.length === 0 ? (
-                  <tr><td colSpan={6} className="px-6 py-8 text-center text-slate-500">Loading orders...</td></tr>
+                  [1, 2, 3, 4].map((row) => (
+                    <tr key={row} className="animate-pulse">
+                      <td className="px-6 py-4"><div className="h-6 w-14 bg-slate-200 rounded-lg" /></td>
+                      <td className="px-6 py-4"><div className="h-4 w-28 bg-slate-200 rounded" /></td>
+                      <td className="px-6 py-4"><div className="h-4 w-36 bg-slate-100 rounded" /></td>
+                      <td className="px-6 py-4"><div className="h-4 w-20 bg-slate-100 rounded" /></td>
+                      <td className="px-6 py-4"><div className="h-5 w-16 bg-slate-200 rounded-full" /></td>
+                      <td className="px-6 py-4 text-right"><div className="h-4 w-12 bg-slate-200 rounded ml-auto" /></td>
+                    </tr>
+                  ))
+                ) : error && orders.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-6 py-10 text-center">
+                      <div className="inline-flex flex-col items-center gap-3">
+                        <AlertCircle className="w-7 h-7 text-red-500" />
+                        <p className="text-sm font-semibold text-red-700">{error}</p>
+                        <button
+                          type="button"
+                          onClick={() => fetchOrders()}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#2A5BE9] hover:bg-blue-700 text-white text-xs font-bold"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          Retry
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
                 ) : orders.length === 0 ? (
                   <tr><td colSpan={6} className="px-6 py-8 text-center text-slate-500">No orders found.</td></tr>
                 ) : (
@@ -146,8 +299,8 @@ export default function ShopHistoryClient({ shopId }: { shopId: string }) {
                       onClick={() => setSelectedOrder(order)}
                       className="hover:bg-blue-50/50 cursor-pointer transition-colors"
                     >
-                      <td className="px-6 py-4 font-bold text-slate-900">
-                        #{getDisplayOrderNumber(order)}
+                      <td className="px-6 py-4">
+                        <OrderNumberBadge order={order} />
                       </td>
                       <td className="px-6 py-4">
                         <div className="flex items-center">
@@ -191,7 +344,31 @@ export default function ShopHistoryClient({ shopId }: { shopId: string }) {
           {/* Mobile Cards */}
           <div className="md:hidden flex flex-col divide-y divide-slate-100">
             {loading && orders.length === 0 ? (
-              <div className="p-8 text-center text-slate-500">Loading orders...</div>
+              <div className="p-4 space-y-3 animate-pulse">
+                {[1, 2, 3].map((card) => (
+                  <div key={card} className="p-4 rounded-xl bg-slate-50 space-y-2.5">
+                    <div className="flex justify-between">
+                      <div className="h-6 w-14 bg-slate-200 rounded-lg" />
+                      <div className="h-5 w-16 bg-slate-200 rounded-full" />
+                    </div>
+                    <div className="h-4 w-36 bg-slate-200 rounded" />
+                    <div className="h-3.5 w-24 bg-slate-100 rounded" />
+                  </div>
+                ))}
+              </div>
+            ) : error && orders.length === 0 ? (
+              <div className="p-8 text-center space-y-3">
+                <AlertCircle className="w-7 h-7 text-red-500 mx-auto" />
+                <p className="text-sm font-semibold text-red-700">{error}</p>
+                <button
+                  type="button"
+                  onClick={() => fetchOrders()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#2A5BE9] hover:bg-blue-700 text-white text-xs font-bold"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Retry
+                </button>
+              </div>
             ) : orders.length === 0 ? (
               <div className="p-8 text-center text-slate-500">No orders found.</div>
             ) : (
@@ -202,7 +379,7 @@ export default function ShopHistoryClient({ shopId }: { shopId: string }) {
                   onClick={() => setSelectedOrder(order)}
                 >
                   <div className="flex justify-between items-start mb-3">
-                    <span className="font-bold text-slate-900 text-sm">#{getDisplayOrderNumber(order)}</span>
+                    <OrderNumberBadge order={order} />
                     <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold capitalize
                         ${order.status === 'completed' ? 'bg-green-100 text-green-700' : 
                           order.status === 'cancelled' ? 'bg-red-100 text-red-700' : 
@@ -268,18 +445,45 @@ export default function ShopHistoryClient({ shopId }: { shopId: string }) {
       </main>
 
       {selectedOrder && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-xl max-w-lg w-full p-6">
-            <h2 className="text-xl font-bold mb-4">Order #{selectedOrder.order_number || selectedOrder.id.slice(0,8).toUpperCase()}</h2>
-            <div className="mb-6 space-y-2 text-sm text-slate-600">
-              <p><strong>Customer:</strong> {selectedOrder.student?.full_name}</p>
-              <p><strong>Status:</strong> {selectedOrder.status}</p>
-              <p><strong>Amount:</strong> ₹{(selectedOrder.amount_paise / 100).toFixed(2)}</p>
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={() => setSelectedOrder(null)}>
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-start justify-between gap-3 mb-4">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                  {selectedOrder.daily_order_number ? "Daily Order Number" : "Order Summary"}
+                </p>
+                <h2 className="text-2xl font-extrabold text-slate-900">
+                  {formatSimpleOrderLabel(selectedOrder).isSequential
+                    ? `Order ${formatSimpleOrderLabel(selectedOrder).label}`
+                    : `${formatSimpleOrderLabel(selectedOrder).label} Order`}
+                </h2>
+              </div>
+              <OrderNumberBadge order={selectedOrder} />
+            </div>
+            <div className="mb-6 space-y-2.5 text-sm text-slate-600 bg-slate-50 rounded-xl p-4 border border-slate-100">
+              <p className="flex justify-between gap-4">
+                <strong className="text-slate-500 font-medium">Student</strong>
+                <span className="font-semibold text-slate-900">{selectedOrder.student?.full_name || "Guest"}</span>
+              </p>
+              <p className="flex justify-between gap-4">
+                <strong className="text-slate-500 font-medium">Document</strong>
+                <span className="font-semibold text-slate-900 truncate max-w-[240px]">
+                  {selectedOrder.document?.original_filename || "Document.pdf"}
+                </span>
+              </p>
+              <p className="flex justify-between gap-4">
+                <strong className="text-slate-500 font-medium">Status</strong>
+                <span className="font-semibold text-slate-900 capitalize">{String(selectedOrder.status || "").replace("_", " ")}</span>
+              </p>
+              <p className="flex justify-between gap-4">
+                <strong className="text-slate-500 font-medium">Amount</strong>
+                <span className="font-bold text-slate-900">₹{((selectedOrder.amount_paise || 0) / 100).toFixed(2)}</span>
+              </p>
             </div>
             <div className="flex justify-end gap-3">
               <button 
                 onClick={() => setSelectedOrder(null)}
-                className="px-4 py-2 bg-slate-100 text-slate-700 rounded-lg hover:bg-slate-200"
+                className="px-4 py-2 bg-slate-100 text-slate-700 font-semibold rounded-lg hover:bg-slate-200"
               >
                 Close
               </button>

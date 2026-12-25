@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import { resolveUserShop } from "@/lib/auth/resolve-user-shop";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
-import { getDisplayOrderNumber } from "@/lib/orders/order-number";
+import { formatSimpleOrderLabel, getDisplayOrderNumber } from "@/lib/orders/order-number";
 
 export const dynamic = "force-dynamic";
 
@@ -56,34 +56,52 @@ export default async function BusinessOverviewPage() {
   const completedToday = Number(ov?.completed_today_count || 0);
   const revenueTodayPaise = Number(ov?.revenue_today_paise || 0);
 
+  const isShopOnline = shop?.status === "active";
+
   return (
-    <div className="p-4 sm:p-6 lg:p-8 max-w-6xl mx-auto w-full space-y-6">
+    <div className="p-4 sm:p-6 lg:p-8 max-w-6xl mx-auto w-full space-y-5 sm:space-y-6">
       <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight">
-            {shop?.name || "Shop"} Overview
-          </h1>
+        <div className="min-w-0">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <h1 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight truncate">
+              {shop?.name || "Shop"}
+            </h1>
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold ${
+                isShopOnline
+                  ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                  : "bg-amber-50 text-amber-700 border border-amber-200"
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  isShopOnline ? "bg-emerald-500" : "bg-amber-500"
+                }`}
+              />
+              {isShopOnline ? "Online" : shop?.status || "Offline"}
+            </span>
+          </div>
           <p className="text-sm text-slate-500 font-medium mt-1">
             Live order queue metrics and quick shop controls
           </p>
         </div>
         <Link
           href="/shop/orders"
-          className="min-h-[44px] px-5 bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white font-bold text-sm rounded-2xl inline-flex items-center justify-center gap-2 shadow-lg shadow-[#2A5BE9]/20 transition-colors"
+          className="w-full sm:w-auto min-h-[48px] px-5 bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white font-bold text-sm rounded-2xl inline-flex items-center justify-center gap-2 shadow-lg shadow-[#2A5BE9]/20 transition-colors shrink-0"
         >
           <ClipboardList className="w-4 h-4" />
-          Open Live Queue
+          Open Orders
           <ArrowRight className="w-4 h-4" />
         </Link>
       </header>
 
-      {/* Real DB Summary Cards */}
-      <section aria-label="Dashboard summary" className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3.5">
+      {/* Real DB Summary Cards: 4 operational cards on mobile, all 6 on desktop */}
+      <section aria-label="Dashboard summary" className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 sm:gap-3.5">
         <div className="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-xs">
           <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">New Orders</p>
           <p className="text-2xl font-black text-[#2A5BE9] mt-1">{acceptedCount}</p>
         </div>
-        <div className="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-xs">
+        <div className="hidden md:block bg-white rounded-2xl p-4 border border-slate-200/80 shadow-xs">
           <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Pending Pay</p>
           <p className="text-2xl font-black text-slate-700 mt-1">{pendingCount}</p>
         </div>
@@ -103,12 +121,12 @@ export default async function BusinessOverviewPage() {
         </div>
         <div className="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-xs">
           <div className="flex items-center justify-between">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Completed</p>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Completed Today</p>
             <CheckCircle2 className="w-4 h-4 text-slate-500" />
           </div>
           <p className="text-2xl font-black text-slate-900 mt-1">{completedToday}</p>
         </div>
-        <div className="bg-white rounded-2xl p-4 border border-slate-200/80 shadow-xs">
+        <div className="hidden md:block bg-white rounded-2xl p-4 border border-slate-200/80 shadow-xs">
           <div className="flex items-center justify-between">
             <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Today Revenue</p>
             <IndianRupee className="w-4 h-4 text-[#2A5BE9]" />
@@ -146,7 +164,9 @@ export default async function BusinessOverviewPage() {
                 >
                   <div className="min-w-0">
                     <p className="font-bold text-sm text-slate-900">
-                      #{getDisplayOrderNumber(o)}
+                      {formatSimpleOrderLabel(o).isSequential
+                        ? formatSimpleOrderLabel(o).label
+                        : `#${getDisplayOrderNumber(o)}`}
                     </p>
                     <p className="text-xs text-slate-500 capitalize">{o.status.replace("_", " ")}</p>
                   </div>
@@ -161,12 +181,12 @@ export default async function BusinessOverviewPage() {
 
         <section className="lg:col-span-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-3">
           {[
-            { href: "/shop/settings/services", title: "Printing Services", desc: "Toggle supported services, binding & add-ons", icon: IndianRupee, show: true },
-            { href: "/shop/pricing", title: "Pricing & Matrix", desc: "Update page rates, binding, and rules", icon: IndianRupee, show: true },
-            { href: "/shop/staff", title: "Staff Management", desc: "Invite counter staff and manage PINs", icon: Users, show: isOwner },
-            { href: "/shop/reports", title: "Reports & Analytics", desc: "View revenue trends and peak hours", icon: BarChart3, show: true },
-            { href: "/shop/settings", title: "Shop Settings", desc: "Edit shop hours, address, and contact", icon: Settings, show: true },
-            { href: "/shop/settings/payment", title: "Razorpay Payments", desc: "Verify keys and webhook status", icon: CreditCard, show: isOwner },
+            { href: "/shop/settings/services", title: "Printing Services", desc: "Toggle supported services, binding & add-ons", icon: IndianRupee, show: true, desktopOnly: false },
+            { href: "/shop/pricing", title: "Pricing & Matrix", desc: "Update page rates, binding, and rules", icon: IndianRupee, show: true, desktopOnly: false },
+            { href: "/shop/staff", title: "Staff Management", desc: "Invite counter staff and manage PINs", icon: Users, show: isOwner, desktopOnly: true },
+            { href: "/shop/reports", title: "Reports & Analytics", desc: "View revenue trends and peak hours", icon: BarChart3, show: true, desktopOnly: true },
+            { href: "/shop/settings", title: "Shop Settings", desc: "Edit shop hours, address, and contact", icon: Settings, show: true, desktopOnly: false },
+            { href: "/shop/settings/payment", title: "Razorpay Payments", desc: "Verify keys and webhook status", icon: CreditCard, show: isOwner, desktopOnly: false },
           ]
             .filter((item) => item.show)
             .map((item) => {
@@ -175,7 +195,7 @@ export default async function BusinessOverviewPage() {
                 <Link
                   key={item.href}
                   href={item.href}
-                  className="bg-white hover:border-[#A5B4DE] rounded-2xl p-4 border border-slate-200/80 shadow-xs flex items-center gap-3.5 transition-all"
+                  className={`${item.desktopOnly ? "hidden md:flex" : "flex"} bg-white hover:border-[#A5B4DE] rounded-2xl p-4 border border-slate-200/80 shadow-xs items-center gap-3.5 transition-all`}
                 >
                   <div className="w-10 h-10 rounded-xl bg-[#E9F0FF] text-[#2A5BE9] flex items-center justify-center shrink-0">
                     <Icon className="w-5 h-5" />

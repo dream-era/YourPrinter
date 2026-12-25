@@ -81,7 +81,7 @@ export function useMapShops(
   }>({
     queryKey,
     enabled,
-    staleTime: 20_000,
+    staleTime: 0,
     queryFn: async () => {
       const url = new URL("/api/shops/nearby", window.location.origin);
       if (roundedLat !== undefined && roundedLng !== undefined) {
@@ -94,7 +94,7 @@ export function useMapShops(
       if (q?.trim()) url.searchParams.set("q", q.trim());
       if (filter && filter !== "All") url.searchParams.set("filter", filter);
 
-      const res = await fetch(url.toString());
+      const res = await fetch(url.toString(), { cache: "no-store" });
       if (!res.ok) throw new Error("Failed to fetch shops");
       const json = await res.json();
       const rawShops = json.shops || [];
@@ -168,6 +168,15 @@ export function useMapShops(
             ),
           };
         });
+      })
+      .on("postgres_changes", { event: "INSERT", schema: "public", table: "shops" }, () => {
+        queryClient.invalidateQueries({ queryKey: ["nearby-shops"] });
+      })
+      .on("postgres_changes", { event: "DELETE", schema: "public", table: "shops" }, () => {
+        queryClient.invalidateQueries({ queryKey: ["nearby-shops"] });
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "shop_payment_settings" }, () => {
+        queryClient.invalidateQueries({ queryKey: ["nearby-shops"] });
       })
       .subscribe();
 

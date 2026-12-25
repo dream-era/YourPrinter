@@ -1,11 +1,18 @@
 "use client";
 
-import React, { useState, useRef, useEffect } from "react";
-import { Bell, LogOut, MapPin } from "lucide-react";
+import React, { useState, useRef, useEffect, useCallback } from "react";
+import { AlertCircle, Bell, LogOut, MapPin, RefreshCw } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { toast } from "sonner";
 import NotificationPreferencesPanel from "@/components/business/NotificationPreferencesPanel";
+import {
+  fetchWithTimeout,
+  getNetworkErrorMessage,
+  isAbortError,
+  promiseWithTimeout,
+  RequestTimeoutError,
+} from "@/lib/net/fetch-with-timeout";
 
 export default function SettingsClient({ shopId, isOwner = true }: { shopId: string; isOwner?: boolean }) {
   const router = useRouter();
@@ -22,10 +29,22 @@ export default function SettingsClient({ shopId, isOwner = true }: { shopId: str
     contactPhone: "",
   });
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const [isLocating, setIsLocating] = useState(false);
   const [profileImg, setProfileImg] = useState("");
   const [ownerName, setOwnerName] = useState("Shop Owner");
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const inFlightLoadRef = useRef(false);
+  const hasLoadedRef = useRef(false);
+  const savedSnapshotRef = useRef("");
+  const formDataRef = useRef(formData);
+  formDataRef.current = formData;
+
+  const isDirtyRef = useRef(false);
+  isDirtyRef.current = hasLoadedRef.current && savedSnapshotRef.current !== JSON.stringify(formData);
 
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -35,34 +54,99 @@ export default function SettingsClient({ shopId, isOwner = true }: { shopId: str
     }
   };
 
-  useEffect(() => {
-    async function loadShop() {
-      try {
-        const res = await fetch(`/api/shops/${shopId}`);
-        if (res.ok) {
-          const data = await res.json();
-          setFormData({
-            name: data.name || "",
-            description: data.description || "",
-            address: data.address || "",
-            latitude: data.latitude || 0,
-            longitude: data.longitude || 0,
-            contactEmail: data.contact_email || "",
-            contactPhone: data.contact_phone || "",
-            businessHours: typeof data.business_hours === "string" ? data.business_hours : JSON.stringify(data.business_hours || {}),
-          });
-          if (data.logo_url) setProfileImg(data.logo_url);
-        } else {
-          toast.error("Failed to load shop settings.");
-        }
-      } catch {
-        toast.error("Failed to load shop settings.");
-      } finally {
+  const loadShop = useCallback(async ({ preserveUnsaved = false }: { preserveUnsaved?: boolean } = {}) => {
+    if (inFlightLoadRef.current) return null;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    inFlightLoadRef.current = true;
+
+    if (!hasLoadedRef.current && mountedRef.current) {
+      setLoading(true);
+      setLoadError(null);
+    }
+
+    try {
+      const res = await fetchWithTimeout(`/api/shops/${shopId}`, {
+        cache: "no-store",
+        signal: controller.signal,
+        timeoutMs: 10_000,
+        timeoutMessage: "Shop settings took too long to load. Please retry.",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current || controller.signal.aborted) return null;
+
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to load shop settings.");
+      }
+
+      const nextForm = {
+        name: data.name || "",
+        description: data.description || "",
+        address: data.address || "",
+        latitude: data.latitude || 0,
+        longitude: data.longitude || 0,
+        contactEmail: data.contact_email || "",
+        contactPhone: data.contact_phone || "",
+        businessHours:
+          typeof data.business_hours === "string"
+            ? data.business_hours
+            : JSON.stringify(data.business_hours || {}),
+      };
+
+      const nextSnapshot = JSON.stringify(nextForm);
+      savedSnapshotRef.current = nextSnapshot;
+      hasLoadedRef.current = true;
+      setLoadError(null);
+
+      if (!preserveUnsaved || !isDirtyRef.current) {
+        setFormData(nextForm);
+      }
+      if (data.logo_url) setProfileImg(data.logo_url);
+      return nextForm;
+    } catch (err) {
+      if (isAbortError(err) || !mountedRef.current) return null;
+      const msg = getNetworkErrorMessage(err, "Failed to load shop settings.");
+      if (!hasLoadedRef.current) {
+        setLoadError(msg);
+      }
+      toast.error(msg);
+      return null;
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      inFlightLoadRef.current = false;
+      if (mountedRef.current) {
         setLoading(false);
       }
     }
-    loadShop();
   }, [shopId]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    loadShop();
+
+    const handleResumeRecovery = () => {
+      if (!mountedRef.current || inFlightLoadRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (!hasLoadedRef.current) {
+        loadShop({ preserveUnsaved: true });
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleResumeRecovery);
+    window.addEventListener("pageshow", handleResumeRecovery);
+
+    return () => {
+      mountedRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      inFlightLoadRef.current = false;
+      document.removeEventListener("visibilitychange", handleResumeRecovery);
+      window.removeEventListener("pageshow", handleResumeRecovery);
+    };
+  }, [loadShop]);
 
   const handleGetLocation = () => {
     if (!navigator.geolocation) {
@@ -76,24 +160,35 @@ export default function SettingsClient({ shopId, isOwner = true }: { shopId: str
         const { latitude, longitude } = position.coords;
         try {
           // Use OpenStreetMap Nominatim API for free reverse geocoding
-          const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${latitude}&lon=${longitude}`);
+          const res = await fetchWithTimeout(
+            `https://nominatim.openstreetmap.org/reverse?format=json&lat=${latitude}&lon=${longitude}`,
+            { timeoutMs: 8_000, timeoutMessage: "Address lookup timed out." }
+          );
           if (!res.ok) throw new Error("Failed to fetch address");
           const data = await res.json();
           const addressText = data.display_name;
           
-          setFormData(p => ({ ...p, address: addressText, latitude, longitude }));
-          toast.success("Location updated! Please verify the address.");
-        } catch (error) {
-          toast.error("Could not fetch address from coordinates.");
+          if (mountedRef.current) {
+            setFormData(p => ({ ...p, address: addressText, latitude, longitude }));
+            toast.success("Location updated! Please verify the address.");
+          }
+        } catch (err) {
+          if (mountedRef.current) {
+            toast.error(getNetworkErrorMessage(err, "Could not fetch address from coordinates."));
+          }
         } finally {
-          setIsLocating(false);
+          if (mountedRef.current) {
+            setIsLocating(false);
+          }
         }
       },
-      (error) => {
-        setIsLocating(false);
-        toast.error("Failed to get your location. Please check browser permissions.");
+      () => {
+        if (mountedRef.current) {
+          setIsLocating(false);
+          toast.error("Failed to get your location. Please check browser permissions.");
+        }
       },
-      { enableHighAccuracy: true }
+      { enableHighAccuracy: true, timeout: 10_000 }
     );
   };
 
@@ -126,12 +221,14 @@ export default function SettingsClient({ shopId, isOwner = true }: { shopId: str
   };
 
   const handleSave = async () => {
+    if (saving || loading) return;
+    setSaving(true);
     try {
       let parsedHours = {};
       if (formData.businessHours.trim() !== "") {
         try {
           parsedHours = JSON.parse(formData.businessHours);
-        } catch (e) {
+        } catch {
           throw new Error("Business Hours must be valid JSON format (e.g. {\"monday\": {\"open\": \"09:00\", \"close\": \"18:00\"}})");
         }
       }
@@ -145,43 +242,97 @@ export default function SettingsClient({ shopId, isOwner = true }: { shopId: str
         contactEmail: formData.contactEmail,
         contactPhone: formData.contactPhone,
         businessHours: parsedHours,
-        // logoUrl: profileImg // we would need to upload the image to GCS first
       };
 
-      const res = await fetch(`/api/shops/${shopId}`, {
+      const res = await fetchWithTimeout(`/api/shops/${shopId}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        timeoutMs: 10_000,
+        timeoutMessage: "Save timed out. Checking server state while keeping your edits...",
       });
       
       if (!res.ok) {
         const errData = await res.json().catch(() => null);
         if (errData?.details) {
-          // Flatten zod details to string
           throw new Error(JSON.stringify(errData.details));
         }
         throw new Error(errData?.error || `Failed to save settings (HTTP ${res.status}: ${res.statusText})`);
       }
-      
+
+      savedSnapshotRef.current = JSON.stringify(formDataRef.current);
       toast.success("Shop settings saved successfully!");
-    } catch (err: any) {
-      toast.error(err.message || "Failed to save settings");
+    } catch (err: unknown) {
+      if (err instanceof RequestTimeoutError) {
+        // Reload authoritative server state without discarding unsaved local edits
+        const authoritative = await loadShop({ preserveUnsaved: true });
+        if (
+          authoritative &&
+          authoritative.name === formDataRef.current.name &&
+          authoritative.address === formDataRef.current.address &&
+          authoritative.contactPhone === formDataRef.current.contactPhone
+        ) {
+          toast.success("Shop settings confirmed saved on server.");
+          return;
+        }
+      }
+      if (mountedRef.current) {
+        toast.error(getNetworkErrorMessage(err, "Failed to save settings"));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
   const handleLogout = async () => {
     try {
       await Promise.all([
-        supabase.auth.signOut(),
-        fetch("/api/auth/staff-logout", { method: "POST" }).catch(() => {}),
+        promiseWithTimeout(supabase.auth.signOut(), 6_000, "Logout timed out."),
+        fetchWithTimeout("/api/auth/staff-logout", {
+          method: "POST",
+          timeoutMs: 5_000,
+        }).catch(() => {}),
       ]);
       toast.success("Logged out successfully");
       router.push("/");
       router.refresh();
-    } catch {
-      toast.error("Failed to log out");
+    } catch (err) {
+      toast.error(getNetworkErrorMessage(err, "Failed to log out"));
     }
   };
+
+  if (loading) {
+    return (
+      <div className="flex-1 flex flex-col h-full bg-[#F8FAFC] p-4 md:p-8 animate-pulse">
+        <div className="max-w-4xl mx-auto w-full space-y-6">
+          <div className="h-20 bg-white rounded-[16px] border border-[#E5EAF5]" />
+          <div className="h-24 bg-white rounded-[16px] border border-[#E5EAF5]" />
+          <div className="h-72 bg-white rounded-[16px] border border-[#E5EAF5]" />
+        </div>
+      </div>
+    );
+  }
+
+  if (loadError && !hasLoadedRef.current) {
+    return (
+      <div className="flex-1 flex items-center justify-center p-6 bg-[#F8FAFC]">
+        <div className="bg-white border border-red-200 rounded-2xl p-6 max-w-md w-full text-center space-y-4 shadow-sm">
+          <AlertCircle className="w-8 h-8 text-red-500 mx-auto" />
+          <p className="text-sm font-semibold text-red-700">{loadError}</p>
+          <button
+            type="button"
+            onClick={() => loadShop()}
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#2A5BE9] hover:bg-[#1E4AD1] text-white font-bold text-sm"
+          >
+            <RefreshCw className="w-4 h-4" />
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex-1 flex flex-col h-full bg-[#F8FAFC] overflow-y-auto custom-scrollbar">
@@ -387,8 +538,8 @@ export default function SettingsClient({ shopId, isOwner = true }: { shopId: str
                   const closeTime = isOpen ? hoursObj[day].close : "18:00";
 
                   return (
-                    <div key={day} className="flex items-center gap-4 p-3 bg-slate-50 border border-slate-200 rounded-xl">
-                      <div className="flex items-center gap-3 w-32 shrink-0">
+                    <div key={day} className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4 p-3 bg-slate-50 border border-slate-200 rounded-xl min-w-0">
+                      <div className="flex items-center gap-3 sm:w-32 shrink-0">
                         <input 
                           type="checkbox" 
                           checked={isOpen}
@@ -399,7 +550,7 @@ export default function SettingsClient({ shopId, isOwner = true }: { shopId: str
                       </div>
                       
                       {isOpen ? (
-                        <div className="flex items-center gap-2 flex-1">
+                        <div className="flex items-center gap-2 flex-1 flex-wrap min-w-0">
                           <input 
                             type="time" 
                             value={openTime}
@@ -427,19 +578,50 @@ export default function SettingsClient({ shopId, isOwner = true }: { shopId: str
             {isOwner && (
               <div className="pt-4">
                 <button 
+                  type="button"
                   onClick={handleSave}
-                  disabled={loading}
+                  disabled={loading || saving}
                   className="w-full sm:w-auto bg-[#2A5BE9] hover:bg-[#1f4cd9] disabled:opacity-50 text-white font-bold h-12 px-8 rounded-[12px] shadow-sm transition-colors text-[15px]"
                 >
-                  Save Changes
+                  {saving ? "Saving..." : "Save Changes"}
                 </button>
               </div>
             )}
           </div>
         </div>
 
+        {/* Mobile Quick Controls (< 768px): essential links without Staff/Reports clutter */}
+        <div className="md:hidden grid grid-cols-2 gap-2.5 mt-6">
+          <a
+            href="/shop/settings/services"
+            className="min-h-[48px] px-3.5 py-3 rounded-2xl bg-white border border-[#E5EAF5] text-xs font-bold text-slate-900 flex items-center justify-center text-center shadow-xs hover:border-[#2A5BE9]"
+          >
+            Printing Services
+          </a>
+          <a
+            href="/shop/pricing"
+            className="min-h-[48px] px-3.5 py-3 rounded-2xl bg-white border border-[#E5EAF5] text-xs font-bold text-slate-900 flex items-center justify-center text-center shadow-xs hover:border-[#2A5BE9]"
+          >
+            Pricing &amp; Matrix
+          </a>
+          {isOwner && (
+            <a
+              href="/shop/settings/payment"
+              className="min-h-[48px] px-3.5 py-3 rounded-2xl bg-white border border-[#E5EAF5] text-xs font-bold text-slate-900 flex items-center justify-center text-center shadow-xs hover:border-[#2A5BE9]"
+            >
+              Payment Setup
+            </a>
+          )}
+          <a
+            href="#notifications-section"
+            className="min-h-[48px] px-3.5 py-3 rounded-2xl bg-white border border-[#E5EAF5] text-xs font-bold text-slate-900 flex items-center justify-center text-center shadow-xs hover:border-[#2A5BE9]"
+          >
+            Notifications
+          </a>
+        </div>
+
         {/* Notification & Push Alert Preferences */}
-        <div className="bg-white border border-[#E5EAF5] rounded-[16px] shadow-sm overflow-hidden mt-6 md:mt-8">
+        <div id="notifications-section" className="bg-white border border-[#E5EAF5] rounded-[16px] shadow-sm overflow-hidden mt-6 md:mt-8">
           <div className="px-4 md:px-8 py-6 border-b border-[#E5EAF5]">
             <h2 className="text-[20px] font-bold text-[#111827] flex items-center gap-2">
               <Bell className="w-5 h-5 text-[#2A5BE9]" />

@@ -1,8 +1,13 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
+import {
+  fetchWithTimeout,
+  getNetworkErrorMessage,
+  isAbortError,
+} from "@/lib/net/fetch-with-timeout";
 import {
   ArrowLeft,
   BookOpen,
@@ -209,8 +214,13 @@ export default function OptionsClient() {
     buildDefaultShopServicesConfig(DEFAULT_PRICING_CONFIG)
   );
   const [loadingShopServices, setLoadingShopServices] = useState(true);
+  const [shopLoadError, setShopLoadError] = useState<string | null>(null);
   const [shopBlockedReason, setShopBlockedReason] = useState<string | null>(null);
   const [pricingBlockedReason, setPricingBlockedReason] = useState<string | null>(null);
+  const [priceCalcRetryKey, setPriceCalcRetryKey] = useState(0);
+  const mountedRef = useRef(true);
+  const shopAbortRef = useRef<AbortController | null>(null);
+  const inFlightShopRef = useRef(false);
 
   // Accordion open state: Basic Printing open by default in document mode; Additional Services open in passport-only mode
   const [openBasic, setOpenBasic] = useState(!passportOnlyMode);
@@ -281,116 +291,177 @@ export default function OptionsClient() {
   }, [shopId, documentId, passportOnlyMode, router]);
 
   // Fetch shop details + supported printing services
-  useEffect(() => {
-    if (!shopId) return;
-    let active = true;
+  const loadShop = useCallback(async () => {
+    if (!shopId || inFlightShopRef.current) return;
+    shopAbortRef.current?.abort();
+    const controller = new AbortController();
+    shopAbortRef.current = controller;
+    inFlightShopRef.current = true;
 
-    const loadShop = async () => {
+    if (mountedRef.current) {
       setLoadingShopServices(true);
-      try {
-        const res = await fetch(`/api/shops/${shopId}`, { cache: "no-store" });
-        const data = await res.json().catch(() => ({}));
-        if (!active) return;
+      setShopLoadError(null);
+    }
 
-        if (!res.ok) {
-          toast.error(data.error || "Unable to load selected shop details.");
-          return;
-        }
+    try {
+      const res = await fetchWithTimeout(`/api/shops/${shopId}`, {
+        cache: "no-store",
+        signal: controller.signal,
+        timeoutMs: 10_000,
+        timeoutMessage: "Shop printing options took too long to load. Please retry.",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current || controller.signal.aborted) return;
 
-        if (data.name) setShopName(data.name);
+      if (!res.ok) {
+        const message = data.error || "Unable to load selected shop details.";
+        setShopLoadError(message);
+        toast.error(message);
+        return;
+      }
 
-        if (data.paymentReady === false) {
-          setShopBlockedReason(
-            data.paymentUnavailableReason ||
-              "This shop has not finished Razorpay payment setup and cannot accept orders yet."
-          );
-        } else {
-          setShopBlockedReason(null);
-        }
+      if (data.name) setShopName(data.name);
 
-        if (data.pricingReady === false) {
-          setPricingBlockedReason("This shop has not configured pricing yet.");
-        } else {
-          setPricingBlockedReason(null);
-        }
+      if (data.paymentReady === false) {
+        setShopBlockedReason(
+          data.paymentUnavailableReason ||
+            "This shop has not finished Razorpay payment setup and cannot accept orders yet."
+        );
+      } else {
+        setShopBlockedReason(null);
+      }
 
-        let resolvedServices: ShopServicesConfig | null = data.serviceConfig || null;
-        if (!resolvedServices && data.pricing) {
-          resolvedServices = hydrateShopServices(data.pricing);
-        }
-        if (resolvedServices) {
-          setServices(resolvedServices);
+      if (data.pricingReady === false) {
+        setPricingBlockedReason("This shop has not configured pricing yet.");
+      } else {
+        setPricingBlockedReason(null);
+      }
 
-          setColorMode((prev) => {
-            if (prev === "bw" && !resolvedServices!.standard.bw && resolvedServices!.standard.color) {
-              return "color";
-            }
-            if (prev === "color" && !resolvedServices!.standard.color && resolvedServices!.standard.bw) {
-              return "bw";
-            }
-            return prev;
-          });
-          setDuplex((prev) => {
-            if (!prev && !resolvedServices!.standard.singleSide && resolvedServices!.standard.doubleSide) {
-              return true;
-            }
-            if (prev && !resolvedServices!.standard.doubleSide && resolvedServices!.standard.singleSide) {
-              return false;
-            }
-            return prev;
-          });
-          setPaperSize((prev) => {
-            if (prev === "A3" && !resolvedServices!.standard.a3 && resolvedServices!.standard.a4) {
-              return "A4";
-            }
-            if (prev === "A4" && !resolvedServices!.standard.a4 && resolvedServices!.standard.a3) {
-              return "A3";
-            }
-            return prev;
-          });
-          setOrientation((prev) => {
-            if (
-              prev === "portrait" &&
-              !resolvedServices!.standard.portrait &&
-              resolvedServices!.standard.landscape
-            ) {
-              return "landscape";
-            }
-            if (
-              prev === "landscape" &&
-              !resolvedServices!.standard.landscape &&
-              resolvedServices!.standard.portrait
-            ) {
-              return "portrait";
-            }
-            return prev;
-          });
-          setLaminationSize(resolvedServices.additional.lamination.a4Enabled ? "A4" : "A3");
+      let resolvedServices: ShopServicesConfig | null = data.serviceConfig || null;
+      if (!resolvedServices && data.pricing) {
+        resolvedServices = hydrateShopServices(data.pricing);
+      }
+      if (resolvedServices) {
+        setServices(resolvedServices);
 
-          const pp = resolvedServices.additional.passportPhoto;
-          if (pp.dimensions.length > 0) {
-            setPassportPhotoSize((prev) =>
-              pp.dimensions.includes(prev) ? prev : pp.dimensions[0]
-            );
+        setColorMode((prev) => {
+          if (prev === "bw" && !resolvedServices!.standard.bw && resolvedServices!.standard.color) {
+            return "color";
           }
-          setPassportPhotoFinish((prev) => {
-            if (prev === "Glossy" && !pp.glossyEnabled && pp.matteEnabled) return "Matte";
-            if (prev === "Matte" && !pp.matteEnabled && pp.glossyEnabled) return "Glossy";
-            return prev;
-          });
+          if (prev === "color" && !resolvedServices!.standard.color && resolvedServices!.standard.bw) {
+            return "bw";
+          }
+          return prev;
+        });
+        setDuplex((prev) => {
+          if (!prev && !resolvedServices!.standard.singleSide && resolvedServices!.standard.doubleSide) {
+            return true;
+          }
+          if (prev && !resolvedServices!.standard.doubleSide && resolvedServices!.standard.singleSide) {
+            return false;
+          }
+          return prev;
+        });
+        setPaperSize((prev) => {
+          if (prev === "A3" && !resolvedServices!.standard.a3 && resolvedServices!.standard.a4) {
+            return "A4";
+          }
+          if (prev === "A4" && !resolvedServices!.standard.a4 && resolvedServices!.standard.a3) {
+            return "A3";
+          }
+          return prev;
+        });
+        setOrientation((prev) => {
+          if (
+            prev === "portrait" &&
+            !resolvedServices!.standard.portrait &&
+            resolvedServices!.standard.landscape
+          ) {
+            return "landscape";
+          }
+          if (
+            prev === "landscape" &&
+            !resolvedServices!.standard.landscape &&
+            resolvedServices!.standard.portrait
+          ) {
+            return "portrait";
+          }
+          return prev;
+        });
+        setLaminationSize(resolvedServices.additional.lamination.a4Enabled ? "A4" : "A3");
+
+        const pp = resolvedServices.additional.passportPhoto;
+        if (pp.dimensions.length > 0) {
+          setPassportPhotoSize((prev) =>
+            pp.dimensions.includes(prev) ? prev : pp.dimensions[0]
+          );
         }
-      } catch {
-        if (active) toast.error("Failed to fetch shop printing capabilities.");
-      } finally {
-        if (active) setLoadingShopServices(false);
+        setPassportPhotoFinish((prev) => {
+          if (prev === "Glossy" && !pp.glossyEnabled && pp.matteEnabled) return "Matte";
+          if (prev === "Matte" && !pp.matteEnabled && pp.glossyEnabled) return "Glossy";
+          return prev;
+        });
+      }
+      setShopLoadError(null);
+    } catch (err) {
+      if (isAbortError(err) || !mountedRef.current) return;
+      const message = getNetworkErrorMessage(
+        err,
+        "Failed to fetch shop printing capabilities."
+      );
+      setShopLoadError(message);
+    } finally {
+      if (shopAbortRef.current === controller) {
+        shopAbortRef.current = null;
+      }
+      inFlightShopRef.current = false;
+      if (mountedRef.current) {
+        setLoadingShopServices(false);
+      }
+    }
+  }, [shopId]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    loadShop();
+
+    return () => {
+      mountedRef.current = false;
+      shopAbortRef.current?.abort();
+      shopAbortRef.current = null;
+      inFlightShopRef.current = false;
+    };
+  }, [loadShop]);
+
+  useEffect(() => {
+    const handleResumeRecovery = () => {
+      if (!mountedRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      if (shopLoadError && !inFlightShopRef.current) {
+        loadShop();
+      } else if (priceCalcError) {
+        setPriceCalcRetryKey((k) => k + 1);
       }
     };
 
-    loadShop();
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleResumeRecovery);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("pageshow", handleResumeRecovery);
+    }
+
     return () => {
-      active = false;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleResumeRecovery);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pageshow", handleResumeRecovery);
+      }
     };
-  }, [shopId]);
+  }, [shopLoadError, priceCalcError, loadShop]);
 
   const parsedPageRange = useMemo(() => {
     if (!pageRangeText.trim()) {
@@ -504,11 +575,12 @@ export default function OptionsClient() {
     }
 
     let active = true;
+    const controller = new AbortController();
     const calculatePrice = async () => {
       setCalculatingPrice(true);
       setPriceCalcError(null);
       try {
-        const res = await fetch("/api/pricing/calculate", {
+        const res = await fetchWithTimeout("/api/pricing/calculate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -516,9 +588,12 @@ export default function OptionsClient() {
             documentId: resolvedDocumentId,
             printOptions: buildPrintOptionsPayload(flowState),
           }),
+          signal: controller.signal,
+          timeoutMs: 10_000,
+          timeoutMessage: "Price calculation timed out. Please retry.",
         });
         const data = await res.json().catch(() => ({}));
-        if (!active) return;
+        if (!active || controller.signal.aborted) return;
         if (!res.ok) {
           setPriceCalcError(data.error || "Unable to compute price");
           setTotalAmountPaise(null);
@@ -528,8 +603,11 @@ export default function OptionsClient() {
             data.effectivePages ?? data.pageCount ?? parsedPageRange.effectivePages
           );
         }
-      } catch {
-        if (active) setPriceCalcError("Network error while calculating price");
+      } catch (err) {
+        if (isAbortError(err) || !active) return;
+        setPriceCalcError(
+          getNetworkErrorMessage(err, "Network error while calculating price")
+        );
       } finally {
         if (active) setCalculatingPrice(false);
       }
@@ -539,6 +617,7 @@ export default function OptionsClient() {
     return () => {
       active = false;
       clearTimeout(timer);
+      controller.abort();
     };
   }, [
     shopId,
@@ -549,6 +628,7 @@ export default function OptionsClient() {
     flowState,
     selectedPhotoPackage.price,
     passportPhotoQty,
+    priceCalcRetryKey,
   ]);
 
   const handlePassportPhotoUpload = async (file: File) => {
@@ -560,7 +640,7 @@ export default function OptionsClient() {
 
     setUploadingPhoto(true);
     try {
-      const initRes = await fetch("/api/documents/upload-url", {
+      const initRes = await fetchWithTimeout("/api/documents/upload-url", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -570,31 +650,38 @@ export default function OptionsClient() {
           fileSize: file.size,
           pageCount: 1,
         }),
+        timeoutMs: 10_000,
+        timeoutMessage: "Upload preparation timed out. Please retry.",
       });
       const initData = await initRes.json().catch(() => ({}));
       if (!initRes.ok || !initData.signedUrl || !initData.documentId) {
         throw new Error(initData.error || "Unable to initialize passport photo upload.");
       }
 
-      const putRes = await fetch(initData.signedUrl, {
+      const putRes = await fetchWithTimeout(initData.signedUrl, {
         method: "PUT",
         headers: {
           "Content-Type": check.mimeType,
         },
         body: file,
+        timeoutMs: 15_000,
+        timeoutMessage: "Passport photo upload timed out. Please retry.",
       });
       if (!putRes.ok) {
         throw new Error("Passport photo upload to cloud storage failed. Please retry.");
       }
 
-      const procRes = await fetch(`/api/documents/${initData.documentId}/process`, {
+      const procRes = await fetchWithTimeout(`/api/documents/${initData.documentId}/process`, {
         method: "POST",
+        timeoutMs: 10_000,
+        timeoutMessage: "Passport photo verification timed out. Please retry.",
       });
       const procData = await procRes.json().catch(() => ({}));
       if (!procRes.ok) {
         throw new Error(procData.error || "Could not verify uploaded passport photo.");
       }
 
+      if (!mountedRef.current) return;
       const nextPreviewUrl = URL.createObjectURL(file);
       setPassportPhotoPreviewUrl((prev) => {
         if (prev) URL.revokeObjectURL(prev);
@@ -604,9 +691,13 @@ export default function OptionsClient() {
       setPassportPhotoFileName(file.name);
       toast.success("Passport photo uploaded and verified!");
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to upload passport photo");
+      if (mountedRef.current) {
+        toast.error(getNetworkErrorMessage(err, "Failed to upload passport photo"));
+      }
     } finally {
-      setUploadingPhoto(false);
+      if (mountedRef.current) {
+        setUploadingPhoto(false);
+      }
     }
   };
 
@@ -726,6 +817,20 @@ export default function OptionsClient() {
               </p>
             </div>
             {loadingShopServices && <Loader2 className="w-4 h-4 text-[#2A5BE9] animate-spin shrink-0" />}
+          </div>
+        )}
+
+        {shopLoadError && (
+          <div className="bg-red-50 border border-red-200 rounded-2xl p-4 text-[13px] font-semibold text-red-700 flex items-center justify-between gap-3">
+            <span>{shopLoadError}</span>
+            <button
+              type="button"
+              onClick={() => loadShop()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-red-200 text-red-700 hover:bg-red-100/60 font-bold text-xs shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Retry
+            </button>
           </div>
         )}
 
@@ -1616,7 +1721,17 @@ export default function OptionsClient() {
                   Calculating...
                 </span>
               ) : priceCalcError ? (
-                <span className="text-[13px] font-bold text-red-600">{priceCalcError}</span>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[13px] font-bold text-red-600">{priceCalcError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setPriceCalcRetryKey((k) => k + 1)}
+                    className="inline-flex items-center gap-1 text-[12px] font-bold text-[#2A5BE9] hover:underline shrink-0"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Retry
+                  </button>
+                </div>
               ) : (
                 <span className="text-[22px] font-black text-[#111827]">
                   ₹{((totalAmountPaise ?? 0) / 100).toFixed(2)}

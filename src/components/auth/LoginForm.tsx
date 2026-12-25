@@ -53,10 +53,23 @@ export function LoginForm() {
       setError(`This Google account is registered as a ${typeStr}. Please use the ${typeStr} login instead.`);
     } else if (urlError === "missing_login_role") {
       setError("We couldn't determine your login intent. Please select Student or Business and try again.");
+    } else if (urlError === "session_check_timeout") {
+      setError("We couldn't verify your session right now due to a slow network connection. Please sign in or retry.");
     } else if (urlError) {
       setError(decodeURIComponent(urlError));
     }
   }, [searchParams]);
+
+  const getSafePostLoginDestination = () => {
+    const requested = searchParams.get("redirectTo")?.trim();
+    const defaultDest = isStudent ? "/customer/shops" : "/shop/orders";
+    if (!requested || !requested.startsWith("/") || requested.startsWith("//") || requested.startsWith("/auth")) {
+      return defaultDest;
+    }
+    if (isStudent && requested.startsWith("/customer")) return requested;
+    if (!isStudent && requested.startsWith("/shop")) return requested;
+    return defaultDest;
+  };
 
   const isStudent = authType === "student";
   const primaryColor = isStudent ? "bg-[#2563EB]" : "bg-[#7C3AED]";
@@ -78,10 +91,13 @@ export function LoginForm() {
       shopIdentifier
     );
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
     try {
       const res = await fetch("/api/auth/staff-login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           ...(isUuid ? { shopId: shopIdentifier } : { shopSlug: shopIdentifier }),
           phone,
@@ -91,14 +107,19 @@ export function LoginForm() {
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(json.error || "Invalid staff PIN login");
-        setLoading(false);
         return;
       }
 
-      router.push("/shop/orders");
+      router.push(getSafePostLoginDestination());
       router.refresh();
-    } catch {
-      setError("Network error while logging in");
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setError("Staff login timed out. Please check your connection and try again.");
+      } else {
+        setError("Network error while logging in");
+      }
+    } finally {
+      clearTimeout(timer);
       setLoading(false);
     }
   };
@@ -113,37 +134,74 @@ export function LoginForm() {
     const email = String(formData.get("email") || "").trim();
     const password = String(formData.get("password") || "");
 
-    const res = await supabase.auth.signInWithPassword({ email, password });
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const res = await Promise.race([
+        supabase.auth.signInWithPassword({ email, password }),
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(
+            () => reject(new Error("Sign in timed out. Please check your network and try again.")),
+            12000
+          );
+        }),
+      ]);
 
-    if (res.error) {
-      if (res.error.message.toLowerCase().includes("email not confirmed")) {
-        setError("Please verify your email address. Check your inbox for a confirmation link.");
-      } else if (res.error.message.toLowerCase().includes("invalid login credentials")) {
-        setError("Incorrect email or password. Please try again.");
+      if (res.error) {
+        if (res.error.message.toLowerCase().includes("email not confirmed")) {
+          setError("Please verify your email address. Check your inbox for a confirmation link.");
+        } else if (res.error.message.toLowerCase().includes("invalid login credentials")) {
+          setError("Incorrect email or password. Please try again.");
+        } else {
+          setError(res.error.message);
+        }
       } else {
-        setError(res.error.message);
+        router.push(getSafePostLoginDestination());
+        router.refresh();
       }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to sign in right now. Please try again.");
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
       setLoading(false);
-    } else {
-      router.push(isStudent ? "/customer/shops" : "/shop/orders");
-      router.refresh();
     }
   };
 
   const handleGoogleLogin = async () => {
+    setLoading(true);
+    setError(null);
     const role = authType === "business" ? "owner" : "student";
     document.cookie = `auth_role=${role}; path=/; max-age=3600; SameSite=Lax`;
 
-    await supabase.auth.signInWithOAuth({
-      provider: "google",
-      options: {
-        redirectTo: getAuthCallbackUrl(window.location.origin),
-        queryParams: {
-          access_type: "offline",
-          prompt: "consent",
-        },
-      },
-    });
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const { error: oauthErr } = await Promise.race([
+        supabase.auth.signInWithOAuth({
+          provider: "google",
+          options: {
+            redirectTo: getAuthCallbackUrl(window.location.origin),
+            queryParams: {
+              access_type: "offline",
+              prompt: "consent",
+            },
+          },
+        }),
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(
+            () => reject(new Error("Google sign-in timed out. Please try again.")),
+            10000
+          );
+        }),
+      ]);
+      if (oauthErr) {
+        setError(oauthErr.message);
+        setLoading(false);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to start Google sign-in right now.");
+      setLoading(false);
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
   };
 
   return (

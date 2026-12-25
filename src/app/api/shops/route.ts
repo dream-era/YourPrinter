@@ -8,6 +8,7 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
+import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser } from "@/lib/auth/get-authenticated-user";
@@ -120,6 +121,13 @@ export async function POST(req: NextRequest) {
     }
 
     await supabase.from("pricing").insert({ shop_id: shop.id });
+
+    try {
+      revalidatePath("/api/shops/nearby");
+      revalidatePath(`/api/shops/${shop.id}`);
+    } catch {
+      // Ignore when invoked outside a Next.js request context (e.g., unit tests).
+    }
 
     return NextResponse.json({ shop }, { status: 201 });
   } catch (err: any) {

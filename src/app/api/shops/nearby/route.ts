@@ -10,6 +10,71 @@ import { evaluateShopEligibility } from "@/lib/shops/eligibility";
 import { evaluateBusinessHours } from "@/lib/shops/hours";
 import { summarizeShopPricingAndServices } from "@/lib/shops/services-summary";
 
+export const dynamic = "force-dynamic";
+
+function computeHaversineMeters(
+  lat1: number,
+  lng1: number,
+  lat2: number,
+  lng2: number
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+}
+
+function editDistanceWithinOne(a: string, b: string): boolean {
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+    } else {
+      edits++;
+      if (edits > 1) return false;
+      if (a.length > b.length) i++;
+      else if (b.length > a.length) j++;
+      else {
+        i++;
+        j++;
+      }
+    }
+  }
+  if (i < a.length || j < b.length) edits++;
+  return edits <= 1;
+}
+
+function matchesShopSearchQuery(shop: any, q: string): boolean {
+  const qLower = q.toLowerCase();
+  const fields = [shop.name, shop.address, shop.slug]
+    .filter((v): v is string => typeof v === "string" && v.length > 0)
+    .map((v) => v.toLowerCase());
+
+  if (fields.some((f) => f.includes(qLower))) {
+    return true;
+  }
+
+  const tokens = qLower.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return true;
+
+  const words = fields.flatMap((f) => f.split(/[^a-z0-9]+/).filter(Boolean));
+  return tokens.every((token) => {
+    if (fields.some((f) => f.includes(token))) return true;
+    if (token.length >= 5) {
+      return words.some((w) => w.length >= 4 && editDistanceWithinOne(token, w));
+    }
+    return false;
+  });
+}
+
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const latRaw = searchParams.get("lat");
@@ -76,6 +141,8 @@ export async function GET(req: NextRequest) {
     supabase.from("shop_ratings").select("shop_id, stars").limit(2000)
   ).catch(() => ({ data: null, error: null }));
 
+  const useRpc = hasCoords && !q;
+
   const [
     primaryRes,
     { data: paymentRows },
@@ -83,7 +150,7 @@ export async function GET(req: NextRequest) {
     { data: shopMetaRows },
     ratingsRes,
   ] = await Promise.all([
-    hasCoords
+    useRpc
       ? supabase.rpc("shops_nearby", {
           lat,
           lng,
@@ -96,14 +163,14 @@ export async function GET(req: NextRequest) {
     ratingsQuery,
   ]);
 
-  if (hasCoords && primaryRes.error) {
+  if (useRpc && primaryRes.error) {
     return NextResponse.json(
       { error: "Search failed", details: primaryRes.error.message },
       { status: 500 }
     );
   }
 
-  const rawRows: any[] = hasCoords ? primaryRes.data || [] : shopMetaRows || [];
+  const rawRows: any[] = useRpc ? primaryRes.data || [] : shopMetaRows || [];
   const shopMetaById = new Map<string, any>(
     (shopMetaRows || []).map((row: any) => [row.id, row])
   );
@@ -186,9 +253,19 @@ export async function GET(req: NextRequest) {
       pricingConfigured: pricingShopIds.has(shop.id),
     });
 
+    const computedDistance =
+      typeof shop.distance_meters === "number"
+        ? shop.distance_meters
+        : hasCoords &&
+            typeof shop.latitude === "number" &&
+            typeof shop.longitude === "number" &&
+            !(shop.latitude === 0 && shop.longitude === 0)
+          ? computeHaversineMeters(lat, lng, shop.latitude, shop.longitude)
+          : null;
+
     return {
       ...shop,
-      distance_meters: typeof shop.distance_meters === "number" ? shop.distance_meters : null,
+      distance_meters: computedDistance,
       crowd_level: shop.crowd_level || "low",
       rating: ratingAvg,
       rating_count: ratingCount,
@@ -209,13 +286,7 @@ export async function GET(req: NextRequest) {
   enriched = enriched.filter((shop: any) => includeUnavailable || shop.accepting_orders);
 
   if (q) {
-    const qLower = q.toLowerCase();
-    enriched = enriched.filter(
-      (shop: any) =>
-        shop.name?.toLowerCase().includes(qLower) ||
-        shop.address?.toLowerCase().includes(qLower) ||
-        shop.slug?.toLowerCase().includes(qLower)
-    );
+    enriched = enriched.filter((shop: any) => matchesShopSearchQuery(shop, q));
   }
 
   if (filter) {
@@ -242,7 +313,7 @@ export async function GET(req: NextRequest) {
     { shops: paged, total, page, limit },
     {
       headers: {
-        "Cache-Control": "public, s-maxage=20, stale-while-revalidate=60",
+        "Cache-Control": "public, s-maxage=15, stale-while-revalidate=30",
       },
     }
   );

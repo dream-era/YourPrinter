@@ -5,11 +5,23 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
+import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { requireShopOwner } from "@/lib/auth/require-shop-owner";
 import { evaluateShopEligibility } from "@/lib/shops/eligibility";
 import { hydrateShopServices, type PricingDbRow } from "@/lib/validations/pricing";
+
+function safeRevalidateShopDiscovery(shopId: string) {
+  try {
+    revalidatePath("/api/shops/nearby");
+    revalidatePath(`/api/shops/${shopId}`);
+  } catch {
+    // Ignore when invoked outside a Next.js request context (e.g., unit tests).
+  }
+}
+
+export const dynamic = "force-dynamic";
 
 export async function GET(_req: NextRequest, props: { params: Promise<{ shopId: string }> }) {
   const params = await props.params;
@@ -167,7 +179,7 @@ export async function GET(_req: NextRequest, props: { params: Promise<{ shopId: 
     },
     {
       headers: {
-        "Cache-Control": "public, s-maxage=20, stale-while-revalidate=60",
+        "Cache-Control": "public, s-maxage=15, stale-while-revalidate=30",
       },
     }
   );
@@ -228,6 +240,7 @@ export async function PATCH(req: NextRequest, props: { params: Promise<{ shopId:
       return NextResponse.json({ error: `Database Error: ${error.message}` }, { status: 500 });
     }
 
+    safeRevalidateShopDiscovery(params.shopId);
     return NextResponse.json({ shop });
   } catch (err: any) {
     console.error("Unhandled API exception:", err);

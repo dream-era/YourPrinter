@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { createClient } from "@/lib/supabase/client";
 import {
@@ -11,13 +11,22 @@ import {
   KeyRound,
   LogOut,
   ReceiptText,
+  RefreshCw,
   Settings,
   Trash2,
   Upload,
   X,
   ZoomIn,
 } from "lucide-react";
+import {
+  fetchWithTimeout,
+  getNetworkErrorMessage,
+  isAbortError,
+  promiseWithTimeout,
+} from "@/lib/net/fetch-with-timeout";
 import { getPasswordResetRedirectUrl } from "@/lib/config/app-url";
+import InstallAppButton from "@/components/pwa/InstallAppButton";
+import PushDeviceManager from "@/components/notifications/PushDeviceManager";
 import {
   normalizeProfile,
   type NormalizedProfile,
@@ -30,6 +39,11 @@ import {
 } from "@/lib/storage/avatar";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
+import {
+  createSerializedPreferenceManager,
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  fetchNotificationPreferences,
+} from "@/lib/notifications/preferences-client";
 
 export default function ProfileClient({
   initialUser,
@@ -42,17 +56,24 @@ export default function ProfileClient({
 
   const [user, setUser] = useState<NormalizedProfile>(normalizeProfile(initialUser));
   const [loading, setLoading] = useState(!initialUser);
+  const [profileLoadError, setProfileLoadError] = useState<string | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
   const [showLogoutModal, setShowLogoutModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [loadingPrefs, setLoadingPrefs] = useState(false);
+  const [prefsLoadError, setPrefsLoadError] = useState<string | null>(null);
   const [savingPrefKey, setSavingPrefKey] = useState<string | null>(null);
   const [sendingResetEmail, setSendingResetEmail] = useState(false);
   const [notifPrefs, setNotifPrefs] = useState({
-    browserEnabled: true,
-    notifyOrderStatus: true,
-    soundEnabled: true,
+    browserEnabled: DEFAULT_NOTIFICATION_PREFERENCES.browserEnabled,
+    notifyOrderStatus: DEFAULT_NOTIFICATION_PREFERENCES.notifyOrderStatus,
+    soundEnabled: DEFAULT_NOTIFICATION_PREFERENCES.soundEnabled,
   });
+  const prefsManagerRef = useRef(createSerializedPreferenceManager());
+  const mountedRef = useRef(true);
+  const fetchingUserRef = useRef(false);
+  const loadingPrefsRef = useRef(false);
+  const prefsAbortRef = useRef<AbortController | null>(null);
 
   // Avatar crop/preview modal state
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -64,32 +85,77 @@ export default function ProfileClient({
   const [removingPhoto, setRemovingPhoto] = useState(false);
 
   useEffect(() => {
-    if (initialUser) return;
-    const fetchUser = async () => {
-      try {
-        const {
-          data: { user: authUser },
-        } = await supabase.auth.getUser();
-        if (authUser) {
-          const { data: profile } = await supabase
-            .from("profiles")
-            .select("*")
-            .eq("id", authUser.id)
-            .maybeSingle();
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      prefsAbortRef.current?.abort();
+      prefsAbortRef.current = null;
+      loadingPrefsRef.current = false;
+      fetchingUserRef.current = false;
+    };
+  }, []);
 
-          setUser(normalizeProfile(profile, authUser));
-        } else {
-          router.push("/auth/login");
+  const fetchUser = useCallback(async () => {
+    if (initialUser || fetchingUserRef.current) return;
+    fetchingUserRef.current = true;
+    if (mountedRef.current) {
+      setLoading(true);
+      setProfileLoadError(null);
+    }
+
+    try {
+      const authResult = await promiseWithTimeout(
+        supabase.auth.getUser(),
+        8_000,
+        "Account verification timed out. Please retry."
+      );
+      if (!mountedRef.current) return;
+
+      if (authResult.error) {
+        throw authResult.error;
+      }
+
+      const authUser = authResult.data?.user;
+      if (authUser) {
+        const profileResult = await promiseWithTimeout(
+          Promise.resolve(
+            supabase
+              .from("profiles")
+              .select("*")
+              .eq("id", authUser.id)
+              .maybeSingle()
+          ),
+          8_000,
+          "Profile details timed out. Please retry."
+        );
+        if (!mountedRef.current) return;
+        if (profileResult.error) {
+          throw profileResult.error;
         }
-      } catch (error) {
-        console.error("Error fetching user:", error);
-      } finally {
+        setUser(normalizeProfile(profileResult.data, authUser));
+        setProfileLoadError(null);
+      } else {
+        router.push("/auth/login");
+      }
+    } catch (error) {
+      console.error("Error fetching user:", error);
+      if (mountedRef.current) {
+        setProfileLoadError(
+          getNetworkErrorMessage(error, "Could not load your profile. Please retry.")
+        );
+      }
+    } finally {
+      fetchingUserRef.current = false;
+      if (mountedRef.current) {
         setLoading(false);
       }
-    };
-
-    fetchUser();
+    }
   }, [supabase, initialUser, router]);
+
+  useEffect(() => {
+    if (initialUser) return;
+    fetchUser();
+  }, [initialUser, fetchUser]);
 
   useEffect(() => {
     return () => {
@@ -108,56 +174,138 @@ export default function ProfileClient({
     };
   }, [showLogoutModal, showSettingsModal, previewSrc]);
 
-  useEffect(() => {
-    if (!showSettingsModal) return;
-    let active = true;
-    const loadPrefs = async () => {
+  const loadPrefs = useCallback(async () => {
+    if (loadingPrefsRef.current) return;
+    prefsAbortRef.current?.abort();
+    const controller = new AbortController();
+    prefsAbortRef.current = controller;
+    loadingPrefsRef.current = true;
+
+    if (mountedRef.current) {
       setLoadingPrefs(true);
-      try {
-        const res = await fetch("/api/notifications/preferences");
-        if (!res.ok) return;
-        const json = await res.json();
-        if (active && json?.preferences) {
-          setNotifPrefs({
-            browserEnabled: Boolean(json.preferences.browserEnabled ?? true),
-            notifyOrderStatus: Boolean(json.preferences.notifyOrderStatus ?? true),
-            soundEnabled: Boolean(json.preferences.soundEnabled ?? true),
-          });
-        }
-      } catch {
-        // Keep current defaults cleanly
-      } finally {
-        if (active) setLoadingPrefs(false);
+      setPrefsLoadError(null);
+    }
+
+    try {
+      const boundedFetch: typeof fetch = (input, init) =>
+        fetchWithTimeout(input, {
+          ...init,
+          signal: controller.signal,
+          timeoutMs: 8_000,
+          timeoutMessage: "Notification preferences took too long to load.",
+        });
+      const loaded = await fetchNotificationPreferences(
+        boundedFetch,
+        "/api/notifications/preferences"
+      );
+      if (!mountedRef.current || controller.signal.aborted) return;
+
+      const confirmed = prefsManagerRef.current.setConfirmed(loaded);
+      setNotifPrefs({
+        browserEnabled: confirmed.browserEnabled,
+        notifyOrderStatus: confirmed.notifyOrderStatus,
+        soundEnabled: confirmed.soundEnabled,
+      });
+    } catch (err: unknown) {
+      if (isAbortError(err) || !mountedRef.current) return;
+      const message = getNetworkErrorMessage(
+        err,
+        "Could not load notification preferences."
+      );
+      setPrefsLoadError(message);
+      toast.error(message, { id: "student-notif-pref" });
+    } finally {
+      if (prefsAbortRef.current === controller) {
+        prefsAbortRef.current = null;
+      }
+      loadingPrefsRef.current = false;
+      if (mountedRef.current) {
+        setLoadingPrefs(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!showSettingsModal) {
+      prefsAbortRef.current?.abort();
+      prefsAbortRef.current = null;
+      loadingPrefsRef.current = false;
+      return;
+    }
+    loadPrefs();
+  }, [showSettingsModal, loadPrefs]);
+
+  useEffect(() => {
+    const handleResumeRecovery = () => {
+      if (!mountedRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      if (!initialUser && profileLoadError && !fetchingUserRef.current) {
+        fetchUser();
+      }
+      if (showSettingsModal && prefsLoadError && !loadingPrefsRef.current) {
+        loadPrefs();
       }
     };
-    loadPrefs();
-    return () => {
-      active = false;
-    };
-  }, [showSettingsModal]);
 
-  const handleTogglePreference = async (
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleResumeRecovery);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("pageshow", handleResumeRecovery);
+    }
+    return () => {
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleResumeRecovery);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pageshow", handleResumeRecovery);
+      }
+    };
+  }, [initialUser, profileLoadError, fetchUser, showSettingsModal, prefsLoadError, loadPrefs]);
+
+  const handleTogglePreference = (
     key: "browserEnabled" | "notifyOrderStatus" | "soundEnabled"
   ) => {
+    if (loadingPrefs || prefsLoadError || savingPrefKey !== null) return;
     const nextValue = !notifPrefs[key];
-    setNotifPrefs((prev) => ({ ...prev, [key]: nextValue }));
     setSavingPrefKey(key);
-    try {
-      const res = await fetch("/api/notifications/preferences", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ [key]: nextValue }),
+
+    void prefsManagerRef.current
+      .enqueue({
+        key,
+        value: nextValue,
+        onOptimistic: (next) => {
+          setNotifPrefs({
+            browserEnabled: next.browserEnabled,
+            notifyOrderStatus: next.notifyOrderStatus,
+            soundEnabled: next.soundEnabled,
+          });
+        },
+        onSuccess: (saved) => {
+          setNotifPrefs({
+            browserEnabled: saved.browserEnabled,
+            notifyOrderStatus: saved.notifyOrderStatus,
+            soundEnabled: saved.soundEnabled,
+          });
+          toast.success("Notification preference saved", { id: "student-notif-pref" });
+        },
+        onRollback: (restored, errMessage) => {
+          setNotifPrefs({
+            browserEnabled: restored.browserEnabled,
+            notifyOrderStatus: restored.notifyOrderStatus,
+            soundEnabled: restored.soundEnabled,
+          });
+          toast.error(errMessage, { id: "student-notif-pref" });
+        },
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!prefsManagerRef.current.isBusy()) {
+          setSavingPrefKey(null);
+        }
       });
-      if (!res.ok) {
-        throw new Error("Could not update notification preference.");
-      }
-      toast.success("Notification preference saved");
-    } catch (err: unknown) {
-      setNotifPrefs((prev) => ({ ...prev, [key]: !nextValue }));
-      toast.error(err instanceof Error ? err.message : "Failed to save preference");
-    } finally {
-      setSavingPrefKey(null);
-    }
   };
 
   const handleSendPasswordReset = async () => {
@@ -167,17 +315,26 @@ export default function ProfileClient({
     }
     setSendingResetEmail(true);
     try {
-      const { error } = await supabase.auth.resetPasswordForEmail(user.email, {
-        redirectTo: getPasswordResetRedirectUrl(),
-      });
+      const { error } = await promiseWithTimeout(
+        supabase.auth.resetPasswordForEmail(user.email, {
+          redirectTo: getPasswordResetRedirectUrl(),
+        }),
+        10_000,
+        "Password reset request timed out. Please retry."
+      );
+      if (!mountedRef.current) return;
       if (error) throw error;
       toast.success(`Password reset link sent to ${user.email}`);
     } catch (err: unknown) {
-      toast.error(
-        err instanceof Error ? err.message : "Failed to send password reset email"
-      );
+      if (mountedRef.current) {
+        toast.error(
+          getNetworkErrorMessage(err, "Failed to send password reset email")
+        );
+      }
     } finally {
-      setSendingResetEmail(false);
+      if (mountedRef.current) {
+        setSendingResetEmail(false);
+      }
     }
   };
 
@@ -284,10 +441,12 @@ export default function ProfileClient({
       }
 
       // 1. Get pre-signed Backblaze B2 upload URL scoped to authenticated user
-      const initRes = await fetch("/api/profile/avatar/upload-url", {
+      const initRes = await fetchWithTimeout("/api/profile/avatar/upload-url", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mimeType: mime, sizeBytes: blob.size }),
+        timeoutMs: 10_000,
+        timeoutMessage: "Upload preparation timed out. Please retry.",
       });
       const initJson = await initRes.json().catch(() => ({}));
       if (!initRes.ok || !initJson.uploadUrl) {
@@ -295,27 +454,32 @@ export default function ProfileClient({
       }
 
       // 2. PUT image directly to Backblaze B2
-      const putRes = await fetch(initJson.uploadUrl, {
+      const putRes = await fetchWithTimeout(initJson.uploadUrl, {
         method: "PUT",
         headers: {
           "Content-Type": mime,
         },
         body: blob,
+        timeoutMs: 15_000,
+        timeoutMessage: "Cloud photo upload timed out. Please retry.",
       });
       if (!putRes.ok) {
         throw new Error("Cloud photo upload failed. Please retry.");
       }
 
       // 3. Server verifies size/magic bytes and persists profiles.avatar_url
-      const completeRes = await fetch("/api/profile/avatar/complete", {
+      const completeRes = await fetchWithTimeout("/api/profile/avatar/complete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        timeoutMs: 10_000,
+        timeoutMessage: "Photo verification timed out. Please retry.",
       });
       const completeJson = await completeRes.json().catch(() => ({}));
       if (!completeRes.ok || !completeJson.avatarUrl) {
         throw new Error(completeJson.error || "Failed to confirm profile photo.");
       }
 
+      if (!mountedRef.current) return;
       setUser((prev) => ({
         ...prev,
         avatarUrl: completeJson.avatarUrl,
@@ -324,20 +488,29 @@ export default function ProfileClient({
       toast.success("Profile photo updated!");
       router.refresh();
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "Failed to upload profile photo");
+      if (mountedRef.current) {
+        toast.error(getNetworkErrorMessage(err, "Failed to upload profile photo"));
+      }
     } finally {
-      setUploadingPhoto(false);
+      if (mountedRef.current) {
+        setUploadingPhoto(false);
+      }
     }
   };
 
   const handleRemoveAvatar = async () => {
     setRemovingPhoto(true);
     try {
-      const res = await fetch("/api/profile/avatar", { method: "DELETE" });
+      const res = await fetchWithTimeout("/api/profile/avatar", {
+        method: "DELETE",
+        timeoutMs: 10_000,
+        timeoutMessage: "Photo removal timed out. Please retry.",
+      });
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(json.error || "Failed to remove photo");
       }
+      if (!mountedRef.current) return;
       setUser((prev) => ({
         ...prev,
         avatarUrl: "",
@@ -345,9 +518,13 @@ export default function ProfileClient({
       toast.success("Profile photo removed");
       router.refresh();
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "Failed to remove photo");
+      if (mountedRef.current) {
+        toast.error(getNetworkErrorMessage(err, "Failed to remove photo"));
+      }
     } finally {
-      setRemovingPhoto(false);
+      if (mountedRef.current) {
+        setRemovingPhoto(false);
+      }
     }
   };
 
@@ -364,8 +541,41 @@ export default function ProfileClient({
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center">
-        <div className="w-8 h-8 border-4 border-[#2563EB] border-t-transparent rounded-full animate-spin"></div>
+      <div className="min-h-screen bg-[#F8FAFC] p-5 font-sans">
+        <div className="max-w-lg mx-auto space-y-5 pt-4 animate-pulse">
+          <div className="flex items-center justify-between">
+            <div className="h-7 w-28 bg-slate-200 rounded-lg" />
+            <div className="h-10 w-10 bg-slate-200 rounded-full" />
+          </div>
+          <div className="bg-white rounded-3xl border border-slate-100 p-6 flex flex-col items-center gap-3 shadow-sm">
+            <div className="w-24 h-24 rounded-full bg-slate-200" />
+            <div className="h-5 w-40 bg-slate-200 rounded" />
+            <div className="h-4 w-52 bg-slate-100 rounded" />
+          </div>
+          <div className="bg-white rounded-3xl border border-slate-100 p-5 space-y-3 shadow-sm">
+            <div className="h-11 w-full bg-slate-100 rounded-2xl" />
+            <div className="h-11 w-full bg-slate-100 rounded-2xl" />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (profileLoadError && !user.email) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-5 font-sans">
+        <div className="w-full max-w-md bg-white rounded-3xl border border-slate-200 p-6 text-center shadow-sm space-y-4">
+          <h1 className="text-lg font-extrabold text-slate-900">Unable to load profile</h1>
+          <p className="text-sm text-slate-600">{profileLoadError}</p>
+          <button
+            type="button"
+            onClick={() => fetchUser()}
+            className="w-full min-h-[44px] rounded-2xl bg-[#2563EB] hover:bg-blue-700 text-white font-bold text-sm inline-flex items-center justify-center gap-2"
+          >
+            <RefreshCw className="w-4 h-4" />
+            Retry
+          </button>
+        </div>
       </div>
     );
   }
@@ -714,10 +924,26 @@ export default function ProfileClient({
                     <Bell className="w-3.5 h-3.5 text-[#2563EB]" />
                     Notifications
                   </div>
-                  {loadingPrefs && (
+                  {loadingPrefs ? (
                     <span className="text-[11px] font-medium text-slate-400">Loading…</span>
-                  )}
+                  ) : savingPrefKey ? (
+                    <span className="text-[11px] font-semibold text-[#2563EB]">Saving…</span>
+                  ) : null}
                 </div>
+
+                {prefsLoadError && (
+                  <div className="flex items-center justify-between gap-2 rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-700">
+                    <span>{prefsLoadError}</span>
+                    <button
+                      type="button"
+                      onClick={() => loadPrefs()}
+                      disabled={loadingPrefs}
+                      className="font-bold underline shrink-0"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
 
                 {[
                   {
@@ -737,13 +963,20 @@ export default function ProfileClient({
                   },
                 ].map((item) => {
                   const enabled = notifPrefs[item.key];
+                  const controlsDisabled =
+                    loadingPrefs || Boolean(prefsLoadError) || savingPrefKey !== null;
                   return (
                     <button
                       key={item.key}
                       type="button"
-                      disabled={savingPrefKey === item.key}
+                      role="switch"
+                      aria-checked={enabled}
+                      aria-busy={savingPrefKey === item.key}
+                      disabled={controlsDisabled}
                       onClick={() => handleTogglePreference(item.key)}
-                      className="w-full flex items-center justify-between gap-3 py-1.5 text-left"
+                      className={`w-full flex items-center justify-between gap-3 py-1.5 text-left transition-opacity ${
+                        controlsDisabled ? "opacity-60 cursor-not-allowed" : ""
+                      }`}
                     >
                       <div>
                         <p className="text-sm font-bold text-slate-900">{item.title}</p>
@@ -763,6 +996,15 @@ export default function ProfileClient({
                     </button>
                   );
                 })}
+
+                <PushDeviceManager
+                  compact
+                  onBrowserPermissionGranted={() => {
+                    if (!notifPrefs.browserEnabled) {
+                      handleTogglePreference("browserEnabled");
+                    }
+                  }}
+                />
               </div>
 
               {/* Account & Security */}
@@ -828,6 +1070,8 @@ export default function ProfileClient({
                   </span>
                   <ChevronRight className="w-4 h-4 text-slate-400" />
                 </button>
+
+                <InstallAppButton variant="card" />
               </div>
 
               <button

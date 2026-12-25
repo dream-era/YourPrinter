@@ -1,6 +1,11 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
+import {
+  fetchWithTimeout,
+  getNetworkErrorMessage,
+  isAbortError,
+} from "@/lib/net/fetch-with-timeout";
 import {
   TrendingUp,
   FileText,
@@ -68,17 +73,51 @@ export default function ReportsClient({ shopId }: { shopId: string }) {
   const [peakHours, setPeakHours] = useState<PeakHourPoint[]>([]);
   const [services, setServices] = useState<PopularServicesData | null>(null);
   const [repeatCustomers, setRepeatCustomers] = useState<RepeatCustomer[]>([]);
+  const mountedRef = useRef(true);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
+  const lastFetchAtRef = useRef(0);
+  const errorRef = useRef<string | null>(null);
+  errorRef.current = error;
 
   const fetchAnalytics = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    inFlightRef.current = true;
+
+    if (mountedRef.current) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const [ovRes, revRes, peakRes, svcRes, repRes] = await Promise.all([
-        fetch(`/api/shops/${shopId}/analytics/overview`),
-        fetch(`/api/shops/${shopId}/analytics/revenue?days=${days}`),
-        fetch(`/api/shops/${shopId}/analytics/peak-hours?days=${days}`),
-        fetch(`/api/shops/${shopId}/analytics/popular-services?days=${days}`),
-        fetch(`/api/shops/${shopId}/analytics/repeat-customers?minOrders=2&limit=10`),
+        fetchWithTimeout(`/api/shops/${shopId}/analytics/overview`, {
+          cache: "no-store",
+          signal: controller.signal,
+          timeoutMs: 10_000,
+          timeoutMessage: "Reports timed out while loading overview.",
+        }),
+        fetchWithTimeout(`/api/shops/${shopId}/analytics/revenue?days=${days}`, {
+          cache: "no-store",
+          signal: controller.signal,
+          timeoutMs: 10_000,
+        }),
+        fetchWithTimeout(`/api/shops/${shopId}/analytics/peak-hours?days=${days}`, {
+          cache: "no-store",
+          signal: controller.signal,
+          timeoutMs: 10_000,
+        }),
+        fetchWithTimeout(`/api/shops/${shopId}/analytics/popular-services?days=${days}`, {
+          cache: "no-store",
+          signal: controller.signal,
+          timeoutMs: 10_000,
+        }),
+        fetchWithTimeout(`/api/shops/${shopId}/analytics/repeat-customers?minOrders=2&limit=10`, {
+          cache: "no-store",
+          signal: controller.signal,
+          timeoutMs: 10_000,
+        }),
       ]);
 
       const [ovJson, revJson, peakJson, svcJson, repJson] = await Promise.all([
@@ -89,22 +128,51 @@ export default function ReportsClient({ shopId }: { shopId: string }) {
         repRes.json().catch(() => ({})),
       ]);
 
+      if (!mountedRef.current || controller.signal.aborted) return;
       if (!ovRes.ok) throw new Error(ovJson.error || "Failed to load analytics overview");
 
+      lastFetchAtRef.current = Date.now();
       setOverview(ovJson.overview || null);
       setRevenue(Array.isArray(revJson.revenue) ? revJson.revenue : []);
       setPeakHours(Array.isArray(peakJson.peakHours) ? peakJson.peakHours : []);
       setServices(svcJson.services || null);
       setRepeatCustomers(Array.isArray(repJson.repeatCustomers) ? repJson.repeatCustomers : []);
-    } catch (err: any) {
-      setError(err.message || "Failed to load reports");
+    } catch (err: unknown) {
+      if (isAbortError(err) || !mountedRef.current) return;
+      setError(getNetworkErrorMessage(err, "Failed to load reports"));
     } finally {
-      setLoading(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      inFlightRef.current = false;
+      if (mountedRef.current) {
+        setLoading(false);
+      }
     }
   }, [shopId, days]);
 
   useEffect(() => {
+    mountedRef.current = true;
     fetchAnalytics();
+
+    const handleResumeRecovery = () => {
+      if (!mountedRef.current || inFlightRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (!errorRef.current && Date.now() - lastFetchAtRef.current < 15_000) return;
+      fetchAnalytics();
+    };
+
+    document.addEventListener("visibilitychange", handleResumeRecovery);
+    window.addEventListener("pageshow", handleResumeRecovery);
+
+    return () => {
+      mountedRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      inFlightRef.current = false;
+      document.removeEventListener("visibilitychange", handleResumeRecovery);
+      window.removeEventListener("pageshow", handleResumeRecovery);
+    };
   }, [fetchAnalytics]);
 
   const handleExportCsv = () => {

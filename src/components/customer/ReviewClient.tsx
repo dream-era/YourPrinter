@@ -1,7 +1,12 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
+import {
+  fetchWithTimeout,
+  getNetworkErrorMessage,
+  isAbortError,
+} from "@/lib/net/fetch-with-timeout";
 import {
   ArrowLeft,
   ArrowRight,
@@ -11,6 +16,7 @@ import {
   Layers,
   Loader2,
   Printer,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   Store,
@@ -48,66 +54,124 @@ export default function ReviewClient() {
   const [totalAmountPaise, setTotalAmountPaise] = useState<number | null>(null);
   const [lineItems, setLineItems] = useState<PriceLineItem[]>([]);
   const [shopBlockReason, setShopBlockReason] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const inFlightRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  const loadSummary = useCallback(async () => {
+    if (!flow.shopId || !flow.documentId) return;
+    if (inFlightRef.current) return;
+
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    inFlightRef.current = true;
+
+    if (mountedRef.current) {
+      setIsLoadingPrice(true);
+      setPriceError(null);
+    }
+
+    try {
+      const [priceRes, shopRes] = await Promise.all([
+        fetchWithTimeout("/api/pricing/calculate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shopId: flow.shopId,
+            documentId: flow.documentId,
+            printOptions: buildPrintOptionsPayload(flow),
+          }),
+          signal: controller.signal,
+          timeoutMs: 10_000,
+          timeoutMessage: "Server price verification timed out. Please retry.",
+        }),
+        fetchWithTimeout(`/api/shops/${flow.shopId}`, {
+          cache: "no-store",
+          signal: controller.signal,
+          timeoutMs: 10_000,
+          timeoutMessage: "Shop details took too long to load. Please retry.",
+        }),
+      ]);
+
+      const priceData = await priceRes.json().catch(() => ({}));
+      const shopData = shopRes.ok ? await shopRes.json().catch(() => ({})) : null;
+      if (!mountedRef.current || controller.signal.aborted) return;
+
+      if (shopData && shopData.orderReady === false) {
+        setShopBlockReason(
+          shopData.paymentUnavailableReason ||
+            "This shop is not currently accepting online orders."
+        );
+      } else {
+        setShopBlockReason(null);
+      }
+
+      if (!priceRes.ok) {
+        setPriceError(priceData.error || "Unable to verify order price from server.");
+        setTotalAmountPaise(null);
+      } else {
+        setTotalAmountPaise(priceData.totalAmountPaise ?? 0);
+        setServerPages(priceData.pageCount ?? flow.pages);
+        setEffectivePages(priceData.effectivePages ?? priceData.pageCount ?? flow.pages);
+        setLineItems(Array.isArray(priceData.lineItems) ? priceData.lineItems : []);
+      }
+    } catch (err) {
+      if (isAbortError(err) || !mountedRef.current) return;
+      setPriceError(getNetworkErrorMessage(err, "Failed to verify order breakdown."));
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      inFlightRef.current = false;
+      if (mountedRef.current) {
+        setIsLoadingPrice(false);
+      }
+    }
+  }, [flow]);
 
   useEffect(() => {
+    mountedRef.current = true;
     if (!flow.shopId || !flow.documentId) {
       toast.error("Missing shop or document. Please upload your file again.");
       router.replace(flow.shopId ? `/customer/upload?shopId=${flow.shopId}` : "/customer/shops");
-      return;
+      return () => {
+        mountedRef.current = false;
+      };
     }
 
-    let active = true;
-    const loadSummary = async () => {
-      setIsLoadingPrice(true);
-      setPriceError(null);
-      try {
-        const [priceRes, shopRes] = await Promise.all([
-          fetch("/api/pricing/calculate", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              shopId: flow.shopId,
-              documentId: flow.documentId,
-              printOptions: buildPrintOptionsPayload(flow),
-            }),
-          }),
-          fetch(`/api/shops/${flow.shopId}`, { cache: "no-store" }),
-        ]);
+    loadSummary();
 
-        const priceData = await priceRes.json().catch(() => ({}));
-        const shopData = shopRes.ok ? await shopRes.json().catch(() => ({})) : null;
-        if (!active) return;
-
-        if (shopData && shopData.orderReady === false) {
-          setShopBlockReason(
-            shopData.paymentUnavailableReason ||
-              "This shop is not currently accepting online orders."
-          );
-        } else {
-          setShopBlockReason(null);
-        }
-
-        if (!priceRes.ok) {
-          setPriceError(priceData.error || "Unable to verify order price from server.");
-          setTotalAmountPaise(null);
-        } else {
-          setTotalAmountPaise(priceData.totalAmountPaise ?? 0);
-          setServerPages(priceData.pageCount ?? flow.pages);
-          setEffectivePages(priceData.effectivePages ?? priceData.pageCount ?? flow.pages);
-          setLineItems(Array.isArray(priceData.lineItems) ? priceData.lineItems : []);
-        }
-      } catch {
-        if (active) setPriceError("Failed to verify order breakdown.");
-      } finally {
-        if (active) setIsLoadingPrice(false);
+    const handleResume = () => {
+      if (!mountedRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      if (priceError && !inFlightRef.current) {
+        loadSummary();
       }
     };
 
-    loadSummary();
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleResume);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("pageshow", handleResume);
+    }
+
     return () => {
-      active = false;
+      mountedRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      inFlightRef.current = false;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleResume);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pageshow", handleResume);
+      }
     };
-  }, [flow, router]);
+  }, [flow.shopId, flow.documentId, loadSummary, priceError, router]);
 
   const handleEditOptions = () => {
     const params = new URLSearchParams({
@@ -401,13 +465,31 @@ export default function ReviewClient() {
           </div>
 
           {isLoadingPrice ? (
-            <div className="py-6 flex items-center justify-center gap-2 text-sm font-bold text-slate-500">
-              <Loader2 className="w-4 h-4 animate-spin text-[#2A5BE9]" />
-              Calculating exact shop total...
+            <div className="space-y-3 py-2 animate-pulse" aria-label="Loading server price breakdown">
+              <div className="flex items-center justify-between gap-4">
+                <div className="h-4 w-40 bg-slate-200 rounded" />
+                <div className="h-4 w-16 bg-slate-200 rounded" />
+              </div>
+              <div className="flex items-center justify-between gap-4">
+                <div className="h-3.5 w-28 bg-slate-100 rounded" />
+                <div className="h-3.5 w-14 bg-slate-100 rounded" />
+              </div>
+              <div className="flex items-center justify-center gap-2 pt-2 text-xs font-bold text-slate-400">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2A5BE9]" />
+                Calculating exact shop total...
+              </div>
             </div>
           ) : priceError ? (
-            <div className="p-3 rounded-xl bg-red-50 text-red-700 text-[13px] font-semibold">
-              {priceError}
+            <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-[13px] font-semibold flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+              <span>{priceError}</span>
+              <button
+                type="button"
+                onClick={() => loadSummary()}
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-red-200 text-red-700 hover:bg-red-100/60 font-bold text-xs shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Retry
+              </button>
             </div>
           ) : (
             <div className="space-y-2.5 text-[13px]">

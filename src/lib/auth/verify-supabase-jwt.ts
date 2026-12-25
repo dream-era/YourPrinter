@@ -8,6 +8,8 @@ export interface LocalSupabaseUser {
   user_metadata: Record<string, unknown>;
 }
 
+const JWKS_TIMEOUT_MS = 2500;
+
 let cachedJwks: ReturnType<typeof createRemoteJWKSet> | null = null;
 let cachedJwksUrl = "";
 
@@ -18,9 +20,24 @@ function getJwksClient(supabaseUrl: string) {
     cachedJwks = createRemoteJWKSet(new URL(jwksUrl), {
       cacheMaxAge: 60 * 60 * 1000, // cache public JWKS for 1 hour in memory
       cooldownDuration: 30 * 1000,
+      timeoutDuration: JWKS_TIMEOUT_MS,
     });
   }
   return cachedJwks;
+}
+
+async function withJwtTimeout<T>(promise: Promise<T>, timeoutMs = JWKS_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("JWT verification timed out")), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 function decodeBase64UrlToString(raw: string): string | null {
@@ -131,12 +148,14 @@ export async function verifySupabaseJwtLocal(
   }
 
   try {
-    // Asymmetric JWKS verification (ES256 / RS256)
+    // Asymmetric JWKS verification (ES256 / RS256) bounded so Edge Middleware cannot stall
     const jwks = getJwksClient(supabaseUrl);
-    const { payload } = await jwtVerify(token, jwks, {
-      issuer,
-      audience: "authenticated",
-    });
+    const { payload } = await withJwtTimeout(
+      jwtVerify(token, jwks, {
+        issuer,
+        audience: "authenticated",
+      })
+    );
     return mapJwtPayload(payload);
   } catch {
     return null;

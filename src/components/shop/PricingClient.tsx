@@ -1,8 +1,14 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import Link from "next/link";
-import { Bell, ChevronDown } from "lucide-react";
+import { AlertCircle, Bell, ChevronDown, RefreshCw } from "lucide-react";
+import {
+  fetchWithTimeout,
+  getNetworkErrorMessage,
+  isAbortError,
+  RequestTimeoutError,
+} from "@/lib/net/fetch-with-timeout";
 import { toast } from "sonner";
 import {
   DEFAULT_PRICING_CONFIG,
@@ -30,35 +36,106 @@ export default function PricingClient({ shopId, isOwner = true }: { shopId: stri
   const [isDirty, setIsDirty] = useState(false);
   const [printCopyMode, setPrintCopyMode] = useState<"bw" | "color">("bw");
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   // Hydrated pricing config state (synced with DB scalar checkout columns)
   const [prices, setPrices] = useState<PricingConfig>(DEFAULT_PRICING_CONFIG);
 
   const [initialPrices, setInitialPrices] = useState(JSON.stringify(DEFAULT_PRICING_CONFIG));
+  const mountedRef = useRef(true);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
+  const hasLoadedRef = useRef(false);
+  const isDirtyRef = useRef(isDirty);
+  isDirtyRef.current = isDirty;
 
-  useEffect(() => {
-    async function loadPricing() {
-      try {
-        const res = await fetch(`/api/shops/${shopId}/pricing`);
-        if (res.ok) {
-          const data = await res.json();
-          if (data.pricing) {
-            const hydrated = hydratePricingConfig(data.pricing);
+  const loadPricing = useCallback(async ({ preserveUnsaved = false }: { preserveUnsaved?: boolean } = {}) => {
+    if (inFlightRef.current) return null;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    inFlightRef.current = true;
+
+    if (!hasLoadedRef.current && mountedRef.current) {
+      setLoading(true);
+      setLoadError(null);
+    }
+
+    try {
+      const res = await fetchWithTimeout(`/api/shops/${shopId}/pricing`, {
+        cache: "no-store",
+        signal: controller.signal,
+        timeoutMs: 10_000,
+        timeoutMessage: "Pricing settings took too long to load. Please retry.",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!mountedRef.current || controller.signal.aborted) return null;
+
+      if (res.ok) {
+        hasLoadedRef.current = true;
+        setLoadError(null);
+        if (data.pricing) {
+          const hydrated = hydratePricingConfig(data.pricing);
+          const serialized = JSON.stringify(hydrated);
+          setInitialPrices(serialized);
+          if (!preserveUnsaved || !isDirtyRef.current) {
             setPrices(hydrated);
-            setInitialPrices(JSON.stringify(hydrated));
+            setIsDirty(false);
           }
-        } else if (res.status !== 404) {
-          const errData = await res.json().catch(() => ({}));
-          toast.error(errData.error || "Failed to load pricing config.");
+          return hydrated;
         }
-      } catch {
-        toast.error("Failed to load pricing config.");
-      } finally {
+        return null;
+      } else if (res.status === 404) {
+        hasLoadedRef.current = true;
+        setLoadError(null);
+        return null;
+      } else {
+        throw new Error(data.error || "Failed to load pricing config.");
+      }
+    } catch (err) {
+      if (isAbortError(err) || !mountedRef.current) return null;
+      const msg = getNetworkErrorMessage(err, "Failed to load pricing config.");
+      if (!hasLoadedRef.current) {
+        setLoadError(msg);
+      }
+      toast.error(msg);
+      return null;
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      inFlightRef.current = false;
+      if (mountedRef.current) {
         setLoading(false);
       }
     }
-    loadPricing();
   }, [shopId]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    loadPricing();
+
+    const handleResumeRecovery = () => {
+      if (!mountedRef.current || inFlightRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (!hasLoadedRef.current) {
+        loadPricing({ preserveUnsaved: true });
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleResumeRecovery);
+    window.addEventListener("pageshow", handleResumeRecovery);
+
+    return () => {
+      mountedRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      inFlightRef.current = false;
+      document.removeEventListener("visibilitychange", handleResumeRecovery);
+      window.removeEventListener("pageshow", handleResumeRecovery);
+    };
+  }, [loadPricing]);
 
   useEffect(() => {
     if (!loading) {
@@ -67,6 +144,8 @@ export default function PricingClient({ shopId, isOwner = true }: { shopId: stri
   }, [prices, initialPrices, loading]);
 
   const handleSave = async () => {
+    if (saving || loading) return;
+    setSaving(true);
     try {
       const parsed = pricingConfigSchema.safeParse(prices);
       if (!parsed.success) {
@@ -81,13 +160,16 @@ export default function PricingClient({ shopId, isOwner = true }: { shopId: stri
         config: parsed.data,
       };
 
-      const res = await fetch(`/api/shops/${shopId}/pricing`, {
+      const res = await fetchWithTimeout(`/api/shops/${shopId}/pricing`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
+        timeoutMs: 10_000,
+        timeoutMessage: "Save timed out. Checking server state while keeping your changes...",
       });
 
       const resData = await res.json().catch(() => ({}));
+      if (!mountedRef.current) return;
       if (!res.ok) {
         throw new Error(resData.error || "Failed to save pricing");
       }
@@ -100,8 +182,21 @@ export default function PricingClient({ shopId, isOwner = true }: { shopId: stri
       setIsDirty(false);
       toast.success("Pricing and Services updated successfully!");
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "Failed to save pricing";
-      toast.error(message);
+      if (err instanceof RequestTimeoutError) {
+        const authoritative = await loadPricing({ preserveUnsaved: true });
+        if (authoritative && JSON.stringify(authoritative) === JSON.stringify(prices)) {
+          setIsDirty(false);
+          toast.success("Pricing updates confirmed saved on server.");
+          return;
+        }
+      }
+      if (mountedRef.current) {
+        toast.error(getNetworkErrorMessage(err, "Failed to save pricing"));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
@@ -229,6 +324,27 @@ export default function PricingClient({ shopId, isOwner = true }: { shopId: stri
               Configure Services
             </Link>
           </div>
+
+          {loading ? (
+            <div className="space-y-4 animate-pulse">
+              <div className="h-64 bg-white rounded-[18px] border border-[#E8EDF8]" />
+              <div className="h-44 bg-white rounded-[18px] border border-[#E8EDF8]" />
+            </div>
+          ) : loadError && !hasLoadedRef.current ? (
+            <div className="bg-red-50 border border-red-200 rounded-2xl p-6 text-center space-y-3">
+              <AlertCircle className="w-8 h-8 text-red-500 mx-auto" />
+              <p className="text-sm font-semibold text-red-700">{loadError}</p>
+              <button
+                type="button"
+                onClick={() => loadPricing()}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#2A5BE9] hover:bg-[#1E4AD1] text-white font-bold text-sm"
+              >
+                <RefreshCw className="w-4 h-4" />
+                Retry
+              </button>
+            </div>
+          ) : (
+          <>
           
           {/* Print & Copy Card */}
           {activeTab === "print_copy" && (
@@ -590,6 +706,9 @@ export default function PricingClient({ shopId, isOwner = true }: { shopId: stri
             </div>
           )}
 
+          </>
+          )}
+
         </div>
       </main>
 
@@ -606,16 +725,18 @@ export default function PricingClient({ shopId, isOwner = true }: { shopId: stri
             <button 
               type="button"
               onClick={handleReset}
-              className="flex-1 sm:flex-none min-h-[44px] px-6 py-2.5 bg-white border border-[#E8EDF8] rounded-[12px] text-[14px] font-bold text-[#111827] hover:bg-slate-50 transition-colors shadow-xs"
+              disabled={saving}
+              className="flex-1 sm:flex-none min-h-[44px] px-6 py-2.5 bg-white border border-[#E8EDF8] rounded-[12px] text-[14px] font-bold text-[#111827] hover:bg-slate-50 disabled:opacity-50 transition-colors shadow-xs"
             >
               Reset
             </button>
             <button 
               type="button"
               onClick={handleSave}
-              className="flex-1 sm:flex-none min-h-[44px] px-6 py-2.5 bg-[#2A5BE9] hover:bg-[#1f4cd9] rounded-[12px] text-[14px] font-bold text-white transition-colors shadow-xs"
+              disabled={saving}
+              className="flex-1 sm:flex-none min-h-[44px] px-6 py-2.5 bg-[#2A5BE9] hover:bg-[#1f4cd9] disabled:opacity-50 rounded-[12px] text-[14px] font-bold text-white transition-colors shadow-xs"
             >
-              Save Changes
+              {saving ? "Saving..." : "Save Changes"}
             </button>
           </div>
         </div>

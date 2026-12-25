@@ -24,16 +24,28 @@ export function resolveVerifiedRole(input: RoleResolutionInput): VerifiedAppRole
   return "student";
 }
 
+export interface RouteRedirectOptions {
+  hasAuthErrorParam?: boolean;
+  sessionCheckFailed?: boolean;
+}
+
 export function getRouteRedirectPath(
   pathname: string,
-  role: VerifiedAppRole | null
+  role: VerifiedAppRole | null,
+  options?: RouteRedirectOptions
 ): string | null {
   const isShopRoute = pathname.startsWith("/shop") || pathname.startsWith("/dashboard");
   const isCustomerRoute = pathname.startsWith("/customer");
   const isAdminRoute = pathname.startsWith("/admin");
   const isAuthEntry = pathname.startsWith("/auth/login") || pathname.startsWith("/auth/signup");
 
-  if ((isShopRoute || isCustomerRoute || isAdminRoute) && !role) {
+  // Never bounce away from /auth/login or /auth/signup when a timeout or auth error banner is active
+  if (isAuthEntry && (options?.hasAuthErrorParam || options?.sessionCheckFailed)) {
+    return null;
+  }
+
+  // Fail closed on protected routes if session/role check timed out or errored
+  if ((isShopRoute || isCustomerRoute || isAdminRoute) && (!role || options?.sessionCheckFailed)) {
     return "/auth/login";
   }
 
