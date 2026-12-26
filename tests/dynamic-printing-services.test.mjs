@@ -539,9 +539,9 @@ test("2. Legacy shops without config.services preserve full compatibility", asyn
       pageNumbering: false,
     }
   );
-  // 5*2*100 = 1000; spiral (per copy) = 2*3000 = 6000; urgent removed => 7000
+  // 5*2*100 = 1000; spiral (per copy) = 2*3000 = 6000; subtotal = 7000 + 2% (140) = 7140
   assert.equal(res.urgentFeeAmountPaise, 0);
-  assert.equal(res.totalAmountPaise, 7000);
+  assert.equal(res.totalAmountPaise, 7140);
 });
 
 test("3. Restricted Shop B rejects disabled paper sizes, color mode, bindings, and add-ons", async () => {
@@ -609,10 +609,10 @@ test("4. Spiral Plastic vs Metal and quantity multiplication produce exact total
       pageNumbering: false,
     }
   );
-  // 10 * ₹2 = ₹20 (2000) + 2 * ₹35 (7000) = 9000 paise
+  // 10 * ₹2 = ₹20 (2000) + 2 * ₹35 (7000) = 9000 subtotal + 2% (180) = 9180 paise
   assert.equal(plasticRes.baseAmountPaise, 2000);
   assert.equal(plasticRes.bindingAmountPaise, 7000);
-  assert.equal(plasticRes.totalAmountPaise, 9000);
+  assert.equal(plasticRes.totalAmountPaise, 9180);
 
   const metalRes = await calc.calculateOrderPrice(
     SHOP_A_ID,
@@ -635,7 +635,7 @@ test("4. Spiral Plastic vs Metal and quantity multiplication produce exact total
     }
   );
   assert.equal(metalRes.bindingAmountPaise, 10000);
-  assert.equal(metalRes.totalAmountPaise, 12000);
+  assert.equal(metalRes.totalAmountPaise, 12240);
 });
 
 test("5. Soft & Hard binding subtypes validate against shop config and price correctly", async () => {
@@ -688,9 +688,9 @@ test("5. Soft & Hard binding subtypes validate against shop config and price cor
       pageNumbering: false,
     }
   );
-  // 5*200 = 1000; hard 2*14000 = 28000; total = 29000
+  // 5*200 = 1000; hard 2*14000 = 28000; subtotal = 29000 + 2% (580) = 29580
   assert.equal(hardRes.bindingAmountPaise, 28000);
-  assert.equal(hardRes.totalAmountPaise, 29000);
+  assert.equal(hardRes.totalAmountPaise, 29580);
 });
 
 test("6. Lamination A4/A3, Transparent Cover, Page Numbering (per_doc & per_page), Passport Photo, Urgent & High Quality math", async () => {
@@ -739,7 +739,8 @@ test("6. Lamination A4/A3, Transparent Cover, Page Numbering (per_doc & per_page
   // High Quality surcharge = 2500 (urgent fee removed => 0)
   assert.equal(res.highQualityAmountPaise, 2500);
   assert.equal(res.urgentFeeAmountPaise, 0);
-  assert.equal(res.totalAmountPaise, 2800 + 9000 + 16000 + 4000 + 1500 + 2500);
+  assert.equal(res.subtotalPaise, 2800 + 9000 + 16000 + 4000 + 1500 + 2500);
+  assert.equal(res.totalAmountPaise, 36516);
   assert.ok(res.lineItems.length >= 6);
 
   // Test per_page Page Numbering mode
@@ -863,16 +864,16 @@ test("7. POST /api/orders validates Passport Photo ownership & saves priceSnapsh
   );
   assert.equal(validRes.status, 200);
   const body = await validRes.json();
-  // Base 10*200 = 2000 + Spiral Metal 5000 + Lam A4*2 3000 + Photo (8 Photos) 5000 = 15000 paise
-  assert.equal(body.amountPaise, 15000);
-  assert.equal(getLastRazorpayOrder().amount, 15000);
+  // Base 10*200 = 2000 + Spiral Metal 5000 + Lam A4*2 3000 + Photo (8 Photos) 5000 = 15000 subtotal + 2% (300) = 15300 paise
+  assert.equal(body.amountPaise, 15300);
+  assert.equal(getLastRazorpayOrder().amount, 15300);
 
   const savedOrder = db.orders.find((o) => o.id === body.orderId);
   assert.ok(savedOrder);
-  assert.equal(savedOrder.amount_paise, 15000);
+  assert.equal(savedOrder.amount_paise, 15300);
   assert.equal(savedOrder.print_options.passportPhotoDocumentId, PHOTO_A_ID);
   assert.ok(Array.isArray(savedOrder.print_options.priceSnapshot.lineItems));
-  assert.equal(savedOrder.print_options.priceSnapshot.totalAmountPaise, 15000);
+  assert.equal(savedOrder.print_options.priceSnapshot.totalAmountPaise, 15300);
 });
 
 test("8. Payment receipt data & PDF generation render itemized additional services cleanly", async () => {
@@ -1074,7 +1075,7 @@ test("10. Passport Photo defaults on legacy shops, dimension/finish validation, 
   );
   const photoOnlyJson = await photoOnlyRes.json();
   assert.equal(photoOnlyRes.status, 200, JSON.stringify(photoOnlyJson));
-  assert.equal(photoOnlyJson.amountPaise, 14000);
+  assert.equal(photoOnlyJson.amountPaise, 14280);
   const saved = db.orders.find((o) => o.id === photoOnlyJson.orderId);
   assert.equal(saved.print_options.priceSnapshot.baseAmountPaise, 0);
   assert.equal(saved.print_options.priceSnapshot.passportPhotoAmountPaise, 14000);
@@ -1186,8 +1187,8 @@ test("11. Spiral binding sheet colours, paper thickness (GSM) validation, pricin
   );
   assert.equal(okRes.status, 200);
   const okJson = await okRes.json();
-  // Base: 10 * 200 = 2000; Spiral Plastic: 3500; urgent = 0 => 5500 paise
-  assert.equal(okJson.amountPaise, 5500);
+  // Base: 10 * 200 = 2000; Spiral Plastic: 3500; subtotal = 5500 + 2% (110) = 5610 paise
+  assert.equal(okJson.amountPaise, 5610);
 
   const savedOrder = db.orders.find((o) => o.id === okJson.orderId);
   assert.equal(savedOrder.print_options.spiralBinding, true);

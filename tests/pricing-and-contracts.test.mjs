@@ -303,11 +303,13 @@ test("calculateOrderPrice matches mapped shop config rates including stapling an
     urgent: true,
   });
 
-  // 10 pages * 2 copies * ₹2.00 (200p) = 4000p; staple = 500p * 2 = 1000p; priority/urgent fee removed => 0p
+  // 10 pages * 2 copies * ₹2.00 (200p) = 4000p; staple = 500p * 2 = 1000p; subtotal = 5000p + 2% platform fee (100p) = 5100p
   assert.equal(result.baseAmountPaise, 4000);
   assert.equal(result.bindingAmountPaise, 1000);
   assert.equal(result.urgentFeeAmountPaise, 0);
-  assert.equal(result.totalAmountPaise, 5000);
+  assert.equal(result.subtotalPaise, 5000);
+  assert.equal(result.platformFeePaise, 100);
+  assert.equal(result.totalAmountPaise, 5100);
 });
 
 test("GET /api/shops/[shopId] returns SettingsClient fields alongside public shop details", async () => {

@@ -457,7 +457,7 @@ test("Regression 1 & 4 & 8: Pending shop promotes to active on Razorpay verifica
   const orderJson = await orderRes.json();
   assert.equal(orderRes.status, 200);
   assert.equal(orderJson.razorpayKeyId, "rzp_test_validkey1234");
-  assert.equal(orderJson.amountPaise, 400);
+  assert.equal(orderJson.amountPaise, 408);
   assert.equal(h.createdRazorpayOrders[0].keyId, "rzp_test_validkey1234");
 });
 

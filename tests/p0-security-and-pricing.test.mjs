@@ -448,7 +448,7 @@ test("P0.1 & P0.2: Tampered client pageCount is ignored; server extracts PDF/DOC
     })
   );
   assert.equal(priceRes.status, 200);
-  assert.equal((await priceRes.json()).totalAmountPaise, 500);
+  assert.equal((await priceRes.json()).totalAmountPaise, 510);
 
   // 2) Multi-page DOCX (~1200 words -> 3 estimated pages) & PPTX (6 slides)
   const docxBuf = makeDocxBuffer(1200);
@@ -980,5 +980,5 @@ test("P0.10 & P0.11: Pricing rejects invalid paperSize ('letter'), disabled serv
     binding: "none",
     lamination: false,
   });
-  assert.equal(valid.totalAmountPaise, 2500);
+  assert.equal(valid.totalAmountPaise, 2550);
 });

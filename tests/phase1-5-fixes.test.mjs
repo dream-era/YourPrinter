@@ -653,9 +653,9 @@ test("Phase 3 H4 & Phase 4 & Phase 5 M3: pickup enforcement, webhook amount guar
     })
   );
   assert.equal(settleRes.status, 200);
-  // Invoice total = 50 (from accepted 500p) + 1000 (from completed 10000p) = 1050 (failed 500p row excluded!)
+  // Invoice total = 51 (10% of 510p including 2% fee) + 1000 (from completed 10000p) = 1051
   assert.equal(h.invoiceCalls.length, 1);
-  assert.equal(h.invoiceCalls[0].amount, 1050);
+  assert.equal(h.invoiceCalls[0].amount, 1051);
 
   // H4: Unpaid ready orders MUST NOT be marked handed over (409), while paid ready orders move to printing -> ready cleanly
   h.setUser({ id: OWNER_A_ID });

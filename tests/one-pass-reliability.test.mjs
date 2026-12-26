@@ -168,6 +168,18 @@ test("ensureActivePrintJob prevents concurrent active duplicates while allowing 
   const jobs = [];
   const makeConcurrentDb = () => ({
     from(table) {
+      if (table === "orders") {
+        return {
+          select: () => ({
+            eq: () => ({
+              maybeSingle: async () => ({
+                data: { status: "accepted", shop_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" },
+                error: null,
+              }),
+            }),
+          }),
+        };
+      }
       assert.equal(table, "print_jobs");
       return {
         select: () => ({

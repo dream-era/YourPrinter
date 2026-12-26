@@ -93,8 +93,10 @@ test("Cross-tenant isolation: Avatar proxy, Documents download-url, and disposit
             if (table === "orders") {
               const sid = filters.find(([c]) => c === "student_id")?.[1];
               const sids = inFilters.find(([c]) => c === "shop_id")?.[1] || [];
-              if (sid === STUDENT_1 && sids.includes(SHOP_A)) {
-                return { data: { id: "ord-1" }, error: null };
+              const did = filters.find(([c]) => c === "document_id")?.[1];
+              const shopEq = filters.find(([c]) => c === "shop_id")?.[1];
+              if ((sid === STUDENT_1 && sids.includes(SHOP_A)) || did === DOC_1) {
+                return { data: { id: "ord-1", shop_id: SHOP_A, status: "accepted" }, error: null };
               }
               if (table === "razorpay_webhook_events") {
                 return { data: { id: "evt-row-1", status: "processed" }, error: null };
@@ -123,6 +125,12 @@ test("Cross-tenant isolation: Avatar proxy, Documents download-url, and disposit
               const oid = filters.find(([c]) => c === "owner_id")?.[1];
               if (oid === OWNER_A) rows = [{ id: SHOP_A }];
               if (oid === OWNER_B) rows = [{ id: SHOP_B }];
+            }
+            if (table === "orders") {
+              const did = filters.find(([c]) => c === "document_id")?.[1];
+              if (did === DOC_1) {
+                rows = [{ id: "ord-1", shop_id: SHOP_A, status: "accepted" }];
+              }
             }
             return Promise.resolve({ data: rows, error: null }).then(resolve);
           },

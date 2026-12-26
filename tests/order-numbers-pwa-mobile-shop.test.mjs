@@ -192,21 +192,29 @@ test("Feature 3: Mobile shop dashboard features, duplicate action guards, and st
     },
     "@/lib/supabase/admin": {
       getServiceRoleClient: () => ({
-        from: () => ({
+        from: (table) => ({
           select: () => ({
-            eq: () => ({
-              maybeSingle: async () => ({
-                data: {
-                  id: DOC_A,
-                  storage_path: "shops/a/doc.pdf",
-                  storage_provider: "backblaze",
-                  uploaded_by: "99999999-9999-4999-8999-999999999999",
-                  shop_id: SHOP_A,
-                  status: "ready",
-                },
-                error: null,
-              }),
-            }),
+            eq: () => {
+              if (table === "orders") {
+                return Promise.resolve({
+                  data: [{ id: "ord-a", shop_id: SHOP_A, status: "accepted", print_options: {} }],
+                  error: null,
+                });
+              }
+              return {
+                maybeSingle: async () => ({
+                  data: {
+                    id: DOC_A,
+                    storage_path: "shops/a/doc.pdf",
+                    storage_provider: "backblaze",
+                    uploaded_by: "99999999-9999-4999-8999-999999999999",
+                    shop_id: SHOP_A,
+                    status: "ready",
+                  },
+                  error: null,
+                }),
+              };
+            },
           }),
         }),
       }),

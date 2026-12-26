@@ -113,7 +113,7 @@ function createReliabilityHarness() {
     id: paymentId,
     status: "captured",
     currency: "INR",
-    amount: 400,
+    amount: 408,
     order_id: null,
     _keyIdUsed: keyId,
   });
@@ -650,7 +650,7 @@ test("Webhook-first and verify-first both preserve daily number, and already-con
     student_id: STUDENT_A_ID,
     document_id: DOC_A_ID,
     status: "pending_payment",
-    amount_paise: 400,
+    amount_paise: 408,
     razorpay_order_id: "order_verify_first",
     razorpay_payment_id: null,
     print_options: { color: "bw", sides: "single", copies: 1 },
@@ -659,7 +659,7 @@ test("Webhook-first and verify-first both preserve daily number, and already-con
     id: paymentId,
     status: "captured",
     currency: "INR",
-    amount: 400,
+    amount: 408,
     order_id: "order_verify_first",
   }));
 
@@ -848,7 +848,7 @@ test("Duplicate order submission, already-paid retry block, delayed DB error on 
     id: pid,
     status: "captured",
     currency: "INR",
-    amount: 400,
+    amount: 408,
     order_id: j1.razorpayOrderId,
   }));
   const verifyRes = await verifyRoute.POST(
@@ -966,7 +966,7 @@ test("Concurrent HTTP verify + reconcile + webhook race on the same order produc
     student_id: STUDENT_A_ID,
     document_id: DOC_A_ID,
     status: "pending_payment",
-    amount_paise: 400,
+    amount_paise: 408,
     razorpay_order_id: raceRzpOrderId,
     razorpay_payment_id: null,
     print_options: { color: "bw", sides: "single", copies: 1 },
@@ -977,11 +977,11 @@ test("Concurrent HTTP verify + reconcile + webhook race on the same order produc
     id: pid,
     status: "captured",
     currency: "INR",
-    amount: 400,
+    amount: 408,
     order_id: raceRzpOrderId,
   }));
   h.setRazorpayFetchOrderPaymentsBehavior(async () => ({
-    items: [{ id: racePaymentId, status: "captured", currency: "INR", amount: 400 }],
+    items: [{ id: racePaymentId, status: "captured", currency: "INR", amount: 408 }],
   }));
 
   const verifySig = h.signPayment(raceRzpOrderId, racePaymentId);
@@ -989,7 +989,7 @@ test("Concurrent HTTP verify + reconcile + webhook race on the same order produc
     event: "payment.captured",
     payload: {
       payment: {
-        entity: { id: racePaymentId, order_id: raceRzpOrderId, amount: 400, currency: "INR", status: "captured" },
+        entity: { id: racePaymentId, order_id: raceRzpOrderId, amount: 408, currency: "INR", status: "captured" },
       },
     },
   });

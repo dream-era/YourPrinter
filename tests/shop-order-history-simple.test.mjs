@@ -215,15 +215,14 @@ test("GET /api/shops/[shopId]/orders separates paid (#01, #02) vs pending_paymen
   const todayJson = await todayRes.json();
   assert.equal(todayJson.orders.every((o) => o.status !== "pending_payment"), true);
 
-  // 3. filter=pending_payment returns isolated unpaid/pending checkouts
+  // 3. filter=pending_payment never exposes unpaid/pending checkouts to shops
   const pendRes = await route.GET(
     new Request(`http://localhost/api/shops/${SHOP_ID}/orders?filter=pending_payment`),
     { params: Promise.resolve({ shopId: SHOP_ID }) }
   );
   assert.equal(pendRes.status, 200);
   const pendJson = await pendRes.json();
-  assert.equal(pendJson.orders.length, 1);
-  assert.equal(pendJson.orders[0].status, "pending_payment");
+  assert.equal(pendJson.orders.length, 0);
 
   // 4. Searching "#01" or "01" matches daily_order_number "01"
   const searchRes = await route.GET(

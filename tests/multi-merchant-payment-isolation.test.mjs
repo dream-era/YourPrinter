@@ -482,11 +482,11 @@ test("Multi-merchant isolation: 15-point cross-shop, checkout, verification, web
   const orderA = await orderARes.json();
   const orderB = await orderBRes.json();
 
-  // Shop A: 5 pages * 200 = 1000 paise, Test Mode Key A
-  // Shop B: 4 pages * 300 = 1200 paise, Live Mode Key B
-  assert.equal(orderA.amountPaise, 1000);
+  // Shop A: 5 pages * 200 = 1000 + 2% (20) = 1020 paise, Test Mode Key A
+  // Shop B: 4 pages * 300 = 1200 + 2% (24) = 1224 paise, Live Mode Key B
+  assert.equal(orderA.amountPaise, 1020);
   assert.equal(orderA.razorpayKeyId, "rzp_test_shopAkey01");
-  assert.equal(orderB.amountPaise, 1200);
+  assert.equal(orderB.amountPaise, 1224);
   assert.equal(orderB.razorpayKeyId, "rzp_live_shopBkey01");
 
   // 6 & 7. Shop A webhook cannot update Shop B order, and invalid webhook signatures are rejected
@@ -584,7 +584,7 @@ test("Multi-merchant isolation: 15-point cross-shop, checkout, verification, web
           order_id: orderA.razorpayOrderId,
           status: "captured",
           currency: "INR",
-          amount: 1000,
+          amount: 1020,
         },
       },
     },

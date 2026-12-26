@@ -603,8 +603,8 @@ test("Phase 1-5 E2E happy path: upload -> server price -> order -> payment verif
   const priceJson = await priceRes.json();
   // 10 pages double = 5 sheets * 2 copies * 500p = 5000p
   // spiral = 3000p * 2 = 6000p; lamination = 1000p * 10 * 2 = 20000p
-  // priority/urgent fee removed => total 31000p
-  assert.equal(priceJson.totalAmountPaise, 31000);
+  // priority/urgent fee removed => subtotal 31000p + 2% platform fee (620p) = 31620p
+  assert.equal(priceJson.totalAmountPaise, 31620);
 
   // 4. Student A creates order (client sends bogus amountPaise = 1; server computes 31000)
   const clientRequestId = "req-idempotent-1";
@@ -619,7 +619,7 @@ test("Phase 1-5 E2E happy path: upload -> server price -> order -> payment verif
   );
   assert.equal(createOrderRes.status, 200);
   const orderJson = await createOrderRes.json();
-  assert.equal(orderJson.amountPaise, 31000);
+  assert.equal(orderJson.amountPaise, 31620);
   assert.equal(orderJson.razorpayKeyId, "rzp_test_shopA_key");
 
   // Order starts in pending_payment and is NOT in Shop A's active queue yet
@@ -799,7 +799,7 @@ test("Phase 2 & 7: invalid signatures, duplicate webhooks, closed-tab reconcile,
   // Duplicate Razorpay webhook for payment.captured marks order paid ONCE with zero duplicate notifications
   const rawWebhook = JSON.stringify({
     event: "payment.captured",
-    payload: { payment: { entity: { id: "pay_wh_001", order_id: j1.razorpayOrderId, amount: 400 } } },
+    payload: { payment: { entity: { id: "pay_wh_001", order_id: j1.razorpayOrderId, amount: 408 } } },
   });
   const whSig = h.signRazorpayWebhook(rawWebhook);
 
@@ -1110,6 +1110,15 @@ test("Phase 3 & 5 defect probe: PIN-authenticated staff JWT cannot fetch documen
     size_bytes: 512,
     page_count: 1,
     status: "ready",
+  });
+  h.db.orders.push({
+    id: crypto.randomUUID(),
+    shop_id: SHOP_A_ID,
+    student_id: STUDENT_A_ID,
+    document_id: docId,
+    status: "accepted",
+    amount_paise: 204,
+    paid_at: new Date().toISOString(),
   });
 
   const staffAToken = h.signStaffJwt({
