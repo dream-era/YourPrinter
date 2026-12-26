@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { useMapShops, type MapShop } from "@/features/discovery/use-map-shops";
+import { formatDistanceAway, isValidCoordinatePair } from "@/lib/shops/distance";
 import ShopInfoCard from "./ShopInfoCard";
 import ShopStarRater, { type RatingUpdateResult } from "./ShopStarRater";
 
@@ -56,6 +57,31 @@ export default function DiscoverShopsClient() {
   const [viewState, setViewState] = useState(DEFAULT_VIEW_CENTER);
   const [selectedShopId, setSelectedShopId] = useState<string | null>(null);
   const [ratingOverrides, setRatingOverrides] = useState<Record<string, RatingUpdateResult>>({});
+
+  // Apply URL query parameters (e.g. ?filter=Nearest&lat=..&lng=.. or ?location=denied)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const filterParam = params.get("filter");
+    if (filterParam) {
+      const matchedFilter = FILTERS.find(
+        (f) => f.toLowerCase() === filterParam.trim().toLowerCase()
+      );
+      if (matchedFilter) {
+        setActiveFilter(matchedFilter);
+      }
+    }
+
+    const latParam = Number(params.get("lat"));
+    const lngParam = Number(params.get("lng"));
+    if (isValidCoordinatePair(latParam, lngParam)) {
+      setUserLocation({ latitude: latParam, longitude: lngParam });
+      setViewState({ latitude: latParam, longitude: lngParam, zoom: 13 });
+      setLocationStatus("granted");
+    } else if (params.get("location") === "denied") {
+      setLocationStatus("denied");
+    }
+  }, []);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -470,12 +496,10 @@ export default function DiscoverShopsClient() {
                         )}
 
                         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-600 font-medium mt-1.5">
-                          {shop.distanceKm !== null && (
-                            <span className="inline-flex items-center gap-1">
-                              <MapPin className="w-3.5 h-3.5 text-[#4B74E5]" />
-                              {shop.distanceKm} km away
-                            </span>
-                          )}
+                          <span className="inline-flex items-center gap-1">
+                            <MapPin className="w-3.5 h-3.5 text-[#4B74E5]" />
+                            {formatDistanceAway(shop.distanceMeters)}
+                          </span>
                           <span className="inline-flex items-center gap-1">
                             <Clock className="w-3.5 h-3.5 text-slate-400" />
                             ~{shop.estimatedWaitMins} min

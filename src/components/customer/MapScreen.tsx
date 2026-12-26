@@ -17,12 +17,19 @@ import {
   Store,
   History,
   Upload,
+  Navigation,
 } from "lucide-react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { motion } from "framer-motion";
 import { createClient } from "@/lib/supabase/client";
 import { useMapShops, MapShop } from "@/features/discovery/use-map-shops";
+import {
+  distanceBetweenMeters,
+  formatDistanceAway,
+  isValidCoordinatePair,
+} from "@/lib/shops/distance";
 import ShopInfoCard from "./ShopInfoCard";
 import ShopStarRater, { type RatingUpdateResult } from "./ShopStarRater";
 
@@ -174,18 +181,43 @@ export default function MapScreen() {
     }
   }, [shops, userLocation]);
 
-  const getDistance = (lat1: number, lon1: number, lat2: number, lon2: number) => {
-    const R = 6371;
-    const dLat = ((lat2 - lat1) * Math.PI) / 180;
-    const dLon = ((lon2 - lon1) * Math.PI) / 180;
-    const a =
-      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-      Math.cos((lat1 * Math.PI) / 180) *
-        Math.cos((lat2 * Math.PI) / 180) *
-        Math.sin(dLon / 2) *
-        Math.sin(dLon / 2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    return R * c;
+  const router = useRouter();
+  const [isFindingNearest, setIsFindingNearest] = useState(false);
+
+  const handleFindNearestFromHome = () => {
+    if (isFindingNearest) return;
+
+    if (userLocation && isValidCoordinatePair(userLocation.latitude, userLocation.longitude)) {
+      router.push(
+        `/customer/discover?filter=Nearest&lat=${userLocation.latitude}&lng=${userLocation.longitude}`
+      );
+      return;
+    }
+
+    if (typeof navigator === "undefined" || !("geolocation" in navigator)) {
+      toast.info("Enable location access to find nearby print shops.");
+      router.push("/customer/discover?filter=Nearest&location=denied");
+      return;
+    }
+
+    setIsFindingNearest(true);
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        const { latitude, longitude } = position.coords;
+        setViewState({ latitude, longitude, zoom: 14 });
+        setUserLocation({ latitude, longitude });
+        setLocationStatus("granted");
+        setIsFindingNearest(false);
+        router.push(`/customer/discover?filter=Nearest&lat=${latitude}&lng=${longitude}`);
+      },
+      () => {
+        setLocationStatus("denied");
+        setIsFindingNearest(false);
+        toast.info("Enable location access to find nearby print shops.");
+        router.push("/customer/discover?filter=Nearest&location=denied");
+      },
+      { enableHighAccuracy: false, timeout: 6000, maximumAge: 60000 }
+    );
   };
 
   const handleUseMyLocation = () => {
@@ -247,13 +279,17 @@ export default function MapScreen() {
     }
 
     let closestShop: MapShop | null = null;
-    let minDistance = 25;
+    let minDistanceMeters = 25000;
 
     for (const shop of shops) {
-      if (shop.latitude === 0 && shop.longitude === 0) continue;
-      const dist = getDistance(userLocation.latitude, userLocation.longitude, shop.latitude, shop.longitude);
-      if (dist < minDistance) {
-        minDistance = dist;
+      const dist = distanceBetweenMeters(
+        userLocation.latitude,
+        userLocation.longitude,
+        shop.latitude,
+        shop.longitude
+      );
+      if (dist !== null && dist < minDistanceMeters) {
+        minDistanceMeters = dist;
         closestShop = shop;
       }
     }
@@ -330,8 +366,6 @@ export default function MapScreen() {
         return "bg-slate-100 text-slate-600 border-slate-200";
     }
   };
-
-  const primaryQuickShopId = shops[0]?.id || recentShops[0]?.id || null;
 
   return (
     <div className="flex flex-col lg:flex-row w-full min-h-full lg:h-full bg-[#F8FAFC] overflow-x-hidden">
@@ -507,7 +541,7 @@ export default function MapScreen() {
                   Upload PDF &amp; skip the queue
                 </h2>
                 <p className="text-xs sm:text-sm text-white/85 mt-1">
-                  Pick a nearby shop, customize paper &amp; binding, and pay via UPI/Card.
+                  Discover nearby print shops and choose the one that works best for you.
                 </p>
               </div>
               <div className="w-11 h-11 rounded-2xl bg-white/15 flex items-center justify-center shrink-0">
@@ -516,25 +550,16 @@ export default function MapScreen() {
             </div>
 
             <div className="mt-4 flex flex-wrap gap-2.5">
-              {primaryQuickShopId ? (
-                <Link
-                  href={`/customer/upload?shopId=${primaryQuickShopId}`}
-                  className="min-h-[44px] px-5 bg-white text-[#2A5BE9] hover:bg-[#E9F0FF] rounded-2xl font-bold text-sm inline-flex items-center gap-2 transition-colors shadow-sm"
-                >
-                  <Printer className="w-4 h-4" />
-                  Order Prints Now
-                  <ArrowRight className="w-4 h-4" />
-                </Link>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleUseMyLocation}
-                  className="min-h-[44px] px-5 bg-white text-[#2A5BE9] hover:bg-[#E9F0FF] rounded-2xl font-bold text-sm inline-flex items-center gap-2 transition-colors shadow-sm"
-                >
-                  <LocateFixed className="w-4 h-4" />
-                  Order Prints Near Me
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={handleFindNearestFromHome}
+                disabled={isFindingNearest}
+                className="min-h-[44px] px-5 bg-white text-[#2A5BE9] hover:bg-[#E9F0FF] rounded-2xl font-bold text-sm inline-flex items-center gap-2 transition-colors shadow-sm disabled:opacity-75"
+              >
+                <Navigation className="w-4 h-4" />
+                {isFindingNearest ? "Finding Nearby Shops…" : "Find Nearest Shop"}
+                <ArrowRight className="w-4 h-4" />
+              </button>
               <Link
                 href="/customer/orders"
                 className="min-h-[44px] px-4 bg-white/15 hover:bg-white/25 text-white rounded-2xl font-bold text-sm inline-flex items-center gap-1.5 transition-colors"
@@ -693,12 +718,10 @@ export default function MapScreen() {
                         )}
 
                         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500 font-medium mt-1">
-                          {shop.distanceKm !== null && (
-                            <span className="inline-flex items-center gap-1">
-                              <MapPin className="w-3.5 h-3.5 text-[#4B74E5]" />
-                              {shop.distanceKm} km away
-                            </span>
-                          )}
+                          <span className="inline-flex items-center gap-1">
+                            <MapPin className="w-3.5 h-3.5 text-[#4B74E5]" />
+                            {formatDistanceAway(shop.distanceMeters)}
+                          </span>
                           <span className="inline-flex items-center gap-1">
                             <Clock className="w-3.5 h-3.5" />
                             ~{shop.estimatedWaitMins} min
@@ -792,7 +815,7 @@ export default function MapScreen() {
       >
         {/* Map Onboarding / Denied Fallback Banner */}
         {(locationStatus === "idle" || locationStatus === "denied") && (
-          <div className="flex absolute top-3 left-3 right-14 lg:right-auto lg:top-5 lg:left-1/2 lg:-translate-x-1/2 z-20 bg-white/95 backdrop-blur-md rounded-2xl px-3.5 py-2.5 shadow-lg border border-slate-200 items-center justify-between gap-3 max-w-md">
+          <div className="flex absolute top-3 left-3 right-16 lg:right-auto lg:top-5 lg:left-1/2 lg:-translate-x-1/2 z-20 bg-white/95 backdrop-blur-md rounded-2xl px-3.5 py-2.5 shadow-lg border border-slate-200 items-center justify-between gap-3 max-w-md">
             <div className="flex items-center gap-2 min-w-0">
               <MapPin className="w-4 h-4 text-[#2A5BE9] shrink-0" />
               <p className="text-[11px] sm:text-xs font-semibold text-slate-700 truncate">
@@ -827,17 +850,17 @@ export default function MapScreen() {
         )}
 
         {!selectedShop && filteredShops.length > 0 && (
-          <div className="absolute bottom-4 lg:bottom-6 left-1/2 -translate-x-1/2 z-10 pointer-events-auto">
+          <div className="pointer-events-none absolute inset-x-0 bottom-[calc(4.75rem+env(safe-area-inset-bottom))] sm:bottom-[calc(5rem+env(safe-area-inset-bottom))] lg:bottom-6 z-20 flex justify-center px-4">
             <motion.button
               type="button"
               initial={{ opacity: 0, scale: 0.9 }}
               animate={{ opacity: 1, scale: 1 }}
               whileTap={{ scale: 0.96 }}
               onClick={handleFindNearest}
-              className="min-h-[48px] bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white rounded-full px-6 flex items-center gap-2 font-bold text-sm shadow-xl shadow-[#2A5BE9]/30 transition-colors whitespace-nowrap"
+              className="pointer-events-auto min-h-[48px] max-w-full bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white rounded-full px-5 sm:px-6 flex items-center justify-center gap-2 font-bold text-sm shadow-xl shadow-[#2A5BE9]/30 transition-colors whitespace-nowrap"
             >
-              <LocateFixed className="w-4 h-4" />
-              Find Nearest Shop
+              <LocateFixed className="w-4 h-4 shrink-0" />
+              <span>Find Nearest Shop</span>
             </motion.button>
           </div>
         )}

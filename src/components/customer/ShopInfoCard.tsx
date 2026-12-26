@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
 import { Star, Cloud, Clock, MapPin, X } from "lucide-react";
 import type { MapShop } from "@/features/discovery/use-map-shops";
+import { formatDistanceAway } from "@/lib/shops/distance";
 
 interface ShopInfoCardProps {
   shop: MapShop | null;
@@ -83,11 +84,16 @@ export default function ShopInfoCard({ shop, onClose }: ShopInfoCardProps) {
             </div>
 
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1 text-xs sm:text-sm text-slate-500 font-medium">
-              {shop.distanceKm !== null ? (
-                <span className="flex items-center gap-1"><MapPin className="w-3.5 h-3.5 text-[#4B74E5]" /> {shop.distanceKm} km away</span>
-              ) : shop.address ? (
-                <span className="flex items-center gap-1 truncate max-w-[160px]"><MapPin className="w-3.5 h-3.5 text-[#4B74E5] shrink-0" /> <span className="truncate">{shop.address}</span></span>
-              ) : null}
+              <span className="flex items-center gap-1">
+                <MapPin className="w-3.5 h-3.5 text-[#4B74E5] shrink-0" />
+                {formatDistanceAway(shop.distanceMeters)}
+              </span>
+              {shop.address && (
+                <>
+                  <span className="w-1 h-1 rounded-full bg-slate-300" />
+                  <span className="truncate max-w-[160px]">{shop.address}</span>
+                </>
+              )}
               <span className="w-1 h-1 rounded-full bg-slate-300" />
               <span className="flex items-center gap-1"><Clock className="w-3.5 h-3.5" /> ~{shop.estimatedWaitMins} min</span>
               {shop.startingPricePaise !== null && (

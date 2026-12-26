@@ -12,6 +12,7 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser } from "@/lib/auth/get-authenticated-user";
+import { CURRENT_POLICY_VERSION } from "@/lib/policies/constants";
 
 const createShopSchema = z.object({
   name: z.string().min(2).max(120),
@@ -25,6 +26,8 @@ const createShopSchema = z.object({
   latitude: z.number().min(-90).max(90),
   longitude: z.number().min(-180).max(180),
   businessHours: z.record(z.string(), z.object({ open: z.string(), close: z.string() })).optional(),
+  policyAccepted: z.boolean().optional(),
+  policyVersion: z.string().min(1).max(32).optional(),
 });
 
 export async function POST(req: NextRequest) {
@@ -39,6 +42,12 @@ export async function POST(req: NextRequest) {
     if (!parsed.success) {
       return NextResponse.json(
         { error: "Invalid input", details: parsed.error.flatten() },
+        { status: 400 }
+      );
+    }
+    if (parsed.data.policyAccepted === false) {
+      return NextResponse.json(
+        { error: "You must accept the platform policies to register a shop" },
         { status: 400 }
       );
     }
@@ -97,21 +106,40 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    const { data: shop, error } = await supabase
+    const baseShopInsert = {
+      owner_id: user.id,
+      name: parsed.data.name,
+      slug: parsed.data.slug,
+      description: parsed.data.description,
+      address: parsed.data.address,
+      latitude: parsed.data.latitude,
+      longitude: parsed.data.longitude,
+      business_hours: parsed.data.businessHours ?? null,
+      status: "active",
+    };
+
+    const shopPolicyFields = parsed.data.policyAccepted
+      ? {
+          policy_accepted_version: parsed.data.policyVersion || CURRENT_POLICY_VERSION,
+          policy_accepted_at: new Date().toISOString(),
+        }
+      : {};
+
+    let { data: shop, error } = await supabase
       .from("shops")
-      .insert({
-        owner_id: user.id,
-        name: parsed.data.name,
-        slug: parsed.data.slug,
-        description: parsed.data.description,
-        address: parsed.data.address,
-        latitude: parsed.data.latitude,
-        longitude: parsed.data.longitude,
-        business_hours: parsed.data.businessHours ?? null,
-        status: "active",
-      })
+      .insert({ ...baseShopInsert, ...shopPolicyFields })
       .select()
       .single();
+
+    if (error?.code === "42703" && parsed.data.policyAccepted) {
+      const fallbackShop = await supabase
+        .from("shops")
+        .insert(baseShopInsert)
+        .select()
+        .single();
+      shop = fallbackShop.data;
+      error = fallbackShop.error;
+    }
 
     if (error) {
       if (error.code === "23505") {

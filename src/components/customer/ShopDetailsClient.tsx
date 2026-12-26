@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import ShopStarRater from "./ShopStarRater";
+import { formatDistanceAway } from "@/lib/shops/distance";
 
 interface ShopDetails {
   id: string;
@@ -211,11 +212,21 @@ export default function ShopDetailsClient({ shopId }: { shopId: string }) {
         </div>
 
         <div className="flex items-center gap-2 text-slate-500 text-sm mb-6">
-          <span>{(shop.distanceKm || 0).toFixed(1)} km away</span>
-          <span className="w-1 h-1 rounded-full bg-slate-300"></span>
-          <span className="flex items-center gap-1">
-             🚶 Walking {Math.ceil((shop.distanceKm || 0) * 12)} min
+          <span>
+            {formatDistanceAway(
+              typeof shop.distanceKm === "number" && shop.distanceKm > 0
+                ? Math.round(shop.distanceKm * 1000)
+                : null
+            )}
           </span>
+          {typeof shop.distanceKm === "number" && shop.distanceKm > 0 && (
+            <>
+              <span className="w-1 h-1 rounded-full bg-slate-300"></span>
+              <span className="flex items-center gap-1">
+                🚶 Walking {Math.ceil(shop.distanceKm * 12)} min
+              </span>
+            </>
+          )}
         </div>
 
         {/* Badges */}

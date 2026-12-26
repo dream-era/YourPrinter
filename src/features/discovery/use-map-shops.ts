@@ -3,6 +3,7 @@
 import { useEffect, useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createClient } from "@/lib/supabase/client";
+import { metersToKilometers, resolveShopDistanceMeters } from "@/lib/shops/distance";
 
 export type QueueStatus = "Quiet" | "Moderate" | "Busy" | "24/7";
 
@@ -15,6 +16,7 @@ export interface MapShop {
   longitude: number;
   rating: number | null;
   ratingCount: number;
+  distanceMeters: number | null;
   distanceKm: number | null;
   estimatedWaitMins: number;
   queueStatus: QueueStatus;
@@ -99,20 +101,31 @@ export function useMapShops(
       const json = await res.json();
       const rawShops = json.shops || [];
 
-      const mapped: MapShop[] = rawShops.map((d: any) => ({
-        id: d.id,
-        name: d.name,
-        address: d.address || "",
-        image: d.logo_url || "",
-        latitude: Number(d.latitude) || 0,
-        longitude: Number(d.longitude) || 0,
-        rating: typeof d.rating === "number" ? d.rating : null,
-        ratingCount: typeof d.rating_count === "number" ? d.rating_count : 0,
-        distanceKm:
-          typeof d.distance_meters === "number"
-            ? Math.max(0.1, parseFloat((d.distance_meters / 1000).toFixed(1)))
-            : null,
-        estimatedWaitMins:
+      const mapped: MapShop[] = rawShops.map((d: any) => {
+        const shopLat = Number(d.latitude) || 0;
+        const shopLng = Number(d.longitude) || 0;
+        const distanceMeters = resolveShopDistanceMeters(
+          {
+            latitude: shopLat,
+            longitude: shopLng,
+            distance_meters: typeof d.distance_meters === "number" ? d.distance_meters : null,
+          },
+          lat,
+          lng
+        );
+
+        return {
+          id: d.id,
+          name: d.name,
+          address: d.address || "",
+          image: d.logo_url || "",
+          latitude: shopLat,
+          longitude: shopLng,
+          rating: typeof d.rating === "number" ? d.rating : null,
+          ratingCount: typeof d.rating_count === "number" ? d.rating_count : 0,
+          distanceMeters,
+          distanceKm: metersToKilometers(distanceMeters),
+          estimatedWaitMins:
           d.crowd_level === "high" ? 25 : d.crowd_level === "medium" ? 12 : 5,
         queueStatus: (d.is_24_7
           ? "24/7"
@@ -131,7 +144,8 @@ export function useMapShops(
         paymentReady: d.payment_ready !== false,
         pricingReady: d.pricing_ready !== false,
         unavailableReason: d.unavailable_reason || null,
-      }));
+      };
+      });
 
       return { shops: mapped, total: typeof json.total === "number" ? json.total : mapped.length };
     },

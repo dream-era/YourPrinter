@@ -9,24 +9,13 @@ import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { evaluateShopEligibility } from "@/lib/shops/eligibility";
 import { evaluateBusinessHours } from "@/lib/shops/hours";
 import { summarizeShopPricingAndServices } from "@/lib/shops/services-summary";
+import {
+  distanceBetweenMeters,
+  isValidCoordinatePair,
+  sortShopsByNearest,
+} from "@/lib/shops/distance";
 
 export const dynamic = "force-dynamic";
-
-function computeHaversineMeters(
-  lat1: number,
-  lng1: number,
-  lat2: number,
-  lng2: number
-): number {
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const R = 6371000;
-  const dLat = toRad(lat2 - lat1);
-  const dLng = toRad(lng2 - lng1);
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
-  return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
-}
 
 function editDistanceWithinOne(a: string, b: string): boolean {
   if (Math.abs(a.length - b.length) > 1) return false;
@@ -232,8 +221,20 @@ export async function GET(req: NextRequest) {
     const ratingCount = agg?.count ?? 0;
 
     if (typeof shop.accepting_orders === "boolean") {
+      const rpcDistance =
+        hasCoords && isValidCoordinatePair(lat, lng)
+          ? isValidCoordinatePair(shop.latitude, shop.longitude)
+            ? distanceBetweenMeters(lat, lng, shop.latitude, shop.longitude)
+            : typeof shop.distance_meters === "number" &&
+                Number.isFinite(shop.distance_meters) &&
+                shop.distance_meters >= 0
+              ? Math.round(shop.distance_meters)
+              : null
+          : null;
+
       return {
         ...shop,
+        distance_meters: rpcDistance,
         address: shop.address ?? meta?.address ?? "",
         rating: ratingAvg,
         rating_count: ratingCount,
@@ -254,14 +255,9 @@ export async function GET(req: NextRequest) {
     });
 
     const computedDistance =
-      typeof shop.distance_meters === "number"
-        ? shop.distance_meters
-        : hasCoords &&
-            typeof shop.latitude === "number" &&
-            typeof shop.longitude === "number" &&
-            !(shop.latitude === 0 && shop.longitude === 0)
-          ? computeHaversineMeters(lat, lng, shop.latitude, shop.longitude)
-          : null;
+      hasCoords && isValidCoordinatePair(lat, lng)
+        ? distanceBetweenMeters(lat, lng, shop.latitude, shop.longitude)
+        : null;
 
     return {
       ...shop,
@@ -297,11 +293,11 @@ export async function GET(req: NextRequest) {
     } else if (filter === "24/7") {
       enriched = enriched.filter((shop: any) => shop.is_24_7 === true);
     } else if (filter === "Nearest") {
-      enriched.sort((a: any, b: any) => {
-        const da = typeof a.distance_meters === "number" ? a.distance_meters : Number.MAX_SAFE_INTEGER;
-        const db = typeof b.distance_meters === "number" ? b.distance_meters : Number.MAX_SAFE_INTEGER;
-        return da - db;
-      });
+      enriched = sortShopsByNearest(
+        enriched,
+        hasCoords && isValidCoordinatePair(lat, lng) ? lat : null,
+        hasCoords && isValidCoordinatePair(lat, lng) ? lng : null
+      );
     }
   }
 
