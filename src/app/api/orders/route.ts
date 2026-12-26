@@ -20,11 +20,17 @@ import {
   EncryptionConfigurationError,
   SecretDecryptionError,
 } from "@/lib/security/encryption";
-import { calculateOrderPrice } from "@/lib/pricing/calculate";
+import {
+  calculateMultiDocumentOrderPrice,
+  calculateOrderPrice,
+  type MultiDocumentPriceBreakdown,
+  type PriceBreakdown,
+} from "@/lib/pricing/calculate";
 import { createOrderSchema } from "@/lib/validations/payment";
 import { getAuthenticatedUser } from "@/lib/auth/get-authenticated-user"; // see companion file
 
 import { checkRateLimit, getStandardLimiter } from "@/lib/security/rate-limit";
+import { PAYMENT_EXPIRATION_MS } from "@/lib/policies/constants";
 import { verifySameOrigin } from "@/lib/security/origin";
 
 export async function POST(req: NextRequest) {
@@ -64,7 +70,17 @@ export async function POST(req: NextRequest) {
       { status: 400 }
     );
   }
-  const { shopId, documentId, printOptions, clientRequestId } = parsed.data;
+  const { shopId, documentId, printOptions, clientRequestId, documents: requestedDocuments } = parsed.data;
+  const orderItems =
+    requestedDocuments && requestedDocuments.length > 0
+      ? requestedDocuments.map((d) => ({
+          documentId: d.documentId,
+          printOptions: d.printOptions ?? printOptions,
+        }))
+      : null;
+  const uniqueDocIds = orderItems
+    ? Array.from(new Set(orderItems.map((i) => i.documentId)))
+    : [documentId];
 
   const supabase = getServiceRoleClient();
 
@@ -102,9 +118,12 @@ export async function POST(req: NextRequest) {
   };
 
   // Run independent pre-flight reads concurrently instead of 4 serial DB round trips.
-  const [shopResult, docResult, photoDocResult, priceResult, razorpayResult, existingResult] = await Promise.all([
+  const [shopResult, docResult, multiDocsResult, photoDocResult, priceResult, razorpayResult, existingResult] = await Promise.all([
     supabase.from("shops").select("id, status").eq("id", shopId).single(),
     supabase.from("documents").select("id, uploaded_by, shop_id, status").eq("id", documentId).single(),
+    uniqueDocIds.length > 1
+      ? supabase.from("documents").select("id, uploaded_by, shop_id, status").in("id", uniqueDocIds)
+      : Promise.resolve({ data: null, error: null }),
     printOptions.passportPhoto && printOptions.passportPhotoDocumentId
       ? supabase
           .from("documents")
@@ -112,7 +131,10 @@ export async function POST(req: NextRequest) {
           .eq("id", printOptions.passportPhotoDocumentId)
           .single()
       : Promise.resolve({ data: null, error: null }),
-    calculateOrderPrice(shopId, documentId, printOptions).then(
+    (orderItems
+      ? calculateMultiDocumentOrderPrice(shopId, orderItems)
+      : calculateOrderPrice(shopId, documentId, printOptions)
+    ).then(
       (value) => ({ ok: true as const, value }),
       (error: any) => ({ ok: false as const, error })
     ),
@@ -151,6 +173,27 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  if (uniqueDocIds.length > 1) {
+    const docsList = (multiDocsResult as { data: Array<{ id: string; uploaded_by: string; shop_id: string; status: string }> | null }).data ?? [];
+    if (docsList.length !== uniqueDocIds.length) {
+      return NextResponse.json({ error: "One or more documents were not found" }, { status: 404 });
+    }
+    for (const d of docsList) {
+      if (d.uploaded_by !== user.id) {
+        return NextResponse.json({ error: "This document does not belong to you" }, { status: 403 });
+      }
+      if (d.shop_id !== shopId) {
+        return NextResponse.json({ error: "Document was not uploaded for this shop" }, { status: 400 });
+      }
+      if (d.status !== "ready") {
+        return NextResponse.json(
+          { error: "All documents must finish uploading before creating an order." },
+          { status: 422 }
+        );
+      }
+    }
+  }
+
   if (printOptions.passportPhoto) {
     if (!printOptions.passportPhotoDocumentId) {
       return NextResponse.json(
@@ -182,7 +225,21 @@ export async function POST(req: NextRequest) {
   if (!priceResult.ok) {
     return NextResponse.json({ error: priceResult.error?.message || "Pricing failed" }, { status: 400 });
   }
-  const price = priceResult.value;
+  const price = priceResult.value as PriceBreakdown & Partial<MultiDocumentPriceBreakdown>;
+  const isMulti = Array.isArray(price.items) && price.items.length > 0;
+  const serializedItems = isMulti
+    ? price.items!.map((item, idx) => ({
+        position: idx,
+        documentId: item.documentId,
+        originalFilename: item.originalFilename || `Document ${idx + 1}`,
+        pageCount: item.pageCount,
+        copies: item.copies,
+        color: item.color,
+        sides: item.sides,
+        paperSize: item.paperSize,
+        subtotalPaise: item.subtotalPaise,
+      }))
+    : undefined;
   if (!Number.isInteger(price.totalAmountPaise) || price.totalAmountPaise < 100) {
     return NextResponse.json(
       { error: "Order total must be at least ₹1.00 for online payment." },
@@ -222,6 +279,8 @@ export async function POST(req: NextRequest) {
   }
   const { client: razorpay, credentials } = razorpayResult.value;
 
+  const paymentExpiresAtIso = new Date(Date.now() + PAYMENT_EXPIRATION_MS).toISOString();
+
   const createRazorpayOrderWithRecovery = async (targetOrderId: string) => {
     try {
       const created = await withRazorpayTimeout(
@@ -255,6 +314,7 @@ export async function POST(req: NextRequest) {
         razorpayOrderId: created.id,
         razorpayKeyId: credentials.keyId, // safe to expose — needed by client-side Razorpay checkout widget
         amountPaise: price.totalAmountPaise,
+        paymentExpiresAt: paymentExpiresAtIso,
         priceBreakdown: price,
       });
     } catch (err: any) {
@@ -474,36 +534,87 @@ export async function POST(req: NextRequest) {
   // Create our internal order row first (status: pending_payment) so we
   // have a stable internal order id to reconcile against, regardless of
   // what happens with Razorpay next.
-  const { data: order, error: orderInsertError } = await supabase
+  const baseOrderInsert = {
+    shop_id: shopId,
+    student_id: user.id,
+    document_id: documentId,
+    print_options: {
+      ...printOptions,
+      ...(serializedItems ? { documents: serializedItems } : {}),
+      priceSnapshot: {
+        baseAmountPaise: isMulti ? price.subtotalPaise : price.baseAmountPaise,
+        paperThicknessAmountPaise: isMulti ? 0 : price.paperThicknessAmountPaise,
+        bindingAmountPaise: isMulti ? 0 : price.bindingAmountPaise,
+        laminationAmountPaise: isMulti ? 0 : price.laminationAmountPaise,
+        passportPhotoAmountPaise: isMulti ? 0 : price.passportPhotoAmountPaise,
+        transparentCoverAmountPaise: isMulti ? 0 : price.transparentCoverAmountPaise,
+        pageNumberingAmountPaise: isMulti ? 0 : price.pageNumberingAmountPaise,
+        highQualityAmountPaise: isMulti ? 0 : price.highQualityAmountPaise,
+        urgentFeeAmountPaise: 0,
+        subtotalPaise: price.subtotalPaise,
+        platformFeePercentage: price.platformFeePercentage,
+        platformFeePaise: price.platformFeePaise,
+        totalAmountPaise: price.totalAmountPaise,
+        pageCount: price.pageCount,
+        effectivePages: price.effectivePages,
+        lineItems: price.lineItems,
+        ...(serializedItems ? { documents: serializedItems } : {}),
+      },
+    },
+    amount_paise: price.totalAmountPaise,
+    status: "pending_payment" as const,
+    client_request_id: clientRequestId ?? null,
+  };
+
+  const expirationFields = { payment_expires_at: paymentExpiresAtIso };
+  const billingFields = {
+    subtotal_paise: price.subtotalPaise,
+    platform_fee_percentage: price.platformFeePercentage,
+    platform_fee_paise: price.platformFeePaise,
+  };
+
+  let { data: order, error: orderInsertError } = await supabase
     .from("orders")
     .insert({
-      shop_id: shopId,
-      student_id: user.id,
-      document_id: documentId,
-      print_options: {
-        ...printOptions,
-        priceSnapshot: {
-          baseAmountPaise: price.baseAmountPaise,
-          paperThicknessAmountPaise: price.paperThicknessAmountPaise,
-          bindingAmountPaise: price.bindingAmountPaise,
-          laminationAmountPaise: price.laminationAmountPaise,
-          passportPhotoAmountPaise: price.passportPhotoAmountPaise,
-          transparentCoverAmountPaise: price.transparentCoverAmountPaise,
-          pageNumberingAmountPaise: price.pageNumberingAmountPaise,
-          highQualityAmountPaise: price.highQualityAmountPaise,
-          urgentFeeAmountPaise: price.urgentFeeAmountPaise,
-          totalAmountPaise: price.totalAmountPaise,
-          pageCount: price.pageCount,
-          effectivePages: price.effectivePages,
-          lineItems: price.lineItems,
-        },
-      },
-      amount_paise: price.totalAmountPaise,
-      status: "pending_payment",
-      client_request_id: clientRequestId ?? null,
+      ...baseOrderInsert,
+      ...expirationFields,
+      ...billingFields,
     })
     .select("id")
     .single();
+
+  if (orderInsertError?.code === "42703") {
+    // Try preserving 0040 expiration column if 0041 billing columns are not migrated yet
+    const try0040Only = await supabase
+      .from("orders")
+      .insert({ ...baseOrderInsert, ...expirationFields })
+      .select("id")
+      .single();
+    order = try0040Only.data;
+    orderInsertError = try0040Only.error;
+
+    if (orderInsertError?.code === "42703") {
+      // Try preserving 0041 billing columns if 0040 expiration column is not migrated yet
+      const try0041Only = await supabase
+        .from("orders")
+        .insert({ ...baseOrderInsert, ...billingFields })
+        .select("id")
+        .single();
+      order = try0041Only.data;
+      orderInsertError = try0041Only.error;
+
+      if (orderInsertError?.code === "42703") {
+        // Pre-0040 & pre-0041 fallback (amount_paise & print_options.priceSnapshot remain intact)
+        const fallbackInsert = await supabase
+          .from("orders")
+          .insert(baseOrderInsert)
+          .select("id")
+          .single();
+        order = fallbackInsert.data;
+        orderInsertError = fallbackInsert.error;
+      }
+    }
+  }
 
   if (orderInsertError || !order) {
     if (orderInsertError?.code === "23505" && clientRequestId) {
@@ -535,6 +646,29 @@ export async function POST(req: NextRequest) {
       }
     }
     return NextResponse.json({ error: "Failed to create order" }, { status: 500 });
+  }
+
+  // Persist multi-document join rows when migration 0041 is present (ignore 42P01 pre-migration).
+  if (serializedItems && serializedItems.length > 0) {
+    try {
+      await supabase.from("order_documents").insert(
+        serializedItems.map((item) => ({
+          order_id: order.id,
+          document_id: item.documentId,
+          position: item.position,
+          page_count: item.pageCount,
+          copies: item.copies,
+          print_options: {
+            color: item.color,
+            sides: item.sides,
+            paperSize: item.paperSize,
+          },
+          subtotal_paise: item.subtotalPaise,
+        }))
+      );
+    } catch {
+      // Ignore pre-0041 when order_documents table does not exist yet
+    }
   }
 
   // Create the Razorpay order on the SHOP'S OWN account (and recover on timeout if created upstream).

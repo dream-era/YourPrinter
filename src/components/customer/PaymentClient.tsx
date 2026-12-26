@@ -32,6 +32,11 @@ import {
   savePaymentRecovery,
   type PaymentState,
 } from "@/lib/payments/payment-state-machine";
+import {
+  buildMultiDocumentsPayload,
+  clearMultiOrderDocuments,
+  loadMultiOrderDocuments,
+} from "@/lib/orders/multi-doc-flow";
 
 declare global {
   interface Window {
@@ -73,6 +78,9 @@ export default function PaymentClient() {
   } | null>(null);
   const [clientRequestId, setClientRequestId] = useState<string>("");
   const [serverAmountPaise, setServerAmountPaise] = useState<number | null>(null);
+  const [subtotalPaise, setSubtotalPaise] = useState<number | null>(null);
+  const [platformFeePaise, setPlatformFeePaise] = useState<number | null>(null);
+  const [billLineItems, setBillLineItems] = useState<Array<{ key: string; label: string; detail?: string; amountPaise: number }>>([]);
   const [serverPages, setServerPages] = useState<number>(pages);
   const [isLoadingPrice, setIsLoadingPrice] = useState(true);
   const [priceError, setPriceError] = useState<string | null>(null);
@@ -80,6 +88,45 @@ export default function PaymentClient() {
   const [confirmedReceipt, setConfirmedReceipt] = useState<ReceiptData | null>(null);
   const [paymentState, setPaymentState] = useState<PaymentState>("initializing");
   const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
+  const [paymentExpiresAt, setPaymentExpiresAt] = useState<string | null>(null);
+  const [remainingSeconds, setRemainingSeconds] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!paymentExpiresAt) {
+      setRemainingSeconds(null);
+      return;
+    }
+    const updateRemaining = () => {
+      const diffSec = Math.max(0, Math.floor((Date.parse(paymentExpiresAt) - Date.now()) / 1000));
+      setRemainingSeconds(diffSec);
+    };
+    updateRemaining();
+    const timer = setInterval(updateRemaining, 1000);
+    return () => clearInterval(timer);
+  }, [paymentExpiresAt]);
+
+  const isPaymentWindowExpired =
+    remainingSeconds !== null &&
+    remainingSeconds <= 0 &&
+    !isUnresolvedPaymentState(paymentState) &&
+    paymentState !== "payment_confirmed";
+
+  const handleCreateReplacementOrder = useCallback(() => {
+    if (typeof window !== "undefined") {
+      try {
+        window.sessionStorage.removeItem("yp_payment_recovery");
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    setActiveOrderId(null);
+    setPaymentExpiresAt(null);
+    setRemainingSeconds(null);
+    setPaymentNotice(null);
+    setConfirmError(null);
+    setPaymentState("ready_to_pay");
+    setClientRequestId(crypto.randomUUID());
+  }, []);
 
   const ACCEPTED_OR_LATER = ["accepted", "printing", "ready", "completed"];
 
@@ -197,13 +244,21 @@ export default function PaymentClient() {
           })
           .catch(() => {});
 
+        const storedMultiDocs = loadMultiOrderDocuments(shopId);
+        const baseOptions = buildPrintOptionsPayload(flow);
+        const documentsPayload =
+          storedMultiDocs.length > 0
+            ? buildMultiDocumentsPayload(storedMultiDocs, baseOptions, flow)
+            : undefined;
+
         const priceRes = await fetchWithTimeout("/api/pricing/calculate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             shopId,
             documentId,
-            printOptions: buildPrintOptionsPayload(flow),
+            printOptions: baseOptions,
+            ...(documentsPayload ? { documents: documentsPayload } : {}),
           }),
           signal: controller.signal,
           timeoutMs: 10_000,
@@ -220,7 +275,12 @@ export default function PaymentClient() {
         } else {
           serverAmountRef.current = priceData.totalAmountPaise;
           setServerAmountPaise(priceData.totalAmountPaise);
-          if (priceData.pageCount) setServerPages(priceData.pageCount);
+          setSubtotalPaise(typeof priceData.subtotalPaise === "number" ? priceData.subtotalPaise : null);
+          setPlatformFeePaise(typeof priceData.platformFeePaise === "number" ? priceData.platformFeePaise : null);
+          setBillLineItems(Array.isArray(priceData.lineItems) ? priceData.lineItems : []);
+          if (priceData.totalPages || priceData.pageCount) {
+            setServerPages(priceData.totalPages ?? priceData.pageCount);
+          }
           setPriceError(null);
           if (
             paymentStateRef.current === "initializing" ||
@@ -305,6 +365,7 @@ export default function PaymentClient() {
           if (initMountedRef.current) {
             setPaymentState("payment_confirmed");
             clearPaymentRecovery(shopId, documentId);
+            clearMultiOrderDocuments(shopId);
             setConfirmedReceipt(buildReceiptDataFromOrder(patched, label));
             setConfirmStatus(null);
             setConfirmError(null);
@@ -319,6 +380,7 @@ export default function PaymentClient() {
     if (!initMountedRef.current) return;
     setPaymentState("payment_confirmed");
     clearPaymentRecovery(shopId, documentId);
+    clearMultiOrderDocuments(shopId);
     setConfirmError(null);
     setConfirmedReceipt(
       buildReceiptDataFromOrder(
@@ -668,6 +730,13 @@ export default function PaymentClient() {
     });
 
     try {
+      const storedMultiDocs = loadMultiOrderDocuments(shopId);
+      const baseOptions = buildPrintOptionsPayload(flow);
+      const documentsPayload =
+        storedMultiDocs.length > 0
+          ? buildMultiDocumentsPayload(storedMultiDocs, baseOptions, flow)
+          : undefined;
+
       // 1. Create (or reuse existing eligible) Order on Backend with Idempotency Key
       let res = await fetchWithTimeout("/api/orders", {
         method: "POST",
@@ -676,7 +745,8 @@ export default function PaymentClient() {
           shopId,
           documentId,
           clientRequestId: activeRequestId,
-          printOptions: buildPrintOptionsPayload(flow),
+          printOptions: baseOptions,
+          ...(documentsPayload ? { documents: documentsPayload } : {}),
         }),
         timeoutMs: 12_000,
         timeoutMessage: "Order creation timed out. Please retry safely.",
@@ -703,7 +773,8 @@ export default function PaymentClient() {
             shopId,
             documentId,
             clientRequestId: activeRequestId,
-            printOptions: buildPrintOptionsPayload(flow),
+            printOptions: baseOptions,
+            ...(documentsPayload ? { documents: documentsPayload } : {}),
           }),
           timeoutMs: 12_000,
           timeoutMessage: "Order creation timed out. Please retry safely.",
@@ -717,6 +788,9 @@ export default function PaymentClient() {
 
       activeOrderIdRef.current = data.orderId;
       setActiveOrderId(data.orderId);
+      if (data.paymentExpiresAt) {
+        setPaymentExpiresAt(data.paymentExpiresAt);
+      }
       savePaymentRecovery({
         shopId,
         documentId,
@@ -1203,9 +1277,35 @@ export default function PaymentClient() {
         )}
       </AnimatePresence>
 
-      {/* Floating Bottom Bar: Hide Pay Button during any unresolved payment state */}
+      {/* Floating Bottom Bar: Hide Pay Button during any unresolved or expired payment state */}
       <div className="fixed bottom-0 left-0 lg:left-[256px] right-0 bg-white/95 backdrop-blur-md border-t border-slate-100 pb-[max(1rem,env(safe-area-inset-bottom))] z-40 p-4 shadow-[0_-10px_40px_rgba(0,0,0,0.05)]">
-        <div className="max-w-3xl mx-auto">
+        <div className="max-w-3xl mx-auto space-y-2">
+          {remainingSeconds !== null && remainingSeconds > 0 && !isUnresolvedPaymentState(paymentState) && (
+            <p className="text-center text-xs font-semibold text-slate-500">
+              Complete payment within{" "}
+              <span className="font-bold text-slate-800">
+                {String(Math.floor(remainingSeconds / 60)).padStart(2, "0")}:
+                {String(remainingSeconds % 60).padStart(2, "0")}
+              </span>{" "}
+              before this order expires.
+            </p>
+          )}
+          {isPaymentWindowExpired ? (
+            <div className="flex flex-col sm:flex-row items-center gap-2.5 bg-red-50 border border-red-200 rounded-2xl p-3">
+              <p className="text-xs font-semibold text-red-800 flex-1 text-center sm:text-left">
+                This 30-minute payment window has expired. Create a replacement order with your same document &amp; options.
+              </p>
+              <button
+                type="button"
+                onClick={handleCreateReplacementOrder}
+                className="w-full sm:w-auto min-h-[44px] px-5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm rounded-xl transition-colors"
+              >
+                Create Replacement Order
+              </button>
+            </div>
+          ) : null}
+          {!isPaymentWindowExpired && (
+            <>
           {isUnresolvedPaymentState(paymentState) ? (
             <div className="flex flex-col sm:flex-row gap-2.5">
               <button
@@ -1271,6 +1371,8 @@ export default function PaymentClient() {
               )}
             </motion.button>
           )}
+            </>
+          )}
         </div>
       </div>
 
@@ -1311,6 +1413,33 @@ export default function PaymentClient() {
                   <span className="text-slate-500">Total Pages</span>
                   <span className="font-semibold text-slate-900">{serverPages}</span>
                 </div>
+                {billLineItems.length > 0 && (
+                  <div className="border-b border-slate-100 pb-3 space-y-1.5">
+                    <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                      Itemized Bill
+                    </span>
+                    {billLineItems.map((li) => (
+                      <div key={li.key} className="flex justify-between text-xs text-slate-700">
+                        <span className="truncate pr-2">
+                          {li.label}{li.detail ? ` (${li.detail})` : ""}
+                        </span>
+                        <span className="font-semibold shrink-0">₹{(li.amountPaise / 100).toFixed(2)}</span>
+                      </div>
+                    ))}
+                    {subtotalPaise !== null && (
+                      <div className="flex justify-between text-xs text-slate-600 pt-1">
+                        <span>Printing Subtotal</span>
+                        <span className="font-semibold">₹{(subtotalPaise / 100).toFixed(2)}</span>
+                      </div>
+                    )}
+                    {platformFeePaise !== null && (
+                      <div className="flex justify-between text-xs text-slate-600">
+                        <span>Platform Fee (2%)</span>
+                        <span className="font-semibold">₹{(platformFeePaise / 100).toFixed(2)}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div className="flex justify-between border-b border-slate-100 pb-3">
                   <span className="text-slate-500">Copies</span>
                   <span className="font-semibold text-slate-900">{copies}</span>

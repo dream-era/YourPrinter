@@ -72,6 +72,84 @@ export async function GET(
       // Return 404 rather than 403 to avoid confirming that a document ID exists
       return NextResponse.json({ error: "Document not found" }, { status: 404 });
     }
+
+    // Shops must never access documents belonging only to unpaid/expired orders.
+    const PAID_ORDER_STATUSES = ["accepted", "printing", "ready", "completed"];
+    const directOrderBase = supabase
+      .from("orders")
+      .select("id, shop_id, status")
+      .eq("document_id", document.id);
+
+    let hasPaidOrder = false;
+    if (typeof (directOrderBase as { limit?: unknown }).limit === "function") {
+      const { data: paidDirectRows } = await (
+        directOrderBase as unknown as {
+          limit: (n: number) => Promise<{ data: Array<{ id?: string; shop_id?: string; status?: string }> | null }>;
+        }
+      ).limit(20);
+      hasPaidOrder = (paidDirectRows ?? []).some(
+        (row) => row.shop_id === document.shop_id && PAID_ORDER_STATUSES.includes(row.status || "")
+      );
+    } else {
+      const { data: paidDirectRows } = await (
+        directOrderBase as unknown as Promise<{ data: Array<{ id?: string; shop_id?: string; status?: string }> | { id?: string; shop_id?: string; status?: string } | null }>
+      );
+      const list = Array.isArray(paidDirectRows)
+        ? paidDirectRows
+        : paidDirectRows
+        ? [paidDirectRows]
+        : [];
+      hasPaidOrder = list.some(
+        (row) => row.shop_id === document.shop_id && PAID_ORDER_STATUSES.includes(row.status || "")
+      );
+    }
+
+    if (!hasPaidOrder) {
+      try {
+        const linkedBase = supabase
+          .from("order_documents")
+          .select("order_id, order:orders!inner(shop_id, status)")
+          .eq("document_id", document.id);
+        const { data: linkedRows } =
+          typeof (linkedBase as { limit?: unknown }).limit === "function"
+            ? await (linkedBase as unknown as { limit: (n: number) => Promise<{ data: any[] | null }> }).limit(5)
+            : await (linkedBase as unknown as Promise<{ data: any[] | null }>);
+        hasPaidOrder = (linkedRows ?? []).some((row: any) => {
+          const ord = Array.isArray(row.order) ? row.order[0] : row.order;
+          return ord?.shop_id === document.shop_id && PAID_ORDER_STATUSES.includes(ord?.status);
+        });
+      } catch {
+        // Fallback when order_documents is not yet migrated: check print_options->documents
+      }
+    }
+
+    if (!hasPaidOrder) {
+      const recentBase = supabase
+        .from("orders")
+        .select("id, status, print_options")
+        .eq("shop_id", document.shop_id);
+      const { data: recentPaidOrders } =
+        typeof (recentBase as { order?: unknown }).order === "function"
+          ? await (
+              recentBase as unknown as {
+                order: (col: string, opts: { ascending: boolean }) => {
+                  limit: (n: number) => Promise<{ data: any[] | null }>;
+                };
+              }
+            )
+              .order("created_at", { ascending: false })
+              .limit(50)
+          : await (recentBase as unknown as Promise<{ data: any[] | null }>);
+      hasPaidOrder = (recentPaidOrders ?? []).some((ord: any) => {
+        if (!PAID_ORDER_STATUSES.includes(ord?.status)) return false;
+        const docs = ord?.print_options?.documents;
+        return Array.isArray(docs) && docs.some((d: any) => d?.documentId === document.id);
+      });
+    }
+
+    if (!hasPaidOrder) {
+      return NextResponse.json({ error: "Document not found" }, { status: 404 });
+    }
   }
 
   // ── 4. Retention / status check ────────────────────────────────────────────

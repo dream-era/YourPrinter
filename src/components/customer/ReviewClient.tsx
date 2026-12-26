@@ -20,6 +20,7 @@ import {
   ShieldCheck,
   Sparkles,
   Store,
+  Eye,
 } from "lucide-react";
 import { toast } from "sonner";
 import { formatBindingLabel } from "@/lib/validations/payment";
@@ -29,6 +30,12 @@ import {
   parsePrintFlowParams,
   serializePrintFlowParams,
 } from "@/lib/orders/print-options-params";
+import {
+  buildMultiDocumentsPayload,
+  loadMultiOrderDocuments,
+  type MultiOrderDocumentItem,
+} from "@/lib/orders/multi-doc-flow";
+import DocumentPreviewModal from "@/components/customer/DocumentPreviewModal";
 
 interface PriceLineItem {
   key: string;
@@ -52,6 +59,15 @@ export default function ReviewClient() {
   const [serverPages, setServerPages] = useState<number>(flow.pages);
   const [effectivePages, setEffectivePages] = useState<number>(flow.pages);
   const [totalAmountPaise, setTotalAmountPaise] = useState<number | null>(null);
+  const [subtotalPaise, setSubtotalPaise] = useState<number | null>(null);
+  const [platformFeePaise, setPlatformFeePaise] = useState<number | null>(null);
+  const [multiDocs, setMultiDocs] = useState<MultiOrderDocumentItem[]>([]);
+  const [previewDoc, setPreviewDoc] = useState<{
+    documentId: string;
+    name: string;
+    mimeType?: string;
+    pages?: number;
+  } | null>(null);
   const [lineItems, setLineItems] = useState<PriceLineItem[]>([]);
   const [shopBlockReason, setShopBlockReason] = useState<string | null>(null);
   const mountedRef = useRef(true);
@@ -73,6 +89,14 @@ export default function ReviewClient() {
     }
 
     try {
+      const storedMultiDocs = loadMultiOrderDocuments(flow.shopId);
+      setMultiDocs(storedMultiDocs);
+      const baseOptions = buildPrintOptionsPayload(flow);
+      const documentsPayload =
+        storedMultiDocs.length > 0
+          ? buildMultiDocumentsPayload(storedMultiDocs, baseOptions, flow)
+          : undefined;
+
       const [priceRes, shopRes] = await Promise.all([
         fetchWithTimeout("/api/pricing/calculate", {
           method: "POST",
@@ -80,7 +104,8 @@ export default function ReviewClient() {
           body: JSON.stringify({
             shopId: flow.shopId,
             documentId: flow.documentId,
-            printOptions: buildPrintOptionsPayload(flow),
+            printOptions: baseOptions,
+            ...(documentsPayload ? { documents: documentsPayload } : {}),
           }),
           signal: controller.signal,
           timeoutMs: 10_000,
@@ -110,9 +135,13 @@ export default function ReviewClient() {
       if (!priceRes.ok) {
         setPriceError(priceData.error || "Unable to verify order price from server.");
         setTotalAmountPaise(null);
+        setSubtotalPaise(null);
+        setPlatformFeePaise(null);
       } else {
         setTotalAmountPaise(priceData.totalAmountPaise ?? 0);
-        setServerPages(priceData.pageCount ?? flow.pages);
+        setSubtotalPaise(priceData.subtotalPaise ?? null);
+        setPlatformFeePaise(priceData.platformFeePaise ?? null);
+        setServerPages(priceData.totalPages ?? priceData.pageCount ?? flow.pages);
         setEffectivePages(priceData.effectivePages ?? priceData.pageCount ?? flow.pages);
         setLineItems(Array.isArray(priceData.lineItems) ? priceData.lineItems : []);
       }
@@ -284,28 +313,87 @@ export default function ReviewClient() {
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center shrink-0">
-              <FileText className="w-5 h-5" />
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center shrink-0">
+                <FileText className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[14px] font-bold text-[#111827] truncate">
+                  {multiDocs.length > 1
+                    ? `${multiDocs.length} Documents (${serverPages} total pages)`
+                    : flow.fileName}
+                </p>
+                <p className="text-[12px] text-slate-500">
+                  {flow.passportPhotoOnly ? (
+                    <>
+                      Passport Photo Only &middot; {flow.passportPhotoSize || "35 × 45 mm"} &middot;{" "}
+                      {flow.passportPhotoFinish || "Glossy"}
+                    </>
+                  ) : (
+                    <>
+                      {effectivePages} {effectivePages === 1 ? "page" : "pages"} to print
+                      {flow.pageRangeText ? ` (Range: ${flow.pageRangeText})` : ""} &middot;{" "}
+                      {flow.copies} {flow.copies === 1 ? "copy" : "copies"}
+                    </>
+                  )}
+                </p>
+              </div>
             </div>
-            <div className="min-w-0">
-              <p className="text-[14px] font-bold text-[#111827] truncate">{flow.fileName}</p>
-              <p className="text-[12px] text-slate-500">
-                {flow.passportPhotoOnly ? (
-                  <>
-                    Passport Photo Only &middot; {flow.passportPhotoSize || "35 × 45 mm"} &middot;{" "}
-                    {flow.passportPhotoFinish || "Glossy"}
-                  </>
-                ) : (
-                  <>
-                    {effectivePages} {effectivePages === 1 ? "page" : "pages"} to print
-                    {flow.pageRangeText ? ` (Range: ${flow.pageRangeText})` : ""} &middot;{" "}
-                    {flow.copies} {flow.copies === 1 ? "copy" : "copies"}
-                  </>
-                )}
-              </p>
-            </div>
+            {multiDocs.length <= 1 && !flow.passportPhotoOnly && flow.documentId && (
+              <button
+                type="button"
+                onClick={() =>
+                  setPreviewDoc({
+                    documentId: flow.documentId,
+                    name: flow.fileName,
+                    pages: serverPages,
+                  })
+                }
+                className="min-h-[34px] px-3 rounded-xl border border-blue-200 bg-blue-50 text-blue-700 text-xs font-bold flex items-center gap-1.5 shrink-0 hover:bg-blue-100"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                Preview
+              </button>
+            )}
           </div>
+
+          {multiDocs.length > 1 && (
+            <div className="pt-2 border-t border-slate-100 space-y-2">
+              {multiDocs.map((docItem, idx) => (
+                <div
+                  key={docItem.documentId}
+                  className="flex items-center justify-between gap-2 text-xs bg-slate-50 rounded-xl px-3 py-2"
+                >
+                  <div className="min-w-0">
+                    <p className="font-bold text-slate-800 truncate">
+                      {idx + 1}. {docItem.name}
+                    </p>
+                    <p className="text-slate-500">
+                      {docItem.pages} pg · {docItem.copies ?? flow.copies}{" "}
+                      {(docItem.copies ?? flow.copies) === 1 ? "copy" : "copies"} ·{" "}
+                      {(docItem.colorMode ?? flow.colorMode) === "color" ? "Color" : "B&W"}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPreviewDoc({
+                        documentId: docItem.documentId,
+                        name: docItem.name,
+                        mimeType: docItem.mimeType,
+                        pages: docItem.pages,
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-lg border border-blue-200 bg-white text-blue-700 font-bold flex items-center gap-1 shrink-0"
+                  >
+                    <Eye className="w-3 h-3" />
+                    Preview
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
         {/* Grouped Configuration Summary */}
@@ -505,6 +593,13 @@ export default function ReviewClient() {
                 </div>
               ))}
 
+              {subtotalPaise !== null && platformFeePaise !== null && (
+                <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[13px] text-slate-600">
+                  <span>Printing Subtotal</span>
+                  <span className="font-bold text-slate-800">₹{(subtotalPaise / 100).toFixed(2)}</span>
+                </div>
+              )}
+
               <div className="pt-3 border-t border-slate-100 flex items-center justify-between">
                 <span className="text-[15px] font-black text-[#111827]">Grand Total</span>
                 <span className="text-[20px] font-black text-[#2A5BE9]">₹{totalRupees}</span>
@@ -536,6 +631,14 @@ export default function ReviewClient() {
           </button>
         </div>
       </footer>
+
+      <DocumentPreviewModal
+        documentId={previewDoc?.documentId ?? null}
+        fileName={previewDoc?.name ?? "Document"}
+        mimeType={previewDoc?.mimeType}
+        totalPages={previewDoc?.pages}
+        onClose={() => setPreviewDoc(null)}
+      />
     </div>
   );
 }

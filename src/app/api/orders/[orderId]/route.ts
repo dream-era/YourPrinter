@@ -17,9 +17,10 @@ import {
   setCachedShopMembership,
   setCachedStaffActive,
 } from "@/lib/auth/membership-cache";
+import { isOrderVisibleToShop } from "@/lib/orders/visibility";
 
 const ORDER_SELECT_FULL =
-  "id, shop_id, student_id, document_id, print_options, amount_paise, status, razorpay_order_id, razorpay_payment_id, paid_at, accepted_at, printing_started_at, ready_at, completed_at, cancelled_at, created_at, updated_at, daily_order_date, daily_order_number, refund_status, refunded_amount_paise, shop_notes, customer_notes, assigned_staff_id";
+  "id, shop_id, student_id, document_id, print_options, amount_paise, status, razorpay_order_id, razorpay_payment_id, paid_at, accepted_at, printing_started_at, ready_at, completed_at, cancelled_at, expired_at, payment_expires_at, created_at, updated_at, daily_order_date, daily_order_number, refund_status, refunded_amount_paise, shop_notes, customer_notes, assigned_staff_id";
 
 const ORDER_SELECT_CORE =
   "id, shop_id, student_id, document_id, print_options, amount_paise, status, razorpay_order_id, razorpay_payment_id, paid_at, accepted_at, printing_started_at, ready_at, completed_at, cancelled_at, created_at, updated_at";
@@ -52,6 +53,8 @@ const STUDENT_ORDER_FIELDS = [
   "ready_at",
   "completed_at",
   "cancelled_at",
+  "expired_at",
+  "payment_expires_at",
   "created_at",
   "updated_at",
   "daily_order_date",
@@ -171,6 +174,11 @@ export async function GET(req: NextRequest, props: { params: Promise<{ orderId: 
 
   if (!isStudent && !hasShopAccess) {
     return NextResponse.json({ error: "You do not have access to this order" }, { status: 403 });
+  }
+
+  // Shop owners and staff must never see unpaid, failed, expired, or uncertain-payment orders.
+  if (!isStudent && hasShopAccess && !isOrderVisibleToShop(order)) {
+    return NextResponse.json({ error: "Order not found" }, { status: 404 });
   }
 
   // Load relations safely without relying on brittle PostgREST join hints or missing profile rows.

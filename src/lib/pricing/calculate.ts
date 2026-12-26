@@ -19,6 +19,12 @@ import {
   rupeesToPaise,
   type PricingDbRow,
 } from "@/lib/validations/pricing";
+import { PLATFORM_FEE_PERCENTAGE } from "@/lib/policies/constants";
+
+export function calculatePlatformFeePaise(subtotalPaise: number): number {
+  if (!Number.isFinite(subtotalPaise) || subtotalPaise <= 0) return 0;
+  return Math.round((subtotalPaise * PLATFORM_FEE_PERCENTAGE) / 100);
+}
 
 export interface PriceLineItem {
   key: string;
@@ -38,6 +44,30 @@ export interface PriceBreakdown {
   pageNumberingAmountPaise: number;
   highQualityAmountPaise: number;
   urgentFeeAmountPaise: number;
+  subtotalPaise: number;
+  platformFeePercentage: number;
+  platformFeePaise: number;
+  totalAmountPaise: number;
+  pageCount: number;
+  effectivePages: number;
+  lineItems: PriceLineItem[];
+}
+
+export interface DocumentPriceBreakdown extends PriceBreakdown {
+  documentId: string;
+  originalFilename?: string;
+  copies: number;
+  color: "color" | "bw";
+  sides: "single" | "double";
+  paperSize: string;
+}
+
+export interface MultiDocumentPriceBreakdown {
+  items: DocumentPriceBreakdown[];
+  totalPages: number;
+  subtotalPaise: number;
+  platformFeePercentage: number;
+  platformFeePaise: number;
   totalAmountPaise: number;
   pageCount: number;
   effectivePages: number;
@@ -47,7 +77,8 @@ export interface PriceBreakdown {
 export async function calculateOrderPrice(
   shopId: string,
   documentId: string,
-  options: CreateOrderInput["printOptions"]
+  options: CreateOrderInput["printOptions"],
+  internalOpts?: { skipMinOrderCheck?: boolean }
 ): Promise<PriceBreakdown> {
   const supabase = getServiceRoleClient();
 
@@ -471,7 +502,7 @@ export async function calculateOrderPrice(
     highQualityAmountPaise;
 
   // Enforce shop minimum order amount when explicitly configured in pricing.config.rules
-  if (rawRulesObj && rawRulesObj.minOrder !== undefined) {
+  if (!internalOpts?.skipMinOrderCheck && rawRulesObj && rawRulesObj.minOrder !== undefined) {
     const minOrderPaise = rupeesToPaise(String(rawRulesObj.minOrder));
     if (minOrderPaise > 0 && totalAmountPaise < minOrderPaise) {
       throw new Error(`Minimum order amount for this shop is ₹${(minOrderPaise / 100).toFixed(2)}.`);
@@ -480,6 +511,17 @@ export async function calculateOrderPrice(
 
   // Priority/urgent surcharge UI was removed; urgent requests to disabled shops fail above.
   const urgentFeeAmountPaise = 0;
+
+  const subtotalPaise = totalAmountPaise;
+  const platformFeePercentage = PLATFORM_FEE_PERCENTAGE;
+  const platformFeePaise = calculatePlatformFeePaise(subtotalPaise);
+  const finalTotalPaise = subtotalPaise + platformFeePaise;
+
+  lineItems.push({
+    key: "platform_fee",
+    label: `Platform Fee (${platformFeePercentage}%)`,
+    amountPaise: platformFeePaise,
+  });
 
   return {
     baseAmountPaise,
@@ -491,8 +533,162 @@ export async function calculateOrderPrice(
     pageNumberingAmountPaise,
     highQualityAmountPaise,
     urgentFeeAmountPaise,
-    totalAmountPaise,
+    subtotalPaise,
+    platformFeePercentage,
+    platformFeePaise,
+    totalAmountPaise: finalTotalPaise,
     pageCount,
+    effectivePages,
+    lineItems,
+  };
+}
+
+/**
+ * Calculates an itemized multi-document bill for one shop. Each document is
+ * verified and priced independently; the 2% Platform Fee is applied once to
+ * the combined printing + service subtotal in integer paise.
+ */
+export async function calculateMultiDocumentOrderPrice(
+  shopId: string,
+  items: Array<{ documentId: string; printOptions: CreateOrderInput["printOptions"] }>
+): Promise<MultiDocumentPriceBreakdown> {
+  if (!items || items.length === 0) {
+    throw new Error("At least one document is required to calculate order pricing.");
+  }
+
+  if (items.length === 1) {
+    const single = await calculateOrderPrice(shopId, items[0].documentId, items[0].printOptions);
+    const supabase = getServiceRoleClient();
+    const { data: docMeta } = await supabase
+      .from("documents")
+      .select("original_filename")
+      .eq("id", items[0].documentId)
+      .maybeSingle();
+
+    return {
+      items: [
+        {
+          ...single,
+          documentId: items[0].documentId,
+          originalFilename: docMeta?.original_filename ?? undefined,
+          copies: Math.max(1, items[0].printOptions.copies || 1),
+          color: items[0].printOptions.color,
+          sides: items[0].printOptions.sides,
+          paperSize: items[0].printOptions.paperSize || "A4",
+        },
+      ],
+      totalPages: single.pageCount,
+      subtotalPaise: single.subtotalPaise,
+      platformFeePercentage: single.platformFeePercentage,
+      platformFeePaise: single.platformFeePaise,
+      totalAmountPaise: single.totalAmountPaise,
+      pageCount: single.pageCount,
+      effectivePages: single.effectivePages,
+      lineItems: single.lineItems,
+    };
+  }
+
+  const supabase = getServiceRoleClient();
+  const docIds = items.map((i) => i.documentId);
+  const [{ data: docRows }, { data: pricingRow }] = await Promise.all([
+    supabase
+      .from("documents")
+      .select("id, original_filename")
+      .in("id", docIds),
+    supabase
+      .from("pricing")
+      .select("config")
+      .eq("shop_id", shopId)
+      .single(),
+  ]);
+  const nameById = new Map<string, string>(
+    (docRows ?? []).map((d: { id: string; original_filename?: string | null }) => [
+      d.id,
+      d.original_filename || "Document",
+    ])
+  );
+
+  // Price each document independently using shop pricing, applying order-level finishing extras once,
+  // then evaluate minOrder & 2% Platform Fee once on the combined subtotal.
+  const perDocBreakdowns = await Promise.all(
+    items.map(async (item, index) => {
+      const opts: CreateOrderInput["printOptions"] =
+        index === 0
+          ? item.printOptions
+          : {
+              ...item.printOptions,
+              binding: "none",
+              spiralBinding: false,
+              spiralColor: undefined,
+              bindingSubtype: undefined,
+              bindingQuantity: undefined,
+              lamination: false,
+              laminationSize: undefined,
+              laminationQuantity: undefined,
+              transparentCover: false,
+              transparentCoverQuantity: undefined,
+              pageNumbering: false,
+              passportPhoto: false,
+              passportPhotoOnly: false,
+              highQuality: false,
+            };
+      const breakdown = await calculateOrderPrice(shopId, item.documentId, opts, {
+        skipMinOrderCheck: true,
+      });
+      return {
+        ...breakdown,
+        documentId: item.documentId,
+        originalFilename: nameById.get(item.documentId),
+        copies: Math.max(1, item.printOptions.copies || 1),
+        color: item.printOptions.color,
+        sides: item.printOptions.sides,
+        paperSize: item.printOptions.paperSize || "A4",
+      };
+    })
+  );
+
+  const subtotalPaise = perDocBreakdowns.reduce((sum, d) => sum + d.subtotalPaise, 0);
+
+  const rawRulesObj =
+    pricingRow?.config &&
+    typeof pricingRow.config === "object" &&
+    !Array.isArray(pricingRow.config)
+      ? ((pricingRow.config as Record<string, unknown>).rules as Record<string, unknown> | undefined)
+      : undefined;
+  if (rawRulesObj && rawRulesObj.minOrder !== undefined) {
+    const minOrderPaise = rupeesToPaise(String(rawRulesObj.minOrder));
+    if (minOrderPaise > 0 && subtotalPaise < minOrderPaise) {
+      throw new Error(`Minimum order amount for this shop is ₹${(minOrderPaise / 100).toFixed(2)}.`);
+    }
+  }
+  const totalPages = perDocBreakdowns.reduce((sum, d) => sum + d.pageCount, 0);
+  const effectivePages = perDocBreakdowns.reduce((sum, d) => sum + d.effectivePages, 0);
+  const platformFeePercentage = PLATFORM_FEE_PERCENTAGE;
+  const platformFeePaise = calculatePlatformFeePaise(subtotalPaise);
+  const totalAmountPaise = subtotalPaise + platformFeePaise;
+
+  const lineItems: PriceLineItem[] = perDocBreakdowns.map((doc, idx) => ({
+    key: `document_${idx + 1}`,
+    label: doc.originalFilename || `Document ${idx + 1}`,
+    detail: `${doc.pageCount} pg × ${doc.copies} ${doc.copies === 1 ? "copy" : "copies"} (${doc.color === "color" ? "Color" : "B&W"})`,
+    quantity: doc.copies,
+    amountPaise: doc.subtotalPaise,
+  }));
+
+  lineItems.push({
+    key: "platform_fee",
+    label: `Platform Fee (${platformFeePercentage}%)`,
+    amountPaise: platformFeePaise,
+  });
+
+  return {
+    items: perDocBreakdowns,
+    totalPages,
+    subtotalPaise,
+    platformFeePercentage,
+    platformFeePaise,
+    totalAmountPaise,
+    pageCount: totalPages,
     effectivePages,
     lineItems,
   };

@@ -82,9 +82,15 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Order/payment mismatch" }, { status: 400 });
   }
 
-  if (order.status === "failed" || order.status === "cancelled") {
+  if (order.status === "failed" || order.status === "cancelled" || order.status === "expired") {
     return NextResponse.json(
-      { error: `Order is already ${order.status} and cannot be paid`, status: order.status },
+      {
+        error:
+          order.status === "expired"
+            ? "Order payment window has expired. Please create a replacement order."
+            : `Order is already ${order.status} and cannot be paid`,
+        status: order.status,
+      },
       { status: 409 }
     );
   }

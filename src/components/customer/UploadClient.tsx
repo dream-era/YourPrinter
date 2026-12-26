@@ -3,20 +3,45 @@
 import React, { useState, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
-import { ArrowLeft, Camera, CloudUpload, FileText, MoreHorizontal, Folder, CheckCircle2, AlertCircle, RefreshCw } from "lucide-react";
+import {
+  ArrowLeft,
+  Camera,
+  CloudUpload,
+  FileText,
+  Folder,
+  CheckCircle2,
+  AlertCircle,
+  RefreshCw,
+  Eye,
+  Trash2,
+  Plus,
+} from "lucide-react";
 import { toast } from "sonner";
 import {
   validatePDFFile,
   validateFileHeaderSignature,
   resolveSupportedMimeType,
 } from "@/features/documents/pdf-utils";
+import DocumentPreviewModal from "@/components/customer/DocumentPreviewModal";
+import {
+  loadMultiOrderDocuments,
+  saveMultiOrderDocuments,
+  type MultiOrderDocumentItem,
+} from "@/lib/orders/multi-doc-flow";
 
-interface UploadedFile {
-  id: string;
+interface UploadItem {
+  localKey: string;
+  file?: File;
+  documentId: string | null;
   name: string;
-  pages: number;
+  mimeType: string;
   size: string;
-  fingerprint?: string;
+  pages: number;
+  phase: UploadPhase;
+  progress: number;
+  error: string | null;
+  uploadedToB2: boolean;
+  fingerprint: string;
 }
 
 type UploadPhase =
@@ -205,21 +230,37 @@ export default function UploadClient() {
     }
   }, [shopId, router]);
 
-  const [recentFiles, setRecentFiles] = useState<UploadedFile[]>([]);
-  const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
+  const [uploadItems, setUploadItems] = useState<UploadItem[]>([]);
+  const [previewItem, setPreviewItem] = useState<UploadItem | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Upload state
-  const [uploadPhase, setUploadPhase] = useState<UploadPhase>("idle");
-  const [uploadProgress, setUploadProgress] = useState(0);
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  const [pendingFile, setPendingFile] = useState<File | null>(null);
-  const [activeDocumentId, setActiveDocumentId] = useState<string | null>(null);
-  const [uploadedToB2, setUploadedToB2] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [shopUnavailableReason, setShopUnavailableReason] = useState<string | null>(null);
   const [supportsPassportPhoto, setSupportsPassportPhoto] = useState<boolean>(false);
   const [resolvedShopName, setResolvedShopName] = useState<string>("");
+
+  // Restore previously uploaded files when navigating back from Options
+  React.useEffect(() => {
+    if (!shopId) return;
+    const savedDocs = loadMultiOrderDocuments(shopId);
+    if (savedDocs.length === 0) return;
+    setUploadItems((prev) => {
+      if (prev.length > 0) return prev;
+      return savedDocs.map((doc) => ({
+        localKey: `restored:${doc.documentId}`,
+        documentId: doc.documentId,
+        name: doc.name,
+        mimeType: doc.mimeType || "application/pdf",
+        size: doc.size || "Uploaded",
+        pages: Math.max(1, Number(doc.pages || 1)),
+        phase: "completed" as const,
+        progress: 100,
+        error: null,
+        uploadedToB2: true,
+        fingerprint: `restored:${doc.documentId}:${doc.name}`,
+      }));
+    });
+  }, [shopId]);
 
   // Verify upfront that the selected shop is active, payment-verified, and has pricing configured
   React.useEffect(() => {
@@ -257,59 +298,34 @@ export default function UploadClient() {
     };
   }, [shopId]);
 
-  const isUploading =
-    uploadPhase !== "idle" &&
-    uploadPhase !== "completed" &&
-    uploadPhase !== "failed";
-  const uploadBlocked = isUploading || Boolean(shopUnavailableReason);
+  const isUploading = uploadItems.some(
+    (item) =>
+      item.phase === "validating" ||
+      item.phase === "preparing" ||
+      item.phase === "uploading" ||
+      item.phase === "verifying"
+  );
+  const hasFailedUploads = uploadItems.some((item) => item.phase === "failed");
+  const completedItems = uploadItems.filter(
+    (item) => item.phase === "completed" && item.documentId
+  );
+  const totalPages = completedItems.reduce((sum, item) => sum + item.pages, 0);
+  const uploadBlocked = Boolean(shopUnavailableReason);
 
   const getFileFingerprint = (f: File) => `${f.name}:${f.size}:${f.lastModified}`;
 
-  const handleSelectedFile = async (file: File) => {
-    const existingCompleted = recentFiles.find(
-      (f) => f.fingerprint === getFileFingerprint(file)
+  const updateItem = (localKey: string, patch: Partial<UploadItem>) => {
+    setUploadItems((prev) =>
+      prev.map((item) => (item.localKey === localKey ? { ...item, ...patch } : item))
     );
-    if (existingCompleted) {
-      setSelectedFileId(existingCompleted.id);
-      setUploadPhase("completed");
-      setUploadError(null);
-      toast.info("This file is already uploaded and selected.");
-      if (fileInputRef.current) fileInputRef.current.value = "";
-      return;
-    }
-
-    const validation = validatePDFFile(file);
-    if (!validation.isValid) {
-      toast.error(validation.error);
-      setUploadPhase("failed");
-      setUploadError(validation.error || "Unsupported file.");
-      if (fileInputRef.current) fileInputRef.current.value = "";
-      return;
-    }
-
-    setPendingFile(file);
-    setActiveDocumentId(null);
-    setUploadedToB2(false);
-    await doUpload(file, { reuseDocumentId: null, skipB2Upload: false });
   };
 
-  const phaseLabel: Record<UploadPhase, string> = {
-    idle: "",
-    validating: "Validating document…",
-    preparing: "Preparing secure upload…",
-    uploading: `Uploading to secure cloud… ${uploadProgress}%`,
-    verifying: "Verifying uploaded document…",
-    completed: "Upload complete!",
-    failed: uploadError || "Upload failed",
-  };
-
-  const doUpload = async (
+  const uploadSingleItem = async (
+    localKey: string,
     file: File,
     opts?: { reuseDocumentId?: string | null; skipB2Upload?: boolean }
   ) => {
-    setUploadPhase("validating");
-    setUploadError(null);
-    setUploadProgress(0);
+    updateItem(localKey, { phase: "validating", error: null, progress: 0 });
 
     try {
       const mimeType = resolveSupportedMimeType(file);
@@ -321,10 +337,11 @@ export default function UploadClient() {
         );
       }
 
-      let documentId = opts?.reuseDocumentId ?? activeDocumentId;
+      let documentId = opts?.reuseDocumentId ?? null;
+      let uploadedB2Flag = Boolean(opts?.skipB2Upload && documentId);
 
-      if (!opts?.skipB2Upload || !documentId) {
-        setUploadPhase("preparing");
+      if (!uploadedB2Flag) {
+        updateItem(localKey, { phase: "preparing", mimeType });
         const urlRes = await fetch("/api/documents/upload-url", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -363,23 +380,22 @@ export default function UploadClient() {
         }
 
         documentId = urlData.documentId;
-        setActiveDocumentId(documentId);
-
-        setUploadPhase("uploading");
+        updateItem(localKey, { documentId, phase: "uploading" });
         await uploadWithProgress(urlData.signedUrl, file, mimeType, (pct) => {
-          setUploadProgress(pct);
+          updateItem(localKey, { progress: pct });
         });
-        setUploadedToB2(true);
+        uploadedB2Flag = true;
+        updateItem(localKey, { uploadedToB2: true });
       }
 
-      setUploadPhase("verifying");
+      updateItem(localKey, { phase: "verifying" });
       const processRes = await fetch(`/api/documents/${documentId}/process`, {
         method: "POST",
       });
       const processData = await processRes.json().catch(() => ({}));
       if (!processRes.ok) {
         if (processData.retryUpload) {
-          setUploadedToB2(false);
+          updateItem(localKey, { uploadedToB2: false });
           throw new UploadStageError(
             "Document could not be verified in cloud storage. Please click Retry Upload.",
             "verify",
@@ -401,51 +417,136 @@ export default function UploadClient() {
           false
         );
       }
-      const newFile: UploadedFile = {
-        id: doc.id,
-        name: doc.original_filename,
+
+      updateItem(localKey, {
+        documentId: doc.id,
+        name: doc.original_filename || file.name,
         pages: Number(doc.page_count),
-        size: (doc.size_bytes / (1024 * 1024)).toFixed(1) + " MB",
-        fingerprint: getFileFingerprint(file),
-      };
-      setRecentFiles((prev) => [newFile, ...prev.filter((p) => p.id !== newFile.id)]);
-      setSelectedFileId(newFile.id);
-      setActiveDocumentId(null);
-      setUploadedToB2(false);
-      setUploadPhase("completed");
-      toast.success("File uploaded and verified!");
+        size: `${Math.max(0.1, doc.size_bytes / (1024 * 1024)).toFixed(1)} MB`,
+        phase: "completed",
+        progress: 100,
+        error: null,
+      });
+      toast.success(`${doc.original_filename || file.name} uploaded (${doc.page_count} pg)`);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Failed to upload file";
-      setUploadPhase("failed");
-      setUploadError(message);
-      toast.error(message);
+      updateItem(localKey, { phase: "failed", error: message });
+      toast.error(`${file.name}: ${message}`);
+    }
+  };
+
+  const handleSelectedFiles = async (fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+
+    const existingFingerprints = new Set(uploadItems.map((i) => i.fingerprint));
+    const toProcess: Array<{ item: UploadItem; valid: boolean }> = [];
+
+    for (const file of incoming) {
+      const fp = getFileFingerprint(file);
+      if (existingFingerprints.has(fp)) {
+        toast.info(`${file.name} is already added.`);
+        continue;
+      }
+      existingFingerprints.add(fp);
+
+      const validation = validatePDFFile(file);
+      const localKey = `${fp}:${Math.random().toString(36).slice(2, 8)}`;
+      const mimeType = resolveSupportedMimeType(file);
+      const sizeLabel = `${Math.max(0.1, file.size / (1024 * 1024)).toFixed(1)} MB`;
+
+      if (!validation.isValid) {
+        toProcess.push({
+          valid: false,
+          item: {
+            localKey,
+            file,
+            documentId: null,
+            name: file.name,
+            mimeType,
+            size: sizeLabel,
+            pages: 0,
+            phase: "failed",
+            progress: 0,
+            error: validation.error || "Unsupported file.",
+            uploadedToB2: false,
+            fingerprint: fp,
+          },
+        });
+      } else {
+        toProcess.push({
+          valid: true,
+          item: {
+            localKey,
+            file,
+            documentId: null,
+            name: file.name,
+            mimeType,
+            size: sizeLabel,
+            pages: 0,
+            phase: "validating",
+            progress: 0,
+            error: null,
+            uploadedToB2: false,
+            fingerprint: fp,
+          },
+        });
+      }
+    }
+
+    if (toProcess.length > 0) {
+      setUploadItems((prev) => [...prev, ...toProcess.map((p) => p.item)]);
+      for (const entry of toProcess) {
+        if (entry.valid && entry.item.file) {
+          void uploadSingleItem(entry.item.localKey, entry.item.file);
+        } else {
+          toast.error(`${entry.item.name}: ${entry.item.error}`);
+        }
+      }
     }
 
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    await handleSelectedFile(file);
+    if (!e.target.files || e.target.files.length === 0) return;
+    await handleSelectedFiles(e.target.files);
   };
 
   const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
     setIsDragging(false);
-    if (isUploading) return;
-    const file = e.dataTransfer.files?.[0];
-    if (file) {
-      await handleSelectedFile(file);
+    if (uploadBlocked) return;
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      await handleSelectedFiles(e.dataTransfer.files);
     }
   };
 
-  const handleRetry = async () => {
-    if (!pendingFile) return;
-    await doUpload(pendingFile, {
-      reuseDocumentId: activeDocumentId,
-      skipB2Upload: uploadedToB2,
+  const handleRetryItem = async (item: UploadItem) => {
+    if (!item.file) return;
+    await uploadSingleItem(item.localKey, item.file, {
+      reuseDocumentId: item.documentId,
+      skipB2Upload: item.uploadedToB2,
+    });
+  };
+
+  const handleRemoveItem = (localKey: string) => {
+    setUploadItems((prev) => {
+      const next = prev.filter((item) => item.localKey !== localKey);
+      if (shopId) {
+        const remainingCompleted: MultiOrderDocumentItem[] = next
+          .filter((item) => item.phase === "completed" && item.documentId)
+          .map((item) => ({
+            documentId: item.documentId!,
+            name: item.name,
+            pages: item.pages,
+            size: item.size,
+            mimeType: item.mimeType,
+          }));
+        saveMultiOrderDocuments(shopId, remainingCompleted);
+      }
+      return next;
     });
   };
 
@@ -454,13 +555,38 @@ export default function UploadClient() {
       toast.error("No shop selected.");
       return;
     }
-    const selectedFile = recentFiles.find((f) => f.id === selectedFileId);
-    if (!selectedFile) {
-      toast.error("Please upload and select a PDF file to print.");
+    if (isUploading) {
+      toast.error("Please wait for all file uploads to finish.");
       return;
     }
+    if (hasFailedUploads) {
+      toast.error("Please retry or remove failed files before continuing.");
+      return;
+    }
+    if (completedItems.length === 0) {
+      toast.error("Please upload at least one document to print.");
+      return;
+    }
+
+    const multiDocs: MultiOrderDocumentItem[] = completedItems.map((item) => ({
+      documentId: item.documentId!,
+      name: item.name,
+      pages: item.pages,
+      size: item.size,
+      mimeType: item.mimeType,
+    }));
+    saveMultiOrderDocuments(shopId, multiDocs);
+
+    const first = multiDocs[0];
+    const displayName =
+      multiDocs.length > 1
+        ? `${first.name} + ${multiDocs.length - 1} more`
+        : first.name;
+
     router.push(
-      `/customer/options?shopId=${shopId}&documentId=${selectedFile.id}&file=${encodeURIComponent(selectedFile.name)}&pages=${selectedFile.pages}`
+      `/customer/options?shopId=${shopId}&documentId=${first.documentId}&file=${encodeURIComponent(
+        displayName
+      )}&pages=${totalPages}&multi=${multiDocs.length > 1 ? "1" : "0"}`
     );
   };
 
@@ -558,6 +684,7 @@ export default function UploadClient() {
 
             <input
               type="file"
+              multiple
               ref={fileInputRef}
               onChange={handleFileChange}
               accept="application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,image/png,image/jpeg"
@@ -570,8 +697,8 @@ export default function UploadClient() {
               disabled={uploadBlocked}
               className="min-h-[44px] flex items-center gap-2 px-6 py-2.5 rounded-2xl border-2 border-[#A5B4DE]/60 bg-white text-[#2A5BE9] font-bold hover:border-[#2A5BE9] transition-colors disabled:opacity-50 disabled:cursor-not-allowed shadow-xs"
             >
-              <Folder className="w-4 h-4" />
-              Select File
+              {uploadItems.length > 0 ? <Plus className="w-4 h-4" /> : <Folder className="w-4 h-4" />}
+              {uploadItems.length > 0 ? "Add More Files" : "Select Files"}
             </button>
           </div>
 
@@ -606,104 +733,98 @@ export default function UploadClient() {
             </div>
           )}
 
-          {/* Upload Progress / Status */}
-          <AnimatePresence mode="wait">
-            {uploadPhase !== "idle" && (
-              <motion.div
-                key={uploadPhase}
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -8 }}
-                transition={{ duration: 0.2 }}
-                className={`mb-6 p-4 rounded-2xl border flex flex-col gap-3 ${
-                  uploadPhase === "failed"
-                    ? "bg-red-50 border-red-200"
-                    : uploadPhase === "completed"
-                    ? "bg-green-50 border-green-200"
-                    : "bg-blue-50 border-blue-100"
-                }`}
-              >
-                <div className="flex items-center gap-3">
-                  {uploadPhase === "completed" ? (
-                    <CheckCircle2 className="w-5 h-5 text-green-600 shrink-0" />
-                  ) : uploadPhase === "failed" ? (
-                    <AlertCircle className="w-5 h-5 text-red-500 shrink-0" />
-                  ) : (
-                    <RefreshCw className="w-5 h-5 text-blue-600 animate-spin shrink-0" />
-                  )}
-                  <p
-                    className={`text-sm font-semibold ${
-                      uploadPhase === "failed"
-                        ? "text-red-700"
-                        : uploadPhase === "completed"
-                        ? "text-green-700"
-                        : "text-blue-700"
-                    }`}
-                  >
-                    {phaseLabel[uploadPhase]}
-                  </p>
-                </div>
-
-                {/* Progress bar */}
-                {uploadPhase === "uploading" && (
-                  <div className="w-full bg-blue-100 rounded-full h-2 overflow-hidden">
-                    <motion.div
-                      className="h-full bg-blue-600 rounded-full"
-                      initial={{ width: 0 }}
-                      animate={{ width: `${uploadProgress}%` }}
-                      transition={{ ease: "linear" }}
-                    />
-                  </div>
-                )}
-
-                {/* Retry button */}
-                {uploadPhase === "failed" && pendingFile && (
-                  <button
-                    type="button"
-                    onClick={handleRetry}
-                    className="self-start min-h-[40px] flex items-center gap-2 text-sm font-semibold text-red-700 bg-red-100 hover:bg-red-200 px-4 py-2 rounded-xl transition-colors"
-                  >
-                    <RefreshCw className="w-4 h-4" />
-                    {uploadedToB2 ? "Retry Verification" : "Retry Upload"}
-                  </button>
-                )}
-              </motion.div>
-            )}
-          </AnimatePresence>
-
-          {/* Recent Files */}
-          {recentFiles.length > 0 && (
-            <div>
-              <h2 className="text-[15px] font-bold text-slate-900 mb-4 ml-1">Recent Files</h2>
+          {/* Multi-File Upload List */}
+          {uploadItems.length > 0 && (
+            <div className="mb-6">
+              <div className="flex items-center justify-between mb-3 px-1">
+                <h2 className="text-[15px] font-bold text-slate-900">
+                  Selected Documents ({uploadItems.length})
+                </h2>
+                <span className="text-xs font-bold text-blue-600">
+                  Total verified pages: {totalPages}
+                </span>
+              </div>
               <div className="space-y-3">
-                {recentFiles.map((file) => (
-                  <div
-                    key={file.id}
-                    onClick={() => setSelectedFileId(file.id)}
-                    className={`flex items-center justify-between p-4 rounded-[16px] border transition-all cursor-pointer ${
-                      selectedFileId === file.id
-                        ? "border-blue-600 bg-blue-50/30 shadow-sm"
-                        : "border-slate-100 bg-white hover:border-slate-200"
-                    }`}
-                  >
-                    <div className="flex items-center gap-4">
-                      <div className="w-10 h-10 rounded-lg bg-red-50 flex items-center justify-center shrink-0 border border-red-100">
-                        <FileText className="w-5 h-5 text-red-500" />
+                <AnimatePresence initial={false}>
+                  {uploadItems.map((item) => (
+                    <motion.div
+                      key={item.localKey}
+                      initial={{ opacity: 0, y: 6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -6 }}
+                      className={`p-4 rounded-[18px] border bg-white space-y-2.5 ${
+                        item.phase === "failed"
+                          ? "border-red-200 bg-red-50/40"
+                          : item.phase === "completed"
+                          ? "border-emerald-200"
+                          : "border-blue-200"
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-10 h-10 rounded-xl bg-blue-50 flex items-center justify-center shrink-0 border border-blue-100">
+                            <FileText className="w-5 h-5 text-blue-600" />
+                          </div>
+                          <div className="min-w-0">
+                            <h3 className="font-bold text-sm text-slate-900 truncate">
+                              {item.name}
+                            </h3>
+                            <p className="text-xs text-slate-500 mt-0.5">
+                              {item.phase === "completed"
+                                ? `${item.pages} ${item.pages === 1 ? "page" : "pages"} · ${item.size}`
+                                : item.phase === "failed"
+                                ? item.error || "Upload failed"
+                                : item.phase === "uploading"
+                                ? `Uploading… ${item.progress}%`
+                                : "Processing…"}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {item.phase === "completed" && item.documentId && (
+                            <button
+                              type="button"
+                              onClick={() => setPreviewItem(item)}
+                              aria-label={`Preview ${item.name}`}
+                              className="min-h-[36px] px-3 rounded-xl border border-blue-200 bg-blue-50 text-blue-700 text-xs font-bold flex items-center gap-1.5 hover:bg-blue-100 transition-colors"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              Preview
+                            </button>
+                          )}
+                          {item.phase === "failed" && item.file && (
+                            <button
+                              type="button"
+                              onClick={() => handleRetryItem(item)}
+                              className="min-h-[36px] px-3 rounded-xl bg-red-100 text-red-700 text-xs font-bold flex items-center gap-1 hover:bg-red-200 transition-colors"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              Retry
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveItem(item.localKey)}
+                            aria-label={`Remove ${item.name}`}
+                            className="min-w-[36px] min-h-[36px] rounded-xl text-slate-400 hover:bg-slate-100 hover:text-red-600 flex items-center justify-center transition-colors"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
                       </div>
-                      <div>
-                        <h3 className="font-bold text-[14px] text-slate-900 line-clamp-1 break-all pr-2 max-w-[200px]">
-                          {file.name}
-                        </h3>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          {file.pages} pages · {file.size}
-                        </p>
-                      </div>
-                    </div>
-                    <button className="w-8 h-8 flex items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 hover:text-slate-600 shrink-0">
-                      <MoreHorizontal className="w-5 h-5" />
-                    </button>
-                  </div>
-                ))}
+
+                      {item.phase === "uploading" && (
+                        <div className="w-full bg-blue-100 rounded-full h-1.5 overflow-hidden">
+                          <div
+                            className="h-full bg-blue-600 rounded-full transition-all"
+                            style={{ width: `${item.progress}%` }}
+                          />
+                        </div>
+                      )}
+                    </motion.div>
+                  ))}
+                </AnimatePresence>
               </div>
             </div>
           )}
@@ -716,13 +837,23 @@ export default function UploadClient() {
           <motion.button
             whileTap={{ scale: 0.98 }}
             onClick={handleContinue}
-            disabled={isUploading || !selectedFileId}
+            disabled={isUploading || hasFailedUploads || completedItems.length === 0}
             className="w-full min-h-[48px] bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white font-bold text-base sm:text-lg py-3.5 rounded-[20px] shadow-xl shadow-[#2A5BE9]/20 transition-colors flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            Continue
+            {completedItems.length > 1
+              ? `Continue (${completedItems.length} files · ${totalPages} pages)`
+              : "Continue"}
           </motion.button>
         </div>
       </div>
+
+      <DocumentPreviewModal
+        documentId={previewItem?.documentId ?? null}
+        fileName={previewItem?.name ?? "Document"}
+        mimeType={previewItem?.mimeType}
+        totalPages={previewItem?.pages}
+        onClose={() => setPreviewItem(null)}
+      />
     </div>
   );
 }

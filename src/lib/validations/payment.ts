@@ -228,11 +228,17 @@ export function formatBindingLabel(binding: BindingOption): string {
   }
 }
 
+export const orderDocumentItemSchema = z.object({
+  documentId: z.string().uuid(),
+  printOptions: printOptionsSchema.optional(),
+});
+
 export const createOrderSchema = z.object({
   shopId: z.string().uuid(),
   documentId: z.string().uuid(),
   clientRequestId: z.string().trim().min(1).max(128).optional(),
   printOptions: printOptionsSchema,
+  documents: z.array(orderDocumentItemSchema).min(1).max(20).optional(),
 });
 
 export type CreateOrderInput = z.infer<typeof createOrderSchema>;

@@ -3,13 +3,17 @@ import { z } from "zod";
 import { getAuthenticatedUser } from "@/lib/auth/get-authenticated-user";
 import { requireShopPermission } from "@/lib/auth/require-shop-access";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
-import { calculateOrderPrice } from "@/lib/pricing/calculate";
-import { printOptionsSchema } from "@/lib/validations/payment";
+import {
+  calculateMultiDocumentOrderPrice,
+  calculateOrderPrice,
+} from "@/lib/pricing/calculate";
+import { orderDocumentItemSchema, printOptionsSchema } from "@/lib/validations/payment";
 
 const calculatePriceRequestSchema = z.object({
   shopId: z.string().uuid(),
   documentId: z.string().uuid(),
   printOptions: printOptionsSchema,
+  documents: z.array(orderDocumentItemSchema).min(1).max(20).optional(),
 });
 
 export async function POST(req: NextRequest) {
@@ -28,13 +32,19 @@ export async function POST(req: NextRequest) {
   }
 
   const supabase = getServiceRoleClient();
-  const { data: docOwnerRow } = await supabase
-    .from("documents")
-    .select("uploaded_by")
-    .eq("id", parsed.data.documentId)
-    .maybeSingle();
+  const requestedDocIds = parsed.data.documents?.length
+    ? parsed.data.documents.map((d) => d.documentId)
+    : [parsed.data.documentId];
 
-  if (docOwnerRow?.uploaded_by && docOwnerRow.uploaded_by !== user.id) {
+  const { data: docOwnerRows } = await supabase
+    .from("documents")
+    .select("id, uploaded_by")
+    .in("id", requestedDocIds);
+
+  const hasForeignDoc = (docOwnerRows ?? []).some(
+    (row: { uploaded_by?: string | null }) => row.uploaded_by && row.uploaded_by !== user.id
+  );
+  if (hasForeignDoc) {
     const access = await requireShopPermission(req, parsed.data.shopId, "orders:view");
     if (!access.ok) {
       return NextResponse.json({ error: "Unauthorized document access" }, { status: 403 });
@@ -42,6 +52,17 @@ export async function POST(req: NextRequest) {
   }
 
   try {
+    if (parsed.data.documents && parsed.data.documents.length > 0) {
+      const multiBreakdown = await calculateMultiDocumentOrderPrice(
+        parsed.data.shopId,
+        parsed.data.documents.map((docItem) => ({
+          documentId: docItem.documentId,
+          printOptions: docItem.printOptions ?? parsed.data.printOptions,
+        }))
+      );
+      return NextResponse.json(multiBreakdown);
+    }
+
     const priceBreakdown = await calculateOrderPrice(
       parsed.data.shopId,
       parsed.data.documentId,

@@ -25,8 +25,16 @@ import {
   Sparkles,
   UploadCloud,
   X,
+  Eye,
 } from "lucide-react";
 import { toast } from "sonner";
+import {
+  buildMultiDocumentsPayload,
+  loadMultiOrderDocuments,
+  saveMultiOrderDocuments,
+  type MultiOrderDocumentItem,
+} from "@/lib/orders/multi-doc-flow";
+import DocumentPreviewModal from "@/components/customer/DocumentPreviewModal";
 import {
   buildDefaultShopServicesConfig,
   DEFAULT_PRICING_CONFIG,
@@ -218,7 +226,28 @@ export default function OptionsClient() {
   const [shopBlockedReason, setShopBlockedReason] = useState<string | null>(null);
   const [pricingBlockedReason, setPricingBlockedReason] = useState<string | null>(null);
   const [priceCalcRetryKey, setPriceCalcRetryKey] = useState(0);
+  const [multiDocs, setMultiDocs] = useState<MultiOrderDocumentItem[]>([]);
+  const [previewDoc, setPreviewDoc] = useState<MultiOrderDocumentItem | null>(null);
   const mountedRef = useRef(true);
+
+  useEffect(() => {
+    if (!shopId || passportOnlyMode) return;
+    const loaded = loadMultiOrderDocuments(shopId);
+    if (loaded.length > 0) {
+      setMultiDocs(loaded);
+    }
+  }, [shopId, passportOnlyMode]);
+
+  const updateMultiDocOption = useCallback(
+    (docId: string, patch: Partial<MultiOrderDocumentItem>) => {
+      setMultiDocs((prev) => {
+        const next = prev.map((d) => (d.documentId === docId ? { ...d, ...patch } : d));
+        saveMultiOrderDocuments(shopId, next);
+        return next;
+      });
+    },
+    [shopId]
+  );
   const shopAbortRef = useRef<AbortController | null>(null);
   const inFlightShopRef = useRef(false);
 
@@ -580,13 +609,19 @@ export default function OptionsClient() {
       setCalculatingPrice(true);
       setPriceCalcError(null);
       try {
+        const baseOptions = buildPrintOptionsPayload(flowState);
+        const documentsPayload =
+          !passportOnlyMode && multiDocs.length > 0
+            ? buildMultiDocumentsPayload(multiDocs, baseOptions, flowState)
+            : undefined;
         const res = await fetchWithTimeout("/api/pricing/calculate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             shopId,
             documentId: resolvedDocumentId,
-            printOptions: buildPrintOptionsPayload(flowState),
+            printOptions: baseOptions,
+            ...(documentsPayload ? { documents: documentsPayload } : {}),
           }),
           signal: controller.signal,
           timeoutMs: 10_000,
@@ -600,7 +635,7 @@ export default function OptionsClient() {
         } else {
           setTotalAmountPaise(data.totalAmountPaise ?? 0);
           setEffectivePages(
-            data.effectivePages ?? data.pageCount ?? parsedPageRange.effectivePages
+            data.totalPages ?? data.effectivePages ?? data.pageCount ?? parsedPageRange.effectivePages
           );
         }
       } catch (err) {
@@ -629,6 +664,7 @@ export default function OptionsClient() {
     selectedPhotoPackage.price,
     passportPhotoQty,
     priceCalcRetryKey,
+    multiDocs,
   ]);
 
   const handlePassportPhotoUpload = async (file: File) => {
@@ -775,6 +811,81 @@ export default function OptionsClient() {
               </p>
             </div>
           </div>
+          {!passportOnlyMode && multiDocs.length > 1 && (
+            <div className="mt-3 pt-3 border-t border-slate-100 space-y-2">
+              <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+                Per-Document Settings ({multiDocs.length} files)
+              </p>
+              <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                {multiDocs.map((docItem, idx) => (
+                  <div
+                    key={docItem.documentId}
+                    className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 rounded-xl px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="font-bold text-slate-800 truncate">
+                        {idx + 1}. {docItem.name}
+                      </p>
+                      <p className="text-slate-500">{docItem.pages} pg</p>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateMultiDocOption(docItem.documentId, {
+                            colorMode: (docItem.colorMode ?? colorMode) === "color" ? "bw" : "color",
+                          })
+                        }
+                        className={`px-2 py-1 rounded-lg font-bold border ${
+                          (docItem.colorMode ?? colorMode) === "color"
+                            ? "bg-blue-600 text-white border-blue-600"
+                            : "bg-white text-slate-700 border-slate-200"
+                        }`}
+                      >
+                        {(docItem.colorMode ?? colorMode) === "color" ? "Color" : "B&W"}
+                      </button>
+                      <div className="flex items-center border border-slate-200 rounded-lg bg-white">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateMultiDocOption(docItem.documentId, {
+                              copies: Math.max(1, (docItem.copies ?? copies) - 1),
+                            })
+                          }
+                          className="px-2 py-1 font-bold text-slate-600"
+                          aria-label="Decrease copies"
+                        >
+                          -
+                        </button>
+                        <span className="px-1.5 font-bold text-slate-800">
+                          {docItem.copies ?? copies}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateMultiDocOption(docItem.documentId, {
+                              copies: Math.min(500, (docItem.copies ?? copies) + 1),
+                            })
+                          }
+                          className="px-2 py-1 font-bold text-slate-600"
+                          aria-label="Increase copies"
+                        >
+                          +
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewDoc(docItem)}
+                        className="px-2 py-1 rounded-lg border border-blue-200 bg-white text-blue-700 font-bold flex items-center gap-1"
+                      >
+                        <Eye className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="flex items-center justify-between gap-2 mt-3 px-2 py-2 bg-[#E9F0FF]/55 rounded-xl text-[12px] font-bold">
             <span className="flex items-center gap-1.5 text-emerald-700">
@@ -1760,6 +1871,14 @@ export default function OptionsClient() {
           </button>
         </div>
       </footer>
+
+      <DocumentPreviewModal
+        documentId={previewDoc?.documentId ?? null}
+        fileName={previewDoc?.name ?? "Document"}
+        mimeType={previewDoc?.mimeType}
+        totalPages={previewDoc?.pages}
+        onClose={() => setPreviewDoc(null)}
+      />
     </div>
   );
 }

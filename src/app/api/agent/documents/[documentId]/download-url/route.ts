@@ -46,8 +46,54 @@ export async function GET(
     return NextResponse.json({ error: "Document not found" }, { status: 404 });
   }
 
-  // ── 3. Authorization — agent can only access its own shop's documents ───────
+  // ── 3. Authorization — agent can only access paid orders belonging to its shop ─
   if (document.shop_id !== authResult.shopId) {
+    return NextResponse.json({ error: "Document not found" }, { status: 404 });
+  }
+
+  const PAID_ORDER_STATUSES = ["accepted", "printing", "ready", "completed"];
+  const { data: paidDirectRows } = await supabase
+    .from("orders")
+    .select("id, shop_id, status")
+    .eq("document_id", document.id)
+    .limit(20);
+
+  let hasPaidOrder = (paidDirectRows ?? []).some(
+    (row: { shop_id?: string; status?: string }) =>
+      row.shop_id === authResult.shopId && PAID_ORDER_STATUSES.includes(row.status || "")
+  );
+
+  if (!hasPaidOrder) {
+    try {
+      const { data: linkedRows } = await supabase
+        .from("order_documents")
+        .select("order_id, order:orders!inner(shop_id, status)")
+        .eq("document_id", document.id)
+        .limit(5);
+      hasPaidOrder = (linkedRows ?? []).some((row: any) => {
+        const ord = Array.isArray(row.order) ? row.order[0] : row.order;
+        return ord?.shop_id === authResult.shopId && PAID_ORDER_STATUSES.includes(ord?.status);
+      });
+    } catch {
+      // Fallback when order_documents is not yet migrated
+    }
+  }
+
+  if (!hasPaidOrder) {
+    const { data: recentPaidOrders } = await supabase
+      .from("orders")
+      .select("id, status, print_options")
+      .eq("shop_id", authResult.shopId)
+      .order("created_at", { ascending: false })
+      .limit(50);
+    hasPaidOrder = (recentPaidOrders ?? []).some((ord: any) => {
+      if (!PAID_ORDER_STATUSES.includes(ord?.status)) return false;
+      const docs = ord?.print_options?.documents;
+      return Array.isArray(docs) && docs.some((d: any) => d?.documentId === document.id);
+    });
+  }
+
+  if (!hasPaidOrder) {
     return NextResponse.json({ error: "Document not found" }, { status: 404 });
   }
 

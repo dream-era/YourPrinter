@@ -340,7 +340,23 @@ export default function OrderDetailsPanel({
   const pOpts = order.print_options || {};
   const student = order.student || {};
   const isGuest = !student.role || student.role === 'guest';
-  const documents = Array.isArray(order.document) ? order.document : (order.document ? [order.document] : []);
+  const baseDocs = Array.isArray(order.document) ? order.document : (order.document ? [order.document] : []);
+  const multiOrderDocs = Array.isArray(pOpts.documents) && pOpts.documents.length > 0
+    ? pOpts.documents.map((d: any) => {
+        const matched = baseDocs.find((bd: any) => bd?.id === d.documentId);
+        return {
+          id: d.documentId,
+          original_filename: d.originalFilename || matched?.original_filename || "Document",
+          page_count: d.pageCount ?? matched?.page_count,
+          size_bytes: matched?.size_bytes,
+          mime_type: matched?.mime_type,
+          copies: d.copies,
+          color: d.color,
+          subtotalPaise: d.subtotalPaise,
+        };
+      })
+    : baseDocs;
+  const documents = multiOrderDocs;
   const revenue = order.amount_paise / 100;
   const orderLabel = formatSimpleOrderLabel(order);
   const isPaidOrder =
@@ -648,6 +664,9 @@ export default function OrderDetailsPanel({
                       <p className="font-bold text-[13px] text-slate-900 truncate">{doc.original_filename}</p>
                       <p className="text-[12px] text-slate-500 mt-0.5">
                         {doc.page_count ? `${doc.page_count} Pages` : ''}
+                        {doc.copies ? ` • ${doc.copies} ${doc.copies === 1 ? 'copy' : 'copies'}` : ''}
+                        {doc.color ? ` • ${doc.color === 'color' ? 'Color' : 'B&W'}` : ''}
+                        {typeof doc.subtotalPaise === 'number' ? ` • ₹${(doc.subtotalPaise / 100).toFixed(2)}` : ''}
                         {doc.page_count && doc.size_bytes ? ' • ' : ''}
                         {doc.size_bytes ? `${(doc.size_bytes / 1024 / 1024).toFixed(2)} MB` : ''}
                       </p>
