@@ -405,12 +405,16 @@ export function SignupForm() {
               />
               <label htmlFor="terms" className="text-sm font-medium text-slate-600 leading-snug">
                 I agree to the{" "}
-                <Link href="/about" className={textColor}>
-                  Terms of Service
-                </Link>{" "}
-                and{" "}
-                <Link href="/about" className={textColor}>
+                <Link href="/terms" className={textColor}>
+                  Terms &amp; Conditions
+                </Link>
+                ,{" "}
+                <Link href="/privacy" className={textColor}>
                   Privacy Policy
+                </Link>
+                , and{" "}
+                <Link href="/policies" className={textColor}>
+                  Platform Policies
                 </Link>
               </label>
             </div>

@@ -1,8 +1,9 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { isOrderPrintable } from "@/lib/orders/visibility";
 
 /**
  * Ensures at most one active print job (`queued`, `claimed`, `printing`) exists
- * for an order while allowing new jobs after prior `failed` or `completed` jobs.
+ * for a paid/printable order while allowing new jobs after prior `failed` or `completed` jobs.
  */
 export async function ensureActivePrintJob(
   supabase: SupabaseClient,
@@ -12,6 +13,33 @@ export async function ensureActivePrintJob(
     documentId: string;
   }
 ): Promise<{ created: boolean; jobId?: string; error?: string }> {
+  // Reject creating print jobs for unpaid/non-printable orders.
+  const orderChain = supabase.from("orders") as unknown as {
+    select?: (cols: string) => {
+      eq: (col: string, val: string) => {
+        maybeSingle?: () => Promise<{
+          data: { status?: string | null; shop_id?: string | null } | null;
+          error: { message: string } | null;
+        }>;
+      };
+    };
+  };
+  if (typeof orderChain?.select === "function") {
+    const orderEq = orderChain.select("status, shop_id").eq("id", params.orderId);
+    if (typeof orderEq?.maybeSingle === "function") {
+      const { data: orderRow, error: orderErr } = await orderEq.maybeSingle();
+      if (orderErr) {
+        return { created: false, error: orderErr.message };
+      }
+      if (!orderRow || orderRow.shop_id !== params.shopId || !isOrderPrintable(orderRow)) {
+        return {
+          created: false,
+          error: "Order must be paid and accepted before creating a print job",
+        };
+      }
+    }
+  }
+
   const selectChain = supabase
     .from("print_jobs")
     .select("id")

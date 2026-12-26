@@ -3,6 +3,7 @@
   "cleanUrls": true,
   "regions": ["icn1"],
   "crons": [
+    { "path": "/api/cron/expire-orders", "schedule": "0 1 * * *" },
     { "path": "/api/cron/reconcile-orders", "schedule": "0 2 * * *" },
     { "path": "/api/cron/settle-commissions", "schedule": "0 3 * * 1" },
     { "path": "/api/cron/cleanup-documents", "schedule": "30 3 * * *" }

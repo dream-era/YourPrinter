@@ -2,6 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { getServiceRoleClient } from "@/lib/supabase/admin";
 import { requireShopPermission } from "@/lib/auth/require-shop-access";
 import { formatDailyOrderNumber, normalizeOrderSearchQuery } from "@/lib/orders/order-number";
+import {
+  isOrderVisibleToShop,
+  PAID_SHOP_VISIBLE_STATUSES,
+  UNPAID_OR_UNVERIFIED_ORDER_STATUSES,
+} from "@/lib/orders/visibility";
 
 export async function GET(req: NextRequest, props: { params: Promise<{ shopId: string }> }) {
   const params = await props.params;
@@ -15,6 +20,14 @@ export async function GET(req: NextRequest, props: { params: Promise<{ shopId: s
   const limit = Math.min(100, Math.max(1, parseInt(searchParams.get("limit") || "20", 10) || 20));
   const search = searchParams.get("search") || "";
   const filter = searchParams.get("filter") || "all";
+
+  // Unpaid, failed, expired, or uncertain-payment orders must never be exposed to shops.
+  if (
+    filter === "unpaid" ||
+    (UNPAID_OR_UNVERIFIED_ORDER_STATUSES as readonly string[]).includes(filter)
+  ) {
+    return NextResponse.json({ orders: [], total: 0, page, limit });
+  }
 
   const supabase = getServiceRoleClient();
 
@@ -30,31 +43,26 @@ export async function GET(req: NextRequest, props: { params: Promise<{ shopId: s
          document:documents (id, original_filename, page_count, mime_type, size_bytes)`,
         { count: "exact" }
       )
-      .eq("shop_id", params.shopId);
+      .eq("shop_id", params.shopId)
+      .in("status", [...PAID_SHOP_VISIBLE_STATUSES]);
 
     if (filter !== "all") {
       if (filter === "today") {
         const today = new Date();
         today.setHours(0, 0, 0, 0);
-        query = query
-          .gte("created_at", today.toISOString())
-          .not("status", "eq", "pending_payment")
-          .not("status", "eq", "failed");
+        query = query.gte("created_at", today.toISOString());
       } else if (filter === "this_week") {
         const thisWeek = new Date();
         thisWeek.setDate(thisWeek.getDate() - 7);
-        query = query
-          .gte("created_at", thisWeek.toISOString())
-          .not("status", "eq", "pending_payment")
-          .not("status", "eq", "failed");
+        query = query.gte("created_at", thisWeek.toISOString());
       } else if (filter === "urgent") {
         query = query.eq("print_options->>urgent", "true");
       } else if (filter === "paid") {
-        query = query.not("status", "eq", "pending_payment").not("status", "eq", "failed");
-      } else if (filter === "pending_payment" || filter === "unpaid") {
-        query = query.in("status", ["pending_payment", "failed"]);
-      } else {
+        // Already restricted to PAID_SHOP_VISIBLE_STATUSES above.
+      } else if ((PAID_SHOP_VISIBLE_STATUSES as readonly string[]).includes(filter)) {
         query = query.eq("status", filter);
+      } else {
+        query = query.eq("status", "__unsupported_filter__");
       }
     }
 
@@ -99,5 +107,11 @@ export async function GET(req: NextRequest, props: { params: Promise<{ shopId: s
     return NextResponse.json({ error: "Failed to load orders", details: error.message }, { status: 500 });
   }
 
-  return NextResponse.json({ orders, total: count, page, limit });
+  const visibleOrders = (orders ?? []).filter(isOrderVisibleToShop);
+  return NextResponse.json({
+    orders: visibleOrders,
+    total: visibleOrders.length === (orders ?? []).length ? count : visibleOrders.length,
+    page,
+    limit,
+  });
 }

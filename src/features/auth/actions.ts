@@ -5,6 +5,7 @@ import { revalidatePath } from "next/cache";
 import { headers } from "next/headers";
 import { createClient } from "@/lib/supabase/server";
 import { getAuthCallbackUrl, getPasswordResetRedirectUrl } from "@/lib/config/app-url";
+import { PRIVACY_VERSION, TERMS_VERSION } from "@/lib/policies/constants";
 import {
   loginSchema,
   registerSchema,
@@ -88,12 +89,25 @@ export async function registerAction(data: RegisterInput) {
     try {
       const { getServiceRoleClient } = await import("@/lib/supabase/admin");
       const serviceRole = getServiceRoleClient();
-      await serviceRole.from("profiles").insert({
+      const nowIso = new Date().toISOString();
+      const { error: profileErr } = await serviceRole.from("profiles").insert({
         id: authData.user.id,
         role: data.role,
         full_name: data.fullName,
         phone: data.phone || "",
+        terms_accepted_version: TERMS_VERSION,
+        terms_accepted_at: nowIso,
+        privacy_accepted_version: PRIVACY_VERSION,
+        privacy_accepted_at: nowIso,
       });
+      if (profileErr?.code === "42703") {
+        await serviceRole.from("profiles").insert({
+          id: authData.user.id,
+          role: data.role,
+          full_name: data.fullName,
+          phone: data.phone || "",
+        });
+      }
     } catch (err: any) {
       console.error("Profile creation error:", err);
       return { error: `Profile setup failed: ${err.message || 'Unknown error'}. (If SUPABASE_SERVICE_ROLE_KEY is set, make sure you redeployed on Vercel)` };
@@ -139,12 +153,25 @@ export async function registerBusinessAction(data: BusinessRegisterInput) {
     try {
       const { getServiceRoleClient } = await import("@/lib/supabase/admin");
       const serviceRole = getServiceRoleClient();
-      await serviceRole.from("profiles").insert({
+      const nowIso = new Date().toISOString();
+      const { error: bizProfileErr } = await serviceRole.from("profiles").insert({
         id: authData.user.id,
         role: data.role,
         full_name: data.ownerName,
         phone: data.phone || "",
+        terms_accepted_version: TERMS_VERSION,
+        terms_accepted_at: nowIso,
+        privacy_accepted_version: PRIVACY_VERSION,
+        privacy_accepted_at: nowIso,
       });
+      if (bizProfileErr?.code === "42703") {
+        await serviceRole.from("profiles").insert({
+          id: authData.user.id,
+          role: data.role,
+          full_name: data.ownerName,
+          phone: data.phone || "",
+        });
+      }
 
       const baseSlug = data.businessName
         .toLowerCase()

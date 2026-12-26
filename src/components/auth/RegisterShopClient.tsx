@@ -1,11 +1,13 @@
 "use client";
 
 import React, { useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
 import { Store, MapPin, CheckCircle2, ArrowRight, Loader2, LocateFixed } from "lucide-react";
 import { toast } from "sonner";
 import { createClient } from "@/lib/supabase/client";
+import { CURRENT_POLICY_VERSION } from "@/lib/policies/constants";
 
 export default function RegisterShopClient() {
   const router = useRouter();
@@ -20,6 +22,7 @@ export default function RegisterShopClient() {
   const [address, setAddress] = useState("");
   const [latitude, setLatitude] = useState<number | "">("");
   const [longitude, setLongitude] = useState<number | "">("");
+  const [policyAccepted, setPolicyAccepted] = useState(false);
 
   // Helper to generate slug
   const handleNameChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -61,6 +64,10 @@ export default function RegisterShopClient() {
       toast.error("Address and Coordinates are required");
       return;
     }
+    if (!policyAccepted) {
+      toast.error("Please accept the Terms & Conditions, Privacy Policy, and Shop Policies.");
+      return;
+    }
 
     setIsLoading(true);
     try {
@@ -82,7 +89,9 @@ export default function RegisterShopClient() {
           description,
           address,
           latitude: Number(latitude),
-          longitude: Number(longitude)
+          longitude: Number(longitude),
+          policyAccepted: true,
+          policyVersion: CURRENT_POLICY_VERSION,
         })
       });
 
@@ -217,6 +226,30 @@ export default function RegisterShopClient() {
                   </div>
                 </div>
               </div>
+
+              <label className="flex items-start gap-3 pt-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={policyAccepted}
+                  onChange={(e) => setPolicyAccepted(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 shrink-0"
+                />
+                <span className="text-xs sm:text-sm text-slate-600 leading-snug">
+                  I agree to the{" "}
+                  <Link href="/terms" className="text-[#2563EB] font-semibold hover:underline">
+                    Terms &amp; Conditions
+                  </Link>
+                  ,{" "}
+                  <Link href="/privacy" className="text-[#2563EB] font-semibold hover:underline">
+                    Privacy Policy
+                  </Link>
+                  , and{" "}
+                  <Link href="/policies" className="text-[#2563EB] font-semibold hover:underline">
+                    Shop &amp; Platform Policies
+                  </Link>
+                  .
+                </span>
+              </label>
 
               <div className="flex gap-3 mt-4">
                 <button 

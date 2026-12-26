@@ -19,7 +19,6 @@ const HISTORY_FILTERS = [
   { id: "ready", label: "Ready" },
   { id: "completed", label: "Completed" },
   { id: "cancelled", label: "Cancelled" },
-  { id: "pending_payment", label: "Pending / Unpaid" },
 ] as const;
 
 type Order = any; // We can use the same type from Dashboard if extracted, using any for now
@@ -238,12 +237,6 @@ export default function ShopHistoryClient({ shopId }: { shopId: string }) {
             ))}
           </div>
         </div>
-
-        {filter === "pending_payment" && (
-          <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs sm:text-sm text-amber-800">
-            Showing incomplete or unpaid checkouts. Orders get a daily sequential number (<span className="font-bold">#01</span>, <span className="font-bold">#02</span>...) only once payment is confirmed.
-          </div>
-        )}
 
         {/* Table/Cards */}
         <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">

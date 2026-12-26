@@ -636,6 +636,24 @@ export default function SettingsClient({ shopId, isOwner = true }: { shopId: str
           </div>
         </div>
 
+        {/* Legal & Policies */}
+        <div className="bg-white border border-[#E5EAF5] rounded-[16px] shadow-sm overflow-hidden mt-6 md:mt-8">
+          <div className="px-4 md:px-8 py-5 border-b border-[#E5EAF5]">
+            <h2 className="text-[18px] font-bold text-slate-900">Legal &amp; Platform Policies</h2>
+          </div>
+          <div className="p-4 md:p-8 flex flex-wrap gap-4 text-sm font-semibold">
+            <a href="/terms" className="text-blue-600 hover:underline">
+              Terms &amp; Conditions
+            </a>
+            <a href="/privacy" className="text-blue-600 hover:underline">
+              Privacy Policy
+            </a>
+            <a href="/policies" className="text-blue-600 hover:underline">
+              Platform, Refund &amp; Retention Policies
+            </a>
+          </div>
+        </div>
+
         {/* Danger Zone */}
         <div className="bg-white border border-[#E5EAF5] rounded-[16px] shadow-sm overflow-hidden mt-6 md:mt-8">
           <div className="px-4 md:px-8 py-6 border-b border-[#E5EAF5]">

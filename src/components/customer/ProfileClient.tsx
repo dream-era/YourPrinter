@@ -758,6 +758,26 @@ export default function ProfileClient({
           </p>
         </section>
 
+        {/* Legal & Policies */}
+        <section className="bg-white rounded-[24px] p-4 sm:p-5 border border-[#E2E8F0] shadow-xs">
+          <p className="text-xs font-extrabold uppercase tracking-wider text-slate-400 mb-3">
+            Legal &amp; Platform Policies
+          </p>
+          <div className="flex flex-wrap gap-3 text-sm font-semibold">
+            <a href="/terms" className="text-blue-600 hover:underline">
+              Terms &amp; Conditions
+            </a>
+            <span className="text-slate-300">·</span>
+            <a href="/privacy" className="text-blue-600 hover:underline">
+              Privacy Policy
+            </a>
+            <span className="text-slate-300">·</span>
+            <a href="/policies" className="text-blue-600 hover:underline">
+              Refund &amp; Retention Policies
+            </a>
+          </div>
+        </section>
+
         {/* Logout Button */}
         <motion.button
           initial={{ opacity: 0 }}

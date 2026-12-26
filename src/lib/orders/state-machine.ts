@@ -8,21 +8,25 @@
 
 export type OrderStatus =
   | "pending_payment"
+  | "payment_outcome_unknown"
   | "accepted"
   | "printing"
   | "ready"
   | "completed"
   | "cancelled"
-  | "failed";
+  | "failed"
+  | "expired";
 
 const ALLOWED_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
-  pending_payment: ["accepted", "failed", "cancelled"],
+  pending_payment: ["accepted", "failed", "expired", "payment_outcome_unknown", "cancelled"],
+  payment_outcome_unknown: ["accepted", "failed", "expired", "cancelled"],
   accepted: ["printing", "cancelled"],
   printing: ["ready", "cancelled"], // cancelling mid-print should be rare; UI should warn
   ready: ["completed", "cancelled"], // e.g. student never shows up
   completed: [], // terminal
   cancelled: [], // terminal
   failed: [], // terminal
+  expired: [], // terminal
 };
 
 export class InvalidTransitionError extends Error {
@@ -51,6 +55,8 @@ export function timestampColumnFor(status: OrderStatus): string | null {
       return "completed_at";
     case "cancelled":
       return "cancelled_at";
+    case "expired":
+      return "expired_at";
     default:
       return null;
   }

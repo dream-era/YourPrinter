@@ -95,10 +95,9 @@ export function Footer() {
             <h4 className="font-bold text-white mb-6 text-lg">Company</h4>
             <ul className="space-y-4">
               <li><Link href="/about" className="text-slate-400 font-medium hover:text-[#D9FF47] transition-colors">About Us</Link></li>
-              <li><Link href="#" className="text-slate-400 font-medium hover:text-[#D9FF47] transition-colors">Contact</Link></li>
-              <li><Link href="#" className="text-slate-400 font-medium hover:text-[#D9FF47] transition-colors">Privacy Policy</Link></li>
-              <li><Link href="#" className="text-slate-400 font-medium hover:text-[#D9FF47] transition-colors">Terms of Service</Link></li>
-              <li><Link href="#" className="text-slate-400 font-medium hover:text-[#D9FF47] transition-colors">Cancellation Policy</Link></li>
+              <li><Link href="/privacy" className="text-slate-400 font-medium hover:text-[#D9FF47] transition-colors">Privacy Policy</Link></li>
+              <li><Link href="/terms" className="text-slate-400 font-medium hover:text-[#D9FF47] transition-colors">Terms &amp; Conditions</Link></li>
+              <li><Link href="/policies" className="text-slate-400 font-medium hover:text-[#D9FF47] transition-colors">Platform &amp; Refund Policies</Link></li>
             </ul>
           </div>
 

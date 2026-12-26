@@ -317,7 +317,16 @@ export default function BusinessDashboardClient({
           table: "orders",
           filter: `shop_id=eq.${shopId}`,
         },
-        () => {
+        (payload) => {
+          const nextStatus = (payload?.new as { status?: string } | undefined)?.status;
+          const prevStatus = (payload?.old as { status?: string } | undefined)?.status;
+          const paidStatuses = new Set(["accepted", "printing", "ready", "completed", "cancelled"]);
+          if (
+            (nextStatus && !paidStatuses.has(nextStatus)) &&
+            (!prevStatus || !paidStatuses.has(prevStatus))
+          ) {
+            return;
+          }
           scheduleRefresh();
         }
       )
@@ -865,7 +874,6 @@ export default function BusinessDashboardClient({
                   { id: "paid", label: "Paid Orders" },
                   { id: "completed", label: "Completed" },
                   { id: "cancelled", label: "Cancelled" },
-                  { id: "pending_payment", label: "Pending" },
                 ].map((f) => (
                   <button
                     key={f.id}
