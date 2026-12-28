@@ -1,12 +1,17 @@
 export default function Loading() {
   return (
-    <div className="w-full h-screen min-h-[100dvh] bg-[#F8FAFC] flex flex-col items-center justify-center">
-      <div className="relative flex items-center justify-center">
-        <div className="absolute w-20 h-20 border-4 border-blue-100 rounded-full"></div>
-        <div className="absolute w-20 h-20 border-4 border-[#2563EB] border-t-transparent rounded-full animate-spin"></div>
-        <span className="font-extrabold text-blue-600 text-xs tracking-wider">YP</span>
+    <div
+      role="status"
+      aria-live="polite"
+      aria-label="Loading page"
+      className="min-h-[100dvh] w-full bg-[#F8FAFC] p-4 md:p-8 animate-pulse"
+    >
+      <div className="max-w-5xl mx-auto space-y-4">
+        <div className="h-12 bg-white rounded-2xl border border-slate-200/80" />
+        <div className="h-32 bg-blue-600/10 rounded-3xl" />
+        <div className="h-28 bg-white rounded-3xl border border-slate-200/80" />
+        <div className="h-28 bg-white rounded-3xl border border-slate-200/80" />
       </div>
-      <p className="text-slate-500 font-medium mt-6 animate-pulse">Loading YourPrinter...</p>
     </div>
   );
 }

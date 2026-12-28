@@ -135,7 +135,7 @@ export default function ShopMapCanvas({
                     <span className="truncate">{shop.name}</span>
                   </div>
                   <div className="text-[10px] text-slate-500 font-medium">
-                    {shop.queueStatus} · {shop.estimatedWaitMins}m wait
+                    {shop.queueStatus}
                   </div>
                 </div>
 

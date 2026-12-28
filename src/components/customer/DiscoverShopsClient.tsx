@@ -11,7 +11,6 @@ import {
   LocateFixed,
   List,
   Map as MapIcon,
-  Clock,
   Star,
   ArrowRight,
   Store,
@@ -499,10 +498,6 @@ export default function DiscoverShopsClient() {
                           <span className="inline-flex items-center gap-1">
                             <MapPin className="w-3.5 h-3.5 text-[#4B74E5]" />
                             {formatDistanceAway(shop.distanceMeters)}
-                          </span>
-                          <span className="inline-flex items-center gap-1">
-                            <Clock className="w-3.5 h-3.5 text-slate-400" />
-                            ~{shop.estimatedWaitMins} min
                           </span>
                           {shop.startingPricePaise !== null && (
                             <span className="font-bold text-slate-900">

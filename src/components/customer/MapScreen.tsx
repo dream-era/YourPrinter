@@ -11,12 +11,10 @@ import {
   LocateFixed,
   List,
   Map as MapIcon,
-  Clock,
   Star,
   ArrowRight,
   Store,
   History,
-  Upload,
   Navigation,
 } from "lucide-react";
 import Link from "next/link";
@@ -544,9 +542,18 @@ export default function MapScreen() {
                   Discover nearby print shops and choose the one that works best for you.
                 </p>
               </div>
-              <div className="w-11 h-11 rounded-2xl bg-white/15 flex items-center justify-center shrink-0">
-                <Upload className="w-5 h-5 text-white" />
-              </div>
+              <button
+                type="button"
+                onClick={handleFindNearestFromHome}
+                disabled={isFindingNearest}
+                aria-label="Find nearest print shop"
+                title="Find nearest print shop"
+                className="w-11 h-11 rounded-2xl bg-white/15 hover:bg-white/25 active:scale-95 flex items-center justify-center shrink-0 transition-all cursor-pointer disabled:opacity-75 disabled:cursor-wait focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+              >
+                <LocateFixed
+                  className={`w-5 h-5 text-white ${isFindingNearest ? "animate-spin" : ""}`}
+                />
+              </button>
             </div>
 
             <div className="mt-4 flex flex-wrap gap-2.5">
@@ -721,10 +728,6 @@ export default function MapScreen() {
                           <span className="inline-flex items-center gap-1">
                             <MapPin className="w-3.5 h-3.5 text-[#4B74E5]" />
                             {formatDistanceAway(shop.distanceMeters)}
-                          </span>
-                          <span className="inline-flex items-center gap-1">
-                            <Clock className="w-3.5 h-3.5" />
-                            ~{shop.estimatedWaitMins} min
                           </span>
                           {shop.startingPricePaise !== null && (
                             <span className="font-bold text-slate-900">

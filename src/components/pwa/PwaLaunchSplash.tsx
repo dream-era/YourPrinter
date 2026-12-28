@@ -10,7 +10,6 @@ const MIN_SPLASH_MS = 450;
 
 export default function PwaLaunchSplash() {
   const router = useRouter();
-  const [fadingOut, setFadingOut] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isOffline, setIsOffline] = useState(false);
   const mountedRef = useRef(true);
@@ -45,6 +44,8 @@ export default function PwaLaunchSplash() {
         throw new Error(data.error || "Unable to verify session. Please retry.");
       }
 
+      router.prefetch(data.targetPath);
+
       const elapsed = Date.now() - startedAt;
       const waitMs = Math.max(0, MIN_SPLASH_MS - elapsed);
       if (waitMs > 0) {
@@ -52,12 +53,7 @@ export default function PwaLaunchSplash() {
       }
       if (!mountedRef.current || controller.signal.aborted) return;
 
-      setFadingOut(true);
-      setTimeout(() => {
-        if (mountedRef.current) {
-          router.replace(data.targetPath);
-        }
-      }, 180);
+      router.replace(data.targetPath);
     } catch (err: unknown) {
       if (isAbortError(err) || !mountedRef.current) return;
       const offlineNow = typeof navigator !== "undefined" && !navigator.onLine;
@@ -85,9 +81,7 @@ export default function PwaLaunchSplash() {
   return (
     <main
       aria-label="YourPrinter Launch"
-      className={`min-h-[100dvh] w-full bg-[#E9F0FF] flex flex-col items-center justify-center pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] px-6 transition-opacity duration-200 ${
-        fadingOut ? "opacity-0" : "opacity-100"
-      }`}
+      className="min-h-[100dvh] w-full bg-[#E9F0FF] flex flex-col items-center justify-center pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] px-6"
     >
       <div className="w-full max-w-[320px] flex flex-col items-center justify-center">
         <Image

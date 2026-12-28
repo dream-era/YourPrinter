@@ -7,7 +7,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion } from "framer-motion";
 import { 
   ArrowLeft, Share, Heart, MapPin, Star, Phone, Navigation,
-  Clock, Zap, FileText, Palette, Book, Layers, ScanFace
+  Zap, FileText, Palette, Book, Layers, ScanFace
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import ShopStarRater from "./ShopStarRater";
@@ -234,10 +234,6 @@ export default function ShopDetailsClient({ shopId }: { shopId: string }) {
           <div className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-sm font-semibold ${getQueueColor(shop.queueStatus)}`}>
             <span className="text-base leading-none">😊</span>
             {shop.queueStatus}
-          </div>
-          <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-sm font-semibold bg-blue-50 text-blue-600">
-            <Clock className="w-4 h-4" />
-            Ready in {shop.estimatedWaitMins} min
           </div>
           {shop.autoPrintEnabled && (
             <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-sm font-semibold bg-purple-50 text-purple-600">

@@ -4,7 +4,7 @@ import React from "react";
 import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
-import { Star, Cloud, Clock, MapPin, X } from "lucide-react";
+import { Star, Cloud, MapPin, X } from "lucide-react";
 import type { MapShop } from "@/features/discovery/use-map-shops";
 import { formatDistanceAway } from "@/lib/shops/distance";
 
@@ -94,8 +94,6 @@ export default function ShopInfoCard({ shop, onClose }: ShopInfoCardProps) {
                   <span className="truncate max-w-[160px]">{shop.address}</span>
                 </>
               )}
-              <span className="w-1 h-1 rounded-full bg-slate-300" />
-              <span className="flex items-center gap-1"><Clock className="w-3.5 h-3.5" /> ~{shop.estimatedWaitMins} min</span>
               {shop.startingPricePaise !== null && (
                 <>
                   <span className="w-1 h-1 rounded-full bg-slate-300" />

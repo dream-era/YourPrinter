@@ -136,3 +136,53 @@ test("DiscoverShopsClient honors filter=Nearest, location=denied, and formatDist
   assert.match(discoverSrc, /params\.get\("location"\) === "denied"/);
   assert.match(discoverSrc, /formatDistanceAway\(shop\.distanceMeters\)/);
 });
+
+test("Blue dashboard card icon button is interactive, uses LocateFixed, and prevents double navigation", () => {
+  const mapScreenSrc = fs.readFileSync(
+    path.resolve(ROOT, "src/components/customer/MapScreen.tsx"),
+    "utf8"
+  );
+  assert.doesNotMatch(mapScreenSrc, /<Upload\b/);
+  assert.match(mapScreenSrc, /aria-label="Find nearest print shop"/);
+  assert.match(mapScreenSrc, /disabled=\{isFindingNearest\}/);
+  assert.match(mapScreenSrc, /<LocateFixed/);
+});
+
+test("PWA launch avoids duplicate third branded loading screen", () => {
+  const splashSrc = fs.readFileSync(
+    path.resolve(ROOT, "src/components/pwa/PwaLaunchSplash.tsx"),
+    "utf8"
+  );
+  assert.match(splashSrc, /router\.prefetch\(data\.targetPath\)/);
+  assert.doesNotMatch(splashSrc, /setFadingOut/);
+
+  const customerLoadingSrc = fs.readFileSync(
+    path.resolve(ROOT, "src/app/customer/loading.tsx"),
+    "utf8"
+  );
+  assert.doesNotMatch(customerLoadingSrc, /Loading YourPrinter/);
+  assert.doesNotMatch(customerLoadingSrc, />YP</);
+
+  const shopLoadingSrc = fs.readFileSync(
+    path.resolve(ROOT, "src/app/shop/loading.tsx"),
+    "utf8"
+  );
+  assert.doesNotMatch(shopLoadingSrc, /Loading Shop Dashboard/);
+  assert.doesNotMatch(shopLoadingSrc, />SHOP</);
+});
+
+test("Student-facing shop cards and map pins do not display wait/opening-time duration labels", () => {
+  const files = [
+    "src/components/customer/MapScreen.tsx",
+    "src/components/customer/DiscoverShopsClient.tsx",
+    "src/components/customer/ShopInfoCard.tsx",
+    "src/components/customer/ShopMapCanvas.tsx",
+    "src/components/customer/ShopDetailsClient.tsx",
+  ];
+  for (const relPath of files) {
+    const src = fs.readFileSync(path.resolve(ROOT, relPath), "utf8");
+    assert.doesNotMatch(src, /~\{shop\.estimatedWaitMins\} min/);
+    assert.doesNotMatch(src, /m wait/);
+    assert.doesNotMatch(src, /Ready in \{shop\.estimatedWaitMins\} min/);
+  }
+});
