@@ -340,7 +340,7 @@ test("UI & Policy checks: multi-file UploadClient, DocumentPreviewModal, OrderDe
   assert.match(uploadSrc, /Add More Files/);
   assert.match(previewSrc, /Zoom in/);
   assert.match(previewSrc, /Page \{currentPage\} of \{safeTotalPages\}/);
-  assert.match(detailsSrc, /pOpts\.documents/);
+  assert.match(detailsSrc, /extractOrderDocuments\(order\)|pOpts\.documents/);
   assert.match(termsSrc, /Platform Fee \(2%\)/);
   assert.match(policiesSrc, /Platform Fee \(2%\)/);
 });

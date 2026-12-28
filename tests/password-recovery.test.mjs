@@ -347,3 +347,40 @@ test("Phase B password update actions & UI components: failure handling, success
     process.env = originalEnv;
   }
 });
+
+test("Production redirect URL rejects ephemeral dream-era-s-projects.vercel.app and supabase.co origins", () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevVercelEnv = process.env.VERCEL_ENV;
+  const prevAppUrl = process.env.NEXT_PUBLIC_APP_URL;
+
+  try {
+    process.env.NODE_ENV = "production";
+    process.env.VERCEL_ENV = "production";
+    process.env.NEXT_PUBLIC_APP_URL = "https://your-printer5-abc123-dream-era-s-projects.vercel.app";
+
+    const appUrlMod = loadTsModule("src/lib/config/app-url.ts");
+    assert.equal(
+      appUrlMod.getPasswordResetRedirectUrl("https://your-printer5-xyz-dream-era-s-projects.vercel.app"),
+      "https://your-printer5.vercel.app/auth/reset-password"
+    );
+    assert.equal(
+      appUrlMod.getAuthCallbackUrl("https://example.supabase.co"),
+      "https://your-printer5.vercel.app/auth/callback"
+    );
+  } finally {
+    process.env.NODE_ENV = prevNodeEnv;
+    process.env.VERCEL_ENV = prevVercelEnv;
+    if (prevAppUrl === undefined) delete process.env.NEXT_PUBLIC_APP_URL;
+    else process.env.NEXT_PUBLIC_APP_URL = prevAppUrl;
+  }
+});
+
+test("ForgotPasswordForm validates email format, guards duplicate submit, and avoids account enumeration", () => {
+  const formSrc = fs.readFileSync(
+    path.join(ROOT, "src/components/auth/ForgotPasswordForm.tsx"),
+    "utf8"
+  );
+  assert.match(formSrc, /if \(loading\) return;/);
+  assert.match(formSrc, /Please enter a valid email address\./);
+  assert.match(formSrc, /If an account exists for/);
+});

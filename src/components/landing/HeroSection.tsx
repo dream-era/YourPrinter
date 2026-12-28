@@ -3,10 +3,12 @@
 import React, { useEffect, useState } from "react";
 import Image, { getImageProps } from "next/image";
 import Link from "next/link";
-import { ArrowRight, Play, Cloud, Sliders, Map, ShoppingBag, Menu } from "lucide-react";
+import { ArrowRight, Play, Cloud, Sliders, Map, ShoppingBag, Menu, X } from "lucide-react";
+import { AnimatePresence, motion } from "framer-motion";
 
 export default function HeroSection() {
   const [scrolled, setScrolled] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const common = { alt: "Premium SaaS Background", fill: true, priority: true, sizes: "100vw" };
   const { props: mobileProps } = getImageProps({ ...common, src: "/image777.webp", quality: 80 });
@@ -20,6 +22,24 @@ export default function HeroSection() {
     window.addEventListener("scroll", handleScroll, { passive: true });
     return () => window.removeEventListener("scroll", handleScroll);
   }, []);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMobileMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [mobileMenuOpen]);
 
   return (
     <section className="relative w-full min-h-screen flex flex-col justify-between overflow-hidden bg-[#0A122D]">
@@ -117,14 +137,109 @@ export default function HeroSection() {
             {/* Mobile Hamburger Menu */}
             <button
               type="button"
-              aria-label="Open navigation menu"
-              className="md:hidden flex items-center justify-center w-[36px] h-[36px] sm:w-[40px] sm:h-[40px] rounded-full bg-white text-[#0A122D] shrink-0 hover:scale-105 transition-transform"
+              onClick={() => setMobileMenuOpen((prev) => !prev)}
+              aria-expanded={mobileMenuOpen}
+              aria-controls="mobile-landing-menu"
+              aria-label={mobileMenuOpen ? "Close navigation menu" : "Open navigation menu"}
+              className="md:hidden flex items-center justify-center w-[40px] h-[40px] rounded-full bg-white text-[#0A122D] shrink-0 hover:scale-105 active:scale-95 transition-transform shadow-md"
             >
-              <Menu className="w-5 h-5 sm:w-6 sm:h-6" />
+              {mobileMenuOpen ? (
+                <X className="w-5 h-5 sm:w-6 sm:h-6" />
+              ) : (
+                <Menu className="w-5 h-5 sm:w-6 sm:h-6" />
+              )}
             </button>
           </div>
         </div>
       </header>
+
+      {/* Mobile Navigation Drawer */}
+      <AnimatePresence>
+        {mobileMenuOpen && (
+          <motion.div
+            id="mobile-landing-menu"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Mobile navigation"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.2 }}
+            onClick={() => setMobileMenuOpen(false)}
+            className="fixed inset-0 z-[60] bg-[#0A122D]/70 backdrop-blur-sm md:hidden flex justify-end"
+          >
+            <motion.nav
+              aria-label="Mobile menu links"
+              initial={{ x: "100%" }}
+              animate={{ x: 0 }}
+              exit={{ x: "100%" }}
+              transition={{ type: "spring", damping: 28, stiffness: 300 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-[82%] max-w-[320px] h-full bg-[#0A122D]/95 border-l border-white/15 text-white flex flex-col justify-between p-6 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl"
+            >
+              <div>
+                <div className="flex items-center justify-between pb-5 border-b border-white/10">
+                  <Link
+                    href="/"
+                    onClick={() => setMobileMenuOpen(false)}
+                    className="flex items-center gap-2.5"
+                  >
+                    <div className="relative w-8 h-8 rounded-xl overflow-hidden bg-white shrink-0">
+                      <Image src="/logo.webp" alt="YourPrinter Logo" fill className="object-contain" />
+                    </div>
+                    <span className="font-extrabold text-lg tracking-tight">YourPrinter</span>
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={() => setMobileMenuOpen(false)}
+                    aria-label="Close navigation menu"
+                    className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center transition-colors"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <div className="mt-6 flex flex-col gap-1.5">
+                  {[
+                    { label: "Home", href: "/" },
+                    { label: "Services", href: "/services" },
+                    { label: "How It Works", href: "/how-it-works" },
+                    { label: "Pricing", href: "/pricing" },
+                    { label: "About Us", href: "/about" },
+                  ].map((item) => (
+                    <Link
+                      key={item.href}
+                      href={item.href}
+                      onClick={() => setMobileMenuOpen(false)}
+                      className="min-h-[46px] px-4 rounded-xl flex items-center text-base font-semibold text-white/90 hover:text-white hover:bg-white/10 transition-colors"
+                    >
+                      {item.label}
+                    </Link>
+                  ))}
+                </div>
+              </div>
+
+              <div className="pt-6 border-t border-white/10 flex flex-col gap-3">
+                <Link
+                  href="/auth/login"
+                  onClick={() => setMobileMenuOpen(false)}
+                  className="min-h-[48px] w-full rounded-2xl border border-white/20 bg-white/10 hover:bg-white/15 text-white font-bold text-sm flex items-center justify-center transition-colors"
+                >
+                  Login
+                </Link>
+                <Link
+                  href="/auth/signup?type=student"
+                  onClick={() => setMobileMenuOpen(false)}
+                  className="min-h-[48px] w-full rounded-2xl bg-[#DFFF3E] text-[#0A122D] font-bold text-sm flex items-center justify-center gap-2 shadow-lg transition-transform active:scale-95"
+                >
+                  <span>Get Started</span>
+                  <ArrowRight className="w-4 h-4" />
+                </Link>
+              </div>
+            </motion.nav>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Main Content (Vertically Centered & Left Aligned) */}
       <div className="relative z-10 flex-1 flex flex-col justify-center max-w-[1400px] mx-auto w-full px-5 md:px-12 pt-[100px] sm:pt-[120px] pb-24 sm:pb-16 min-h-[100svh] md:min-h-[60vh]">

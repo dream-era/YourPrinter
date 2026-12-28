@@ -18,6 +18,12 @@ import OrderChat from "@/components/chat/OrderChat";
 import { formatBindingLabel, normalizeBinding } from "@/lib/validations/payment";
 import { formatSimpleOrderLabel } from "@/lib/orders/order-number";
 import { getSpiralSwatch } from "@/lib/orders/spiral-swatches";
+import {
+  extractOrderDocuments,
+  extractOrderPricing,
+  isOrderPaid,
+  resolveOrderHeading,
+} from "@/lib/orders/shop-order-display";
 
 export default function OrderDetailsPanel({ 
   orderId, 
@@ -340,28 +346,11 @@ export default function OrderDetailsPanel({
   const pOpts = order.print_options || {};
   const student = order.student || {};
   const isGuest = !student.role || student.role === 'guest';
-  const baseDocs = Array.isArray(order.document) ? order.document : (order.document ? [order.document] : []);
-  const multiOrderDocs = Array.isArray(pOpts.documents) && pOpts.documents.length > 0
-    ? pOpts.documents.map((d: any) => {
-        const matched = baseDocs.find((bd: any) => bd?.id === d.documentId);
-        return {
-          id: d.documentId,
-          original_filename: d.originalFilename || matched?.original_filename || "Document",
-          page_count: d.pageCount ?? matched?.page_count,
-          size_bytes: matched?.size_bytes,
-          mime_type: matched?.mime_type,
-          copies: d.copies,
-          color: d.color,
-          subtotalPaise: d.subtotalPaise,
-        };
-      })
-    : baseDocs;
-  const documents = multiOrderDocs;
-  const revenue = order.amount_paise / 100;
-  const orderLabel = formatSimpleOrderLabel(order);
-  const isPaidOrder =
-    Boolean(order.paid_at || order.razorpay_payment_id) ||
-    ["accepted", "printing", "ready", "completed"].includes(order.status);
+  const { documents, totalDocuments, totalPages } = extractOrderDocuments(order);
+  const pricing = extractOrderPricing(order);
+  const revenue = pricing.totalAmountPaise / 100;
+  const heading = resolveOrderHeading(order, formatSimpleOrderLabel(order));
+  const isPaidOrder = isOrderPaid(order);
 
   return (
     <motion.div 
@@ -376,16 +365,19 @@ export default function OrderDetailsPanel({
     >
       <div className="flex-1 overflow-y-auto hide-scrollbar pb-32">
         
-        {/* 1. ORDER HEADER */}
+        {/* 1. ORDER SUMMARY */}
         <header className="p-4 sm:p-6 border-b border-slate-100 bg-slate-50">
-          <div className="flex justify-between items-start mb-4 sm:mb-6 gap-3">
-            <div>
+          <div className="flex justify-between items-start mb-4 gap-3">
+            <div className="min-w-0">
               <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#2A5BE9]">
-                {orderLabel.isSequential ? "Daily Order Number" : "Order Status"}
+                Order Summary
               </span>
-              <h2 className="text-3xl font-black text-slate-900 tracking-tight">
-                {orderLabel.isSequential ? `Order ${orderLabel.label}` : `${orderLabel.label} Order`}
+              <h2 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight">
+                {heading.fullTitle}
               </h2>
+              <p className="text-sm font-bold text-slate-700 mt-1">
+                {student.full_name || "Guest Customer"}
+              </p>
             </div>
             <button
               type="button"
@@ -397,7 +389,7 @@ export default function OrderDetailsPanel({
             </button>
           </div>
 
-          <div className="flex items-center gap-2 mb-6">
+          <div className="flex items-center gap-2 mb-5">
             <span className={`px-3 py-1 rounded-full text-[11px] font-bold uppercase tracking-wider ${getStatusColor(order.status)}`}>
               {order.status.replace('_', ' ')}
             </span>
@@ -406,7 +398,7 @@ export default function OrderDetailsPanel({
                 isPaidOrder ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"
               }`}
             >
-              {isPaidOrder ? "PAID" : "UNPAID"}
+              {isPaidOrder ? "PAID" : "PENDING"}
             </span>
           </div>
 
@@ -417,11 +409,11 @@ export default function OrderDetailsPanel({
             </div>
             <div>
               <p className="text-slate-500 mb-1">Payment:</p>
-              <p className="font-semibold text-slate-900">{order.paid_at ? 'Paid' : 'Pending'}</p>
+              <p className="font-semibold text-slate-900">{isPaidOrder ? 'Paid' : 'Pending'}</p>
             </div>
-            <div className="col-span-2 mt-2">
-              <p className="text-slate-500 mb-1">Total:</p>
-              <p className="font-bold text-xl text-slate-900">₹{revenue.toFixed(2)}</p>
+            <div className="col-span-2 pt-2 border-t border-slate-200/70 flex items-baseline justify-between">
+              <p className="text-slate-500 font-semibold">Total Amount</p>
+              <p className="font-black text-xl text-slate-900">₹{revenue.toFixed(2)}</p>
             </div>
           </div>
         </header>
@@ -653,22 +645,35 @@ export default function OrderDetailsPanel({
           {/* 3. DOCUMENTS */}
           {documents.length > 0 && (
             <section>
-              <h3 className="text-[12px] font-bold text-slate-400 mb-4 uppercase tracking-widest">Documents</h3>
+              <div className="flex items-center justify-between gap-2 mb-4">
+                <h3 className="text-[12px] font-bold text-slate-400 uppercase tracking-widest">
+                  Documents ({totalDocuments})
+                </h3>
+                <span className="text-xs font-extrabold text-[#2A5BE9]">
+                  TOTAL: {totalPages} {totalPages === 1 ? "page" : "pages"}
+                </span>
+              </div>
               <div className="flex flex-col gap-3">
-                {documents.map((doc: any) => (
-                  <div key={doc.id} className="p-4 rounded-xl border border-slate-100 shadow-sm flex items-center gap-4">
-                    <div className="w-10 h-10 rounded-lg bg-slate-100 flex items-center justify-center text-slate-600 shrink-0">
-                      {doc.mime_type?.includes('image') ? <ImageIcon className="w-5 h-5" /> : <FileText className="w-5 h-5" />}
+                {documents.map((doc, idx) => (
+                  <div key={`${doc.id}-${idx}`} className="p-4 rounded-xl border border-slate-100 shadow-sm flex items-start gap-3.5">
+                    <div className="w-10 h-10 rounded-lg bg-slate-100 flex items-center justify-center text-slate-600 shrink-0 mt-0.5">
+                      {doc.isImage ? <ImageIcon className="w-5 h-5" /> : <FileText className="w-5 h-5" />}
                     </div>
                     <div className="flex-1 min-w-0">
-                      <p className="font-bold text-[13px] text-slate-900 truncate">{doc.original_filename}</p>
-                      <p className="text-[12px] text-slate-500 mt-0.5">
-                        {doc.page_count ? `${doc.page_count} Pages` : ''}
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-bold text-slate-700">
+                          {doc.fileTypeLabel}
+                        </span>
+                        <p className="font-bold text-[13px] text-slate-900 break-words">
+                          {doc.originalFilename}
+                        </p>
+                      </div>
+                      <p className="text-[12px] text-slate-500 mt-1">
+                        {doc.isImage ? "Image (1 page)" : `${doc.pageCount} ${doc.pageCount === 1 ? "page" : "pages"}`}
                         {doc.copies ? ` • ${doc.copies} ${doc.copies === 1 ? 'copy' : 'copies'}` : ''}
                         {doc.color ? ` • ${doc.color === 'color' ? 'Color' : 'B&W'}` : ''}
                         {typeof doc.subtotalPaise === 'number' ? ` • ₹${(doc.subtotalPaise / 100).toFixed(2)}` : ''}
-                        {doc.page_count && doc.size_bytes ? ' • ' : ''}
-                        {doc.size_bytes ? `${(doc.size_bytes / 1024 / 1024).toFixed(2)} MB` : ''}
+                        {doc.sizeBytes ? ` • ${(doc.sizeBytes / 1024 / 1024).toFixed(2)} MB` : ''}
                       </p>
                     </div>
                     <div className="flex gap-2 shrink-0">
@@ -699,17 +704,17 @@ export default function OrderDetailsPanel({
             </div>
           </section>
 
-          {/* 5. PRICE SUMMARY */}
+          {/* 4. PRICING BREAKDOWN */}
           <section>
-            <h3 className="text-[12px] font-bold text-slate-400 mb-4 uppercase tracking-widest">Payment Summary</h3>
+            <h3 className="text-[12px] font-bold text-slate-400 mb-4 uppercase tracking-widest">Pricing Breakdown</h3>
             <div className="flex flex-col gap-3 text-[13px] text-slate-600 border border-slate-100 rounded-xl p-5 shadow-sm">
               <div className="flex justify-between">
                 <span>Payment Status</span>
-                <span className="font-semibold text-slate-900">{order.paid_at ? 'Paid via Razorpay' : 'Pending'}</span>
+                <span className="font-semibold text-slate-900">{isPaidOrder ? 'Paid via Razorpay' : 'Pending'}</span>
               </div>
-              {Array.isArray(pOpts.priceSnapshot?.lineItems) && pOpts.priceSnapshot.lineItems.length > 0 && (
+              {pricing.lineItems.length > 0 && (
                 <div className="pt-2 border-t border-slate-100 space-y-2">
-                  {pOpts.priceSnapshot.lineItems.map((item: any, idx: number) => (
+                  {pricing.lineItems.map((item, idx) => (
                     <div key={`${item.key || item.label}-${idx}`} className="flex justify-between gap-2 text-[12px]">
                       <span className="text-slate-600">
                         {item.label}
@@ -722,6 +727,16 @@ export default function OrderDetailsPanel({
                   ))}
                 </div>
               )}
+              <div className="flex justify-between pt-2 border-t border-slate-100">
+                <span>Subtotal</span>
+                <span className="font-semibold text-slate-900">₹{(pricing.subtotalPaise / 100).toFixed(2)}</span>
+              </div>
+              {pricing.platformFeePaise > 0 && (
+                <div className="flex justify-between">
+                  <span>Platform Fee</span>
+                  <span className="font-semibold text-slate-900">₹{(pricing.platformFeePaise / 100).toFixed(2)}</span>
+                </div>
+              )}
               {order.refunded_amount_paise > 0 && (
                 <div className="flex justify-between text-rose-600">
                   <span>Refunded</span>
@@ -729,7 +744,7 @@ export default function OrderDetailsPanel({
                 </div>
               )}
               <div className="flex justify-between items-center pt-4 mt-1 border-t border-slate-100">
-                <span className="font-bold text-[14px] text-slate-900">Grand Total</span>
+                <span className="font-bold text-[14px] text-slate-900">Final Total</span>
                 <span className="font-black text-[18px] text-slate-900">₹{revenue.toFixed(2)}</span>
               </div>
             </div>
@@ -767,8 +782,16 @@ export default function OrderDetailsPanel({
           
           {order.status === 'accepted' && (
             <>
-              <button type="button" disabled={updatingStatus} onClick={() => updateStatus('printing')} className="flex-1 min-h-[48px] py-3.5 rounded-xl bg-slate-900 text-white font-bold hover:bg-slate-800 transition-all shadow-md text-[14px] disabled:opacity-50">
-                {updatingStatus ? "Updating..." : "Start Printing"}
+              <button
+                type="button"
+                disabled={updatingStatus || !isPaidOrder}
+                onClick={() => {
+                  if (!isPaidOrder) return;
+                  updateStatus('printing');
+                }}
+                className="flex-1 min-h-[48px] py-3.5 rounded-xl bg-slate-900 text-white font-bold hover:bg-slate-800 transition-all shadow-md text-[14px] disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {updatingStatus ? "Updating..." : isPaidOrder ? "Start Printing" : "Payment Required"}
               </button>
               <button type="button" disabled={updatingStatus} onClick={() => updateStatus('cancelled')} aria-label="Cancel order" className="w-14 min-h-[48px] bg-red-50 text-red-600 rounded-xl flex items-center justify-center hover:bg-red-100 disabled:opacity-50"><Trash2 className="w-5 h-5" /></button>
             </>

@@ -6,11 +6,19 @@ import { AnimatePresence } from "framer-motion";
 import { 
   Search, 
   CheckCircle2, Clock, AlertCircle, RefreshCw,
-  Columns, ArrowRight, Check, ChevronLeft, ChevronRight
+  Columns, ArrowRight, Check, ChevronLeft, ChevronRight,
+  ChevronDown, ChevronUp, FileText
 } from "lucide-react";
 import { toast } from "sonner";
 import { createClient } from "@/lib/supabase/client";
 import { formatSimpleOrderLabel, normalizeOrderSearchQuery } from "@/lib/orders/order-number";
+import {
+  extractOrderDocuments,
+  extractOrderPricing,
+  extractPrintingSpecs,
+  isOrderPaid,
+  resolveOrderHeading,
+} from "@/lib/orders/shop-order-display";
 import {
   fetchWithTimeout,
   getNetworkErrorMessage,
@@ -47,6 +55,9 @@ type Order = {
   completed_at?: string;
   print_options: PrintOptions;
   amount_paise: number;
+  subtotal_paise?: number | null;
+  platform_fee_paise?: number | null;
+  customer_notes?: string | null;
   student?: {
     full_name: string;
     phone?: string;
@@ -752,12 +763,13 @@ export default function BusinessDashboardClient({
                         actionButton={
                           <button
                             type="button"
-                            disabled={isUpdating === order.id}
+                            disabled={isUpdating === order.id || !isOrderPaid(order)}
                             onClick={(e) => {
                               e.stopPropagation();
+                              if (!isOrderPaid(order)) return;
                               updateStatus(order.id, "printing");
                             }}
-                            className="flex-1 min-h-[44px] py-2 px-3 bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white text-xs font-bold rounded-xl transition shadow-sm disabled:opacity-50 flex items-center justify-center gap-1.5"
+                            className="flex-1 min-h-[44px] py-2 px-3 bg-[#2A5BE9] hover:bg-[#1f4cd9] text-white text-xs font-bold rounded-xl transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5"
                           >
                             <span>Start Printing</span>
                             <ArrowRight className="w-3.5 h-3.5" />
@@ -1077,79 +1089,218 @@ function KanbanCard({
   formatTime: (iso: string) => string;
   actionButton: React.ReactNode;
 }) {
+  const [expanded, setExpanded] = useState(false);
+  const [showAllDocs, setShowAllDocs] = useState(false);
+
   const fullName = order.student?.full_name || "Guest Student";
-  const orderLabel = formatSimpleOrderLabel(order);
-  const isPaidOrder =
-    Boolean(order.paid_at || order.razorpay_payment_id) ||
-    ["accepted", "printing", "ready", "completed"].includes(order.status);
-  const hasSpiral =
-    Boolean(order.print_options?.spiralBinding) ||
-    order.print_options?.binding === "spiral";
+  const heading = resolveOrderHeading(order);
+  const isPaidOrder = isOrderPaid(order);
+  const { documents, totalDocuments, totalPages } = extractOrderDocuments(order);
+  const specs = extractPrintingSpecs(order);
+  const pricing = extractOrderPricing(order);
+
+  const statusBadgeMap: Record<string, { label: string; cls: string }> = {
+    accepted: { label: "ACCEPTED", cls: "bg-[#E9F0FF] text-[#2A5BE9]" },
+    printing: { label: "PRINTING", cls: "bg-orange-100 text-orange-800" },
+    ready: { label: "READY", cls: "bg-emerald-100 text-emerald-800" },
+    pending_payment: { label: "PENDING", cls: "bg-amber-100 text-amber-800" },
+  };
+  const statusBadge = statusBadgeMap[order.status] || {
+    label: order.status.replace("_", " ").toUpperCase(),
+    cls: "bg-slate-100 text-slate-700",
+  };
+
+  const visibleDocs = expanded || showAllDocs ? documents : documents.slice(0, 3);
+  const hasHiddenDocs = !expanded && documents.length > 3;
 
   return (
     <div
       onClick={onClick}
-      className={`bg-white rounded-2xl p-4 cursor-pointer transition-all border ${
+      className={`bg-white rounded-2xl p-4 cursor-pointer transition-all border min-w-0 ${
         selected
-          ? "border-blue-600 shadow-md ring-2 ring-blue-500/10"
+          ? "border-[#2A5BE9] shadow-md ring-2 ring-[#2A5BE9]/15"
           : "border-slate-200/80 shadow-sm hover:shadow-md hover:border-slate-300"
       }`}
     >
-      <div className="flex items-start justify-between gap-2 mb-3">
+      {/* A. Order Header */}
+      <div className="flex items-start justify-between gap-2.5 mb-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="min-w-[40px] h-10 px-2 rounded-xl bg-[#2A5BE9] text-white font-black text-sm flex items-center justify-center shrink-0 shadow-xs">
-            {orderLabel.label}
+          <div className="min-w-[44px] h-11 px-2.5 rounded-xl bg-[#2A5BE9] text-white font-black text-sm flex items-center justify-center shrink-0 shadow-xs">
+            {heading.badgeLabel}
           </div>
           <div className="min-w-0">
-            <h4 className="font-bold text-slate-900 text-xs truncate max-w-[130px]">{fullName}</h4>
-            <p className="text-[11px] text-slate-400 truncate max-w-[140px] mt-0.5">
-              {order.document?.original_filename || `${getInitials(fullName)} • Print Order`}
+            <h4 className="font-extrabold text-slate-900 text-sm leading-tight break-words">
+              {fullName}
+            </h4>
+            <p className="text-[11px] text-slate-500 font-medium mt-0.5">
+              {formatTime(order.created_at)}
+              {totalDocuments > 0 ? ` • ${totalDocuments} ${totalDocuments === 1 ? "file" : "files"}` : ` • ${getInitials(fullName)}`}
             </p>
           </div>
         </div>
         <div className="flex flex-col items-end gap-1 shrink-0">
-          <span className="text-[11px] text-slate-400 font-medium">{formatTime(order.created_at)}</span>
-          {isPaidOrder && (
-            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase tracking-wider">
-              PAID
-            </span>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider ${
+              isPaidOrder
+                ? "bg-emerald-100 text-emerald-800"
+                : "bg-amber-100 text-amber-800"
+            }`}
+          >
+            {isPaidOrder ? "PAID" : "PENDING"}
+          </span>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wider ${statusBadge.cls}`}
+          >
+            {statusBadge.label}
+          </span>
+        </div>
+      </div>
+
+      {/* B. Document Information */}
+      <div className="bg-slate-50 rounded-xl p-3 mb-2.5 border border-slate-100 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500 flex items-center gap-1">
+            <FileText className="w-3 h-3 text-[#2A5BE9]" />
+            Documents ({totalDocuments})
+          </span>
+          <span className="text-[11px] font-extrabold text-[#2A5BE9]">
+            TOTAL: {totalPages} {totalPages === 1 ? "page" : "pages"}
+          </span>
+        </div>
+
+        {documents.length > 0 ? (
+          <div className="space-y-1.5">
+            {visibleDocs.map((doc, idx) => (
+              <div
+                key={`${doc.id}-${idx}`}
+                className="flex items-start justify-between gap-2 text-xs leading-snug"
+                title={doc.originalFilename}
+              >
+                <div className="min-w-0 flex-1 flex items-start gap-1.5">
+                  <span className="text-slate-400 font-bold shrink-0">{idx + 1}.</span>
+                  <span className="font-semibold text-slate-800 break-all sm:break-words">
+                    {doc.originalFilename}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-bold text-slate-600">
+                    {doc.fileTypeLabel}
+                  </span>
+                  <span className="text-[11px] font-semibold text-slate-600 whitespace-nowrap">
+                    {doc.isImage ? "Image" : `${doc.pageCount} ${doc.pageCount === 1 ? "page" : "pages"}`}
+                  </span>
+                </div>
+              </div>
+            ))}
+            {hasHiddenDocs && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowAllDocs((v) => !v);
+                }}
+                className="text-[11px] font-bold text-[#2A5BE9] hover:underline pt-0.5"
+              >
+                {showAllDocs ? "Show fewer documents" : `Show all ${documents.length} documents`}
+              </button>
+            )}
+          </div>
+        ) : (
+          <p className="text-xs text-slate-500">Document details unavailable</p>
+        )}
+      </div>
+
+      {/* C. Printing Requirements */}
+      <div className="bg-slate-50/70 rounded-xl p-2.5 mb-2.5 border border-slate-100 text-xs space-y-1.5">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-700 font-semibold">
+          <span>{specs.paperSize}</span>
+          <span className="text-slate-300">•</span>
+          <span>{specs.colorLabel}</span>
+          <span className="text-slate-300">•</span>
+          <span>{specs.sidesLabel}</span>
+          <span className="text-slate-300">•</span>
+          <span>
+            {specs.copies} {specs.copies === 1 ? "Copy" : "Copies"}
+          </span>
+          {specs.orientation && (
+            <>
+              <span className="text-slate-300">•</span>
+              <span>{specs.orientation}</span>
+            </>
           )}
         </div>
-      </div>
-
-      <div className="bg-slate-50 rounded-xl p-2.5 mb-3 text-[11px] text-slate-600 space-y-1">
-        {order.document?.original_filename && (
-          <div className="flex justify-between gap-2">
-            <span className="text-slate-400 shrink-0">Doc:</span>
-            <span className="font-semibold text-slate-800 truncate">{order.document.original_filename}</span>
+        {(specs.bindingLabel || specs.extras.length > 0 || specs.pageRangeText) && (
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-slate-600">
+            {specs.hasSpiral ? (
+              <span className="font-semibold text-slate-800">
+                Spiral ({specs.spiralColor || "Black"})
+              </span>
+            ) : specs.bindingLabel ? (
+              <span className="font-semibold text-slate-800">{specs.bindingLabel}</span>
+            ) : null}
+            {specs.pageRangeText && <span>Pages: {specs.pageRangeText}</span>}
+            {specs.extras.map((extra) => (
+              <span key={extra} className="text-slate-700 font-medium">
+                {extra}
+              </span>
+            ))}
           </div>
         )}
-        <div className="flex justify-between gap-2">
-          <span className="text-slate-400">Options:</span>
-          <span className="font-semibold text-slate-700 capitalize text-right">
-            {order.print_options?.color === "color" ? "Color" : "B&W"} • {order.print_options?.sides || "single"} • {String(order.print_options?.paperSize || "A4").toUpperCase()}
-          </span>
-        </div>
-        {hasSpiral && (
-          <div className="flex justify-between gap-2">
-            <span className="text-slate-400">Binding:</span>
-            <span className="font-semibold text-slate-700">
-              Spiral ({order.print_options?.spiralColor || "Black"})
+      </div>
+
+      {/* D. Order Pricing + Quick Expand */}
+      <div className="bg-white rounded-xl border border-slate-200/80 px-3 py-2 mb-3 space-y-1.5">
+        {expanded && (
+          <div className="space-y-1 pb-1.5 border-b border-slate-100 text-xs text-slate-600">
+            <div className="flex justify-between">
+              <span>Subtotal</span>
+              <span className="font-semibold text-slate-800">
+                ₹{(pricing.subtotalPaise / 100).toFixed(2)}
+              </span>
+            </div>
+            {pricing.platformFeePaise > 0 && (
+              <div className="flex justify-between">
+                <span>Platform Fee</span>
+                <span className="font-semibold text-slate-800">
+                  ₹{(pricing.platformFeePaise / 100).toFixed(2)}
+                </span>
+              </div>
+            )}
+            {order.customer_notes && (
+              <p className="text-[11px] text-amber-800 bg-amber-50 rounded-lg px-2 py-1 mt-1">
+                Note: {order.customer_notes}
+              </p>
+            )}
+          </div>
+        )}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-baseline gap-2 min-w-0">
+            <span className="text-xs font-bold text-slate-500">Total</span>
+            <span className="text-base font-black text-slate-900">
+              ₹{(pricing.totalAmountPaise / 100).toFixed(2)}
             </span>
+            {!expanded && pricing.platformFeePaise > 0 && (
+              <span className="text-[10px] text-slate-400 font-medium truncate">
+                (incl. ₹{(pricing.platformFeePaise / 100).toFixed(2)} fee)
+              </span>
+            )}
           </div>
-        )}
-        <div className="flex justify-between">
-          <span className="text-slate-400">Pages / Copies:</span>
-          <span className="font-semibold text-slate-700">
-            {order.document?.page_count || "—"}p × {order.print_options?.copies || 1}
-          </span>
-        </div>
-        <div className="flex justify-between pt-1 border-t border-slate-200/60 font-bold">
-          <span>Total:</span>
-          <span className="text-slate-900">₹{((order.amount_paise || 0) / 100).toFixed(2)}</span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setExpanded((v) => !v);
+            }}
+            aria-expanded={expanded}
+            className="min-h-[34px] px-2.5 rounded-lg text-[11px] font-bold text-[#2A5BE9] hover:bg-[#E9F0FF]/70 inline-flex items-center gap-1 transition-colors shrink-0"
+          >
+            <span>{expanded ? "Less" : "Quick Expand"}</span>
+            {expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+          </button>
         </div>
       </div>
 
+      {/* E. Action Buttons */}
       <div className="flex items-center gap-2">
         <button
           type="button"

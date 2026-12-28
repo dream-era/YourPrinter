@@ -174,3 +174,24 @@ test("GET /api/auth/launch-target resolves student, owner, staff, PIN staff, una
   const errRes = await route.GET(new Request("https://your-printer5.vercel.app/api/auth/launch-target"));
   assert.equal(errRes.status, 503);
 });
+
+test("HeroSection mobile hamburger menu is interactive, accessible, and locks body scroll", () => {
+  const heroSrc = fs.readFileSync(
+    path.join(ROOT, "src/components/landing/HeroSection.tsx"),
+    "utf8"
+  );
+  assert.match(heroSrc, /mobileMenuOpen/);
+  assert.match(heroSrc, /aria-expanded=\{mobileMenuOpen\}/);
+  assert.match(heroSrc, /aria-controls="mobile-landing-menu"/);
+  assert.match(heroSrc, /e\.key === "Escape"/);
+  assert.match(heroSrc, /document\.body\.style\.overflow = "hidden"/);
+  assert.match(heroSrc, /href="\/services"/);
+  assert.match(heroSrc, /href="\/how-it-works"/);
+  assert.match(heroSrc, /href="\/pricing"/);
+  assert.match(heroSrc, /href="\/about"/);
+  assert.match(heroSrc, /href="\/auth\/login"/);
+  assert.match(heroSrc, /href="\/auth\/signup\?type=student"/);
+
+  const swSrc = fs.readFileSync(path.join(ROOT, "public/sw.js"), "utf8");
+  assert.match(swSrc, /cache\.addAll\(\["\/splash-launch\.jpg"/);
+});

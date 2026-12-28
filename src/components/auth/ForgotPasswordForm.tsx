@@ -43,7 +43,9 @@ export function ForgotPasswordForm() {
         if (lower.includes("rate limit") || lower.includes("too many") || lower.includes("seconds")) {
           setError("Please wait a minute before requesting another password reset link.");
         } else {
-          setError(resetError.message);
+          // Never expose whether an email address is registered
+          setSentEmail(email);
+          setCooldown(60);
         }
       } else {
         setSentEmail(email);
@@ -63,10 +65,15 @@ export function ForgotPasswordForm() {
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (loading) return;
     const formData = new FormData(e.currentTarget);
     const email = String(formData.get("email") || "").trim();
     if (!email) {
       setError("Please enter your registered email address.");
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setError("Please enter a valid email address.");
       return;
     }
     await sendResetEmail(email);
@@ -111,8 +118,9 @@ export function ForgotPasswordForm() {
                 <div>
                   <p className="font-bold text-emerald-900">Password reset link sent!</p>
                   <p className="mt-1 leading-relaxed">
-                    We sent a recovery link to <span className="font-bold break-all">{sentEmail}</span>.
-                    Open that email on your phone or computer and tap the reset link to set a new password.
+                    If an account exists for <span className="font-bold break-all">{sentEmail}</span>, we sent a
+                    recovery link. Open that email on your phone or computer and tap the reset link to set a new
+                    password.
                   </p>
                   <p className="mt-1.5 text-xs text-emerald-700">
                     Tip: Check your spam or promotions folder if you don&apos;t see it within a minute.

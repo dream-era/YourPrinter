@@ -30,7 +30,13 @@ function isSafeStaticRequest(request) {
   return SAFE_STATIC_PREFIXES.some((prefix) => url.pathname.startsWith(prefix));
 }
 
-self.addEventListener("install", () => {
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches
+      .open(STATIC_CACHE)
+      .then((cache) => cache.addAll(["/splash-launch.jpg", "/icons/icon-192.png", "/logo.png"]))
+      .catch(() => {})
+  );
   self.skipWaiting();
 });
 
